@@ -1,0 +1,457 @@
+################################################################################
+#  JMeter CLI の実行手順（Windows Server 用・perf_manual 構成）
+#    JMX          : STb4_FullPerfCapa.jmx
+#    テストプラン : STb4_全体パフォキャパ検証（FAST契約管理基盤）
+#    作成         : jmeter_api_tool 1.5.0（2026-11-28 03:31:34）
+################################################################################
+このファイルは、perf_manual 構成（定常稼働への移行を人が判断する）の JMX を Windows Server 上のフォルダへ配置し、bat / PowerShell で実行する手順です。
+配置 → 環境設定 → ウォームアップ → 実行計画の確認 → JMeter 実行（立ち上げ）→ 立ち上がりの確認 → 定常稼働の指示 → 結果回収、の順に進めます。
+perf 構成との違い: Ramp-Up の時間で自動的に定常状態へ移行せず、Ramp-Up の後は 1 段目の負荷のまま定常稼働の指示を待ちます。
+実行中のコンソールで API 別の Active スレッド数の推移・送信量の達成率・立ち上がりの判定を確認し、OK なら別のウインドウで
+実行スクリプトをもう一度起動して（run\run_STb4_FullPerfCapa.bat steady）指示すると、負荷を止めずに定常稼働（評価区間）へ移行します。
+JMX名_linux_cmd.txt は Linux 用として引き続き出力されます。以下は明記した箇所以外、PowerShell のコマンドです。
+
+================================================================================
+1. 前提
+================================================================================
+- Windows PowerShell 5.1 以上、Java、Apache JMeter 5.6.3 を使用します。この構成では Java 17 を推奨します。
+  JMeter の ZIP を展開し、例として C:\apache-jmeter-5.6.3 に配置します。プラグイン・Python・Excel は不要です。
+  JMeter 5.6.3: https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.6.3.zip
+- run\run_STb4_FullPerfCapa.bat は同じフォルダの .ps1 を起動します。JMETER_HOME\bin\jmeter.bat を使用し、
+  JMETER_HOME 未設定時は C:\apache-jmeter-5.6.3 を使います。HEAP の既定は 4GB です。
+- .bat / .ps1 は CRLF、実行用 .ps1 は BOM 付き UTF-8 のまま配置・編集します。
+  bat は子プロセスに -ExecutionPolicy Bypass を指定します。組織のグループポリシーが優先される場合は管理者の運用に従います。
+- 実行ユーザーに配置先と results の読み書き権限が必要です。接続先への名前解決・TCP 通信を許可してください。
+  warmup は標準の .NET を使います。HTTP チェック（warmup\requests.txt）も使う場合は curl.exe が必要です。
+
+================================================================================
+2. サーバへ配置するファイルと移送手順
+================================================================================
+  配置先の例: C:\jmeter_test（この直下に JMX を置き、以下のフォルダ構成を保ちます）
+    STb4_FullPerfCapa.jmx                          テスト計画（JMX）
+    STb4_FullPerfCapa_linux_cmd.txt                Linux サーバ用の手順書
+    STb4_FullPerfCapa_windows_cmd.txt              Windows Server 用の手順書（このファイル）
+    props\STb4_FullPerfCapa_env.properties         perf 構成の環境設定（接続先・送信量・JTL の形式など。-q で指定）
+    props\STb4_FullPerfCapa_p0_smoke.properties    負荷パターン P0（-q で指定）
+    props\STb4_FullPerfCapa_p1_peak.properties     負荷パターン P1（-q で指定）
+    props\STb4_FullPerfCapa_p2_longrun.properties  負荷パターン P2（-q で指定）
+    props\STb4_FullPerfCapa_p3_step.properties     負荷パターン P3（-q で指定）
+    run\run_STb4_FullPerfCapa.bat                  実行スクリプト（Windows 用の起動ファイル）
+    run\run_STb4_FullPerfCapa.ps1                  実行スクリプト（PowerShell の本体。bat からも起動）
+    run\run_STb4_FullPerfCapa_helper.bat           起動ヘルパー（編集してダブルクリックで PowerShell 起動・終了後もコンソール保持）
+    run\run_STb4_FullPerfCapa_helper_API01_p0.bat  起動ヘルパー（P0・SEND_ONLY=API01）
+    run\run_STb4_FullPerfCapa_helper_API02_p0.bat  起動ヘルパー（P0・SEND_ONLY=API02）
+    run\run_STb4_FullPerfCapa_helper_B_p0.bat      起動ヘルパー（P0・SEND_ONLY=B）
+    run\run_STb4_FullPerfCapa_helper_SFB_p0.bat    起動ヘルパー（P0・SEND_ONLY=SF:B）
+    run\run_STb4_FullPerfCapa_helper_API01_p1.bat  起動ヘルパー（P1・SEND_ONLY=API01）
+    run\run_STb4_FullPerfCapa_helper_API02_p1.bat  起動ヘルパー（P1・SEND_ONLY=API02）
+    run\run_STb4_FullPerfCapa_helper_B_p1.bat      起動ヘルパー（P1・SEND_ONLY=B）
+    run\run_STb4_FullPerfCapa_helper_SFB_p1.bat    起動ヘルパー（P1・SEND_ONLY=SF:B）
+    run\run_STb4_FullPerfCapa_helper_API01_p2.bat  起動ヘルパー（P2・SEND_ONLY=API01・MONITOR_SEC=60）
+    run\run_STb4_FullPerfCapa_helper_API02_p2.bat  起動ヘルパー（P2・SEND_ONLY=API02・MONITOR_SEC=60）
+    run\run_STb4_FullPerfCapa_helper_B_p2.bat      起動ヘルパー（P2・SEND_ONLY=B・MONITOR_SEC=60）
+    run\run_STb4_FullPerfCapa_helper_SFB_p2.bat    起動ヘルパー（P2・SEND_ONLY=SF:B・MONITOR_SEC=60）
+    run\run_STb4_FullPerfCapa_helper_API01_p3.bat  起動ヘルパー（P3・SEND_ONLY=API01）
+    run\run_STb4_FullPerfCapa_helper_API02_p3.bat  起動ヘルパー（P3・SEND_ONLY=API02）
+    run\run_STb4_FullPerfCapa_helper_B_p3.bat      起動ヘルパー（P3・SEND_ONLY=B）
+    run\run_STb4_FullPerfCapa_helper_SFB_p3.bat    起動ヘルパー（P3・SEND_ONLY=SF:B）
+    data\M01_hanbai_joken_check.csv                API ごとのテストデータ（API01_DATA_FILE）
+    data\M01_hanbai_joken_check_headers.csv        API ごとのテストデータ（API01_HEADER_FILE）
+    data\M02_reihyo_simulation.csv                 API ごとのテストデータ（API02_DATA_FILE）
+    data\M02_reihyo_simulation_headers.csv         API ごとのテストデータ（API02_HEADER_FILE）
+    data\API03_headers.csv                         API ごとのテストデータ（API03_HEADER_FILE）
+    data\B01_hanbai_joken_check.csv                API ごとのテストデータ（API03_DATA_FILE）
+    data\API04_headers.csv                         API ごとのテストデータ（API04_HEADER_FILE）
+    data\B02_keiyaku_naiyo_shokai_kana.csv         API ごとのテストデータ（API04_DATA_FILE）
+    data\API05_headers.csv                         API ごとのテストデータ（API05_HEADER_FILE）
+    data\B03_kokyaku_joho_shokai_fastid.csv        API ごとのテストデータ（API05_DATA_FILE）
+    data\API06_headers.csv                         API ごとのテストデータ（API06_HEADER_FILE）
+    data\B04_moshikomi_shinchoku_shokai.csv        API ごとのテストデータ（API06_DATA_FILE）
+    data\API07_headers.csv                         API ごとのテストデータ（API07_HEADER_FILE）
+    data\B05_keiyaku_naiyo_shokai_shoken.csv       API ごとのテストデータ（API07_DATA_FILE）
+    data\API08_headers.csv                         API ごとのテストデータ（API08_HEADER_FILE）
+    data\B06_kakaku_shisan_shokai_sonota.csv       API ごとのテストデータ（API08_DATA_FILE）
+    data\API09_headers.csv                         API ごとのテストデータ（API09_HEADER_FILE）
+    data\B07_kokyaku_joho_shokai_keiyaku.csv       API ごとのテストデータ（API09_DATA_FILE）
+    data\API10_headers.csv                         API ごとのテストデータ（API10_HEADER_FILE）
+    data\B08_kokyaku_joho_shokai_fastid.csv        API ごとのテストデータ（API10_DATA_FILE）
+    warmup\warmup.bat                              ウォームアップ（Windows 用の起動ファイル）
+    warmup\warmup.ps1                              ウォームアップ（Windows 用の本体。.bat から起動）
+    warmup\STb4_FullPerfCapa_targets.txt           ウォームアップの対象（JMX の接続先。接続先を変える場合は書き換え）
+
+(1) 生成した PC で転送用 ZIP を作成
+    PowerShell を開き、この JMX がある出力フォルダ（例: output\stb4）へ移動してから実行します。
+    下のコマンドは生成時に存在するファイル・フォルダだけを含み、同名 ZIP があれば更新します。
+Compress-Archive -LiteralPath 'STb4_FullPerfCapa.jmx', 'STb4_FullPerfCapa_linux_cmd.txt', 'STb4_FullPerfCapa_windows_cmd.txt', 'props', 'run', 'data', 'warmup' -DestinationPath 'STb4_FullPerfCapa_bundle.zip' -Force
+
+    props / run / warmup / データのフォルダは中身ごと格納します。results や別の試験結果は指定に追加しません。
+    Compress-Archive は隠しファイルを含めず、1 ファイル 2GB の制限があります。該当するデータはフォルダ構成を保って別途コピーします。
+    Linux で生成した場合も、生成フォルダを Windows の PC にコピーすれば同じコマンドで ZIP を作れます。
+
+(2) Windows Server に転送
+    リモートデスクトップのドライブ共有・承認済みの共有フォルダなどを使い、ZIP を C:\transfer にコピーします。
+    サーバから参照できる共有フォルダを使う場合の例（共有先は実際の名前へ置換）:
+New-Item -ItemType Directory -Path 'C:\transfer' -Force | Out-Null
+Copy-Item -LiteralPath '\\転送元PC\共有名\STb4_FullPerfCapa_bundle.zip' -Destination 'C:\transfer'
+
+(3) サーバ上で展開
+    初回は空の配置先を使用します。再配置時は別のフォルダへ展開し、既存の props・warmup の設定・データを確認して引き継ぎます。
+    以下は既存ファイルを強制上書きしません。
+Expand-Archive -LiteralPath 'C:\transfer\STb4_FullPerfCapa_bundle.zip' -DestinationPath 'C:\jmeter_test'
+Set-Location -LiteralPath 'C:\jmeter_test'
+Get-ChildItem
+    C:\jmeter_test\STb4_FullPerfCapa.jmx、props、run、warmup、必要なデータがあることを確認します。
+
+(4) サーバの環境設定（試験を起動するのと同じ PowerShell で実行）
+    JAVA_HOME は導入済み JDK の実際のフォルダに置き換えます。
+$env:JAVA_HOME = 'C:\tools\jdk-17'
+$env:JMETER_HOME = 'C:\apache-jmeter-5.6.3'
+$env:JMETER_BIN = "$env:JMETER_HOME\bin\"
+$env:PATH = "$env:JAVA_HOME\bin;$env:JMETER_HOME\bin;$env:PATH"
+$env:HEAP = '-Xms4g -Xmx4g -XX:MaxMetaspaceSize=512m'
+java -version
+& "$env:JMETER_HOME\bin\jmeter.bat" -v
+Get-Date
+Get-PSDrive -PSProvider FileSystem
+    ここでの環境変数はこの PowerShell と、そこから起動する bat / PowerShell に有効です。
+    別の端末・タスクスケジューラで実行する場合も設定してください。ヒープはサーバの空きメモリに合わせて変更します。
+    JMETER_HOME / JAVA_HOME / ENV_PATH / HEAP は props\STb4_FullPerfCapa_env.properties に書くこともできます（run\run_STb4_FullPerfCapa.bat / .ps1 起動時に自動適用。JAVA_HOME 未設定時は既存環境を利用。Windows パスは / または \\ で記述）。
+    JMeter は bin\saveservice.properties の定義で JMX を読み込みます。jmeterTestPlan を解決できない場合は、このファイルと独自の saveservice_properties 設定を確認します。
+    サーバの時刻・ディスク容量も確認します。長時間試験では OS のスリープや自動再起動の運用も確認してください。
+
+(5) 接続先・データの設定と P0 疎通確認
+    props\STb4_FullPerfCapa_env.properties の HOST / PORT / PROTOCOL などを実際の接続先へ変更します。
+    warmup\STb4_FullPerfCapa_targets.txt も同じ接続先（ホスト名:ポート）へ変更します。
+    これらは再生成しても既存ファイルを保持します（-f / -Force 指定時は作り直します）。
+    プロパティの値は ASCII（日本語は \uXXXX）。Windows パスは C:/data/test.csv または C:\\data\\test.csv の形式です。
+    CSV / TSV は UTF-8。相対パスは JMX のフォルダが基準です。トークンを使う場合は ACCESS_TOKEN_DIR の場所へ配置します。
+    「3.」でウォームアップ → p0 --plan → p0（立ち上げ → steady で定常稼働）の順に実行し、成功を確認してから P1 / P2 / P3 へ進みます。
+
+(6) 結果の回収
+    実行スクリプトが最後に表示する results\<RUN_ID>.zip を、(2) と同じ方法で PC へコピーします。
+    PC で展開し、ツールのフォルダにある jmeter_report.bat を使って Excel レポートを作れます。
+    jmeter_report.bat / .ps1 は生成フォルダに含まれません。<RUN_ID> は実際の実行 ID に置き換えます。
+Expand-Archive -LiteralPath 'C:\transfer\<RUN_ID>.zip' -DestinationPath 'C:\test_results'
+& 'C:\JMeter_API_Tool\jmeter_report.bat' -i 'C:\test_results\<RUN_ID>'
+
+================================================================================
+3. 実行コマンド（JMeter の前に毎回ウォームアップ）
+================================================================================
+実行スクリプトは、実行計画の表示 → y/N 確認 → JMeter 実行（立ち上げ: Ramp-Up の後、1 段目の負荷のまま定常稼働の指示を待つ）
+→ 別のウインドウで steady（状況を表示して y で指示）→ 定常稼働（評価区間）→ 実行結果表示 → 結果フォルダの ZIP 作成、の順で動きます。
+--plan は計画表示だけ、--yes（-y）は開始確認の省略、--no-zip は ZIP 作成なし、--debug はリクエストごとのデバッグログです。
+steady は定常稼働への移行、status は状況の表示だけ、stop は試験の中止（集計 CSV は出力）です。指示を待つ上限は STARTUP_WAIT_SEC（既定 3600 秒）です。
+実行中は、JMeter の summary の行に続けて、[監視] の行に API 別の Active スレッド数（動作中のスレッド数）・起動待ち・終了・送信量を
+30 秒ごとに表示します。立ち上げの間は、さらに「立ち上がりの推移」（API 別の Active スレッド数・達成率・平均応答時間の直近 6 回分と、
+スレッドの使用率）と「立ち上がりの判定」（全スレッドの起動・送信量が目標の ±TOLERANCE_PCT% 以内・エラー率 READY_ERROR_PCT% 以下 を
+READY_COUNT 回続けて満たすと ◎）を表示します（間隔は '-JMONITOR_SEC=60' のように変更。1 以上）。定常稼働に移行した後は、
+立ち上がりの推移の代わりに「定常期間の推移」（API 別の Active スレッド数・達成率・平均応答時間の直近 6 回分と、Active スレッド数の合計・
+動作中の API の数の推移）を表示します。全スレッドの起動（●）・
+立ち上がりの条件（◎）・定常稼働への移行（★）・評価区間の開始（◆）は起きたときに表示し、終了後の実行結果にも移行した時刻などを表示します。
+定常稼働移行後の画面描画負荷を抑えたい場合は、--steady-summary-only（または '-JSTEADY_SUMMARY_ONLY=true'）を指定すると、立ち上げ中は通常通り [監視] を表示し、定常稼働移行後は JMeter CLI 標準の summary 表示のみになります。
+ウォームアップは RESULT: OK と終了コード 0 を確認します。RESULT: NG の場合は JMeter を実行せず、名前解決・接続先・
+ネットワーク・ファイアウォールを確認して再試行します。接続先を -JHOST などで変える場合も対象一覧をそろえてください。
+実行スクリプトにウォームアップを任せることもできます: props\STb4_FullPerfCapa_env.properties の WARMUP_TARGET_FILE（対象の一覧）・
+WARMUP_REQUEST_FILE（HTTP チェックのリクエストファイル）のどちらかを設定すると（設定シートの warmup_target_file / warmup_request_file を
+記入して generate した場合は設定済み）、実行スクリプトは立ち上げ（p0～p3）の y/N 確認の後、JMeter の前に warmup\warmup.ps1 を実行し、
+RESULT: OK の場合だけ試験を開始します（失敗した場合は JMeter を起動せずに終了コード 1。steady / status / stop では実行しません）。
+この場合、下の例のウォームアップの 2 行（(C) は call の 2 行）は不要です。設定していても --no-warmup を付けると実行しません。
+実行するか・使うファイルは、--plan の「ウォームアップ」の行で確認できます。
+誤入力を防ぎたい場合は、run\run_STb4_FullPerfCapa_helper.bat の [EDIT HERE] 欄にパターン・オプションを記入し、
+ファイルをダブルクリック（または引数なしで実行）するだけで PowerShell コンソールを起動して実行できます
+（ダブルクリック起動時は終了後もコンソールを閉じずに残し、定常稼働指示待ち時の steady 用別コンソール自動起動も動作します）。
+また、よく使う組み合わせ（SEND_ONLY=API01 / API02 / B / SF:B × p0～p3。p2 は MONITOR_SEC=60 も設定）をあらかじめ設定したプリセット（run\run_STb4_FullPerfCapa_helper_<API01|API02|B|SFB>_<p0..p3>.bat）もデフォルトで出力されます。
+PowerShell 5.1 では && を使わず、$LASTEXITCODE を確認します。以下の (A) / (B) / (C) はいずれか一つを選んで実行します。
+
+(A) PowerShell から bat で起動（推奨。p0 --plan は JMeter を起動しません）
+Set-Location -LiteralPath 'C:\jmeter_test'
+& '.\warmup\warmup.bat' -TargetFile '.\warmup\STb4_FullPerfCapa_targets.txt'
+if ($LASTEXITCODE -ne 0) { throw 'ウォームアップが失敗しました。接続先を確認してください。' }
+& '.\run\run_STb4_FullPerfCapa.bat' p0 --plan
+if ($LASTEXITCODE -ne 0) { throw '実行計画を確認できませんでした。設定を確認してください。' }
+& '.\run\run_STb4_FullPerfCapa.bat' p0
+if ($LASTEXITCODE -ne 0) { throw '試験が正常終了していません。実行結果とログを確認してください。' }
+
+    p0 を開始したウインドウの [監視] の表示で立ち上がりを確認し、OK なら別の PowerShell で次を実行します（定常稼働へ移行）。
+Set-Location -LiteralPath 'C:\jmeter_test'
+& '.\run\run_STb4_FullPerfCapa.bat' status
+& '.\run\run_STb4_FullPerfCapa.bat' steady
+    status は状況（立ち上がりの判定・最新の [監視] の表示）を表示するだけ、steady は状況を表示して y で定常稼働を指示します。
+    中止する場合は & '.\run\run_STb4_FullPerfCapa.bat' stop を実行します。実行中の試験が複数ある場合は steady <RUN_ID> のように指定します。
+
+    以降の例は、一つ選んで実行します。各試験の直前に上のウォームアップと終了コードの確認を繰り返します。
+& '.\run\run_STb4_FullPerfCapa.bat' p0 --debug
+& '.\run\run_STb4_FullPerfCapa.bat' p1
+& '.\run\run_STb4_FullPerfCapa.bat' p2
+& '.\run\run_STb4_FullPerfCapa.bat' p3
+& '.\run\run_STb4_FullPerfCapa.bat' p3 '-JLOAD_FACTORS=1.0,1.25,1.5,1.75'
+& '.\run\run_STb4_FullPerfCapa.bat' p1 '-JSEND_ONLY=M'
+& '.\run\run_STb4_FullPerfCapa.bat' p1 '-JSEND_ONLY=IN:M'
+    カンマ・空白・小数点を含む -J オプションは、例のように引数全体を引用符で囲みます。
+
+(B) PowerShell スクリプトを直接起動（.bat と同じ本体・オプション）
+    (2)-(4) の環境設定を行った PowerShell で実行します。-File の後にスクリプトとその引数を置きます。
+Set-Location -LiteralPath 'C:\jmeter_test'
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File '.\warmup\warmup.ps1' -TargetFile '.\warmup\STb4_FullPerfCapa_targets.txt'
+if ($LASTEXITCODE -ne 0) { throw 'ウォームアップが失敗しました。接続先を確認してください。' }
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File '.\run\run_STb4_FullPerfCapa.ps1' p0 --plan
+if ($LASTEXITCODE -ne 0) { throw '実行計画を確認できませんでした。設定を確認してください。' }
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File '.\run\run_STb4_FullPerfCapa.ps1' p0
+if ($LASTEXITCODE -ne 0) { throw '試験が正常終了していません。実行結果とログを確認してください。' }
+
+(C) コマンドプロンプト / bat から実行
+    次のブロックは run_p0.bat などに保存して実行できます。JAVA_HOME と配置先を環境に合わせて変更します。
+    別の bat から呼ぶ場合は call を使い、終了コードを直後に確認します。
+@echo off
+setlocal
+set "JAVA_HOME=C:\tools\jdk-17"
+set "JMETER_HOME=C:\apache-jmeter-5.6.3"
+set "PATH=%JAVA_HOME%\bin;%JMETER_HOME%\bin;%PATH%"
+set "HEAP=-Xms4g -Xmx4g -XX:MaxMetaspaceSize=512m"
+cd /d "C:\jmeter_test"
+if errorlevel 1 exit /b %ERRORLEVEL%
+call "warmup\warmup.bat" -TargetFile "warmup\STb4_FullPerfCapa_targets.txt"
+if errorlevel 1 exit /b %ERRORLEVEL%
+call "run\run_STb4_FullPerfCapa.bat" p0 --plan
+if errorlevel 1 exit /b %ERRORLEVEL%
+call "run\run_STb4_FullPerfCapa.bat" p0
+exit /b %ERRORLEVEL%
+
+(D) JMeter を直接実行する場合（P1 の例）
+    (A) と同じ環境設定・ウォームアップを行い、RESULT: OK を確認してから実行します。
+    この方法では実行スクリプトの y/N 確認・run_summary・結果 ZIP は作られません。
+    定常稼働へ移行するときは、別の PowerShell で結果フォルダに指示のファイルを作ります（JMeter が 1 秒以内に受け付けます）:
+    New-Item -ItemType File -Path 'C:\jmeter_test\results\<RUN_ID>\steady_<RUN_ID>.flag'（中止は stop_<RUN_ID>.flag。<RUN_ID> は下の $runId の値）
+$runId = 'P1_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff')
+$out = Join-Path 'C:\jmeter_test\results' $runId
+New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+Set-Location -LiteralPath 'C:\jmeter_test'
+& "$env:JMETER_HOME\bin\jmeter.bat" -n -t 'STb4_FullPerfCapa.jmx' -q 'props\STb4_FullPerfCapa_env.properties' -q 'props\STb4_FullPerfCapa_p1_peak.properties' -d "$env:JMETER_HOME" "-Jsaveservice_properties=$env:JMETER_HOME\bin\saveservice.properties" "-JRUN_ID=$runId" "-JRESULT_DIR=$out" "-JJTL_FILE=$out\result_$runId.jtl" -l "$out\result_$runId.jtl" -j "$out\jmeter_$runId.log" -e -o "$out\report_all"
+if ($LASTEXITCODE -ne 0) { throw 'JMeter が異常終了しました。ログを確認してください。' }
+    デバッグログは '-JDEBUG_LOG=true'、送信対象の絞り込みは '-JSEND_ONLY=IN:M' などを追加します。
+
+長時間の試験:
+    先に --plan で確認し、ウォームアップ成功後に --yes を付けて起動すれば、開始前の入力待ちを省略できます。
+    ウィンドウを閉じる・Windows からサインアウトする操作で試験を止めないよう、長時間実行はタスクスケジューラの
+    「ユーザーがログオンしているかどうかにかかわらず実行する」で上記 (C) の bat を起動する運用も可能です。
+    その場合は p0 --plan を p2 --plan に、最後の p0 を p2 --yes に変更し、環境変数とファイル権限を実行ユーザーで確認します。
+    この場合も、立ち上がりは run\run_STb4_FullPerfCapa.bat status（または結果フォルダの perf_status_<RUN_ID>.txt）で確認し、OK なら steady で移行します。
+    スケジュール時刻を設定し、タスクの多重起動を避け、実行時間の上限を試験の所要時間より長く設定してください。
+
+================================================================================
+4. 負荷パターン（props のファイル）
+================================================================================
+  P0: STb4_FullPerfCapa_p0_smoke.properties   疎通確認（10% / Ramp-Up 1 分 → 定常稼働の指示を待つ → 指示の後 約 4 分）
+  P1: STb4_FullPerfCapa_p1_peak.properties    ピーク負荷（100% / Ramp-Up 10 分 → 指示を待つ → 指示の後 約 60 分）
+  P2: STb4_FullPerfCapa_p2_longrun.properties ロングラン（100% / Ramp-Up 10 分 → 指示を待つ → 指示の後 約 180 分）
+  P3: STb4_FullPerfCapa_p3_step.properties    段階増加（100%→125%→150% / Ramp-Up 10 分 → 指示を待つ → 指示の後 約 100 分）
+  環境: STb4_FullPerfCapa_env.properties（接続先・送信量・スレッド数・定常稼働への移行・JTL / HTTP クライアント）
+  -q で環境 → パターンの順に読み込み、後のファイル・-J が優先されます。上の時間は既定値の目安です。
+  所要時間は「Ramp-Up ＋ 定常稼働の指示を待った時間 ＋ 指示の後の時間」です。指示を待つ上限は STARTUP_WAIT_SEC（既定 3600 秒）です。
+  実際の設定・送信対象は --plan で確認します。ステージ1 は指示の時刻から評価区間（EVAL）で、送信量の目標との差を判定します。
+
+================================================================================
+5. この JMX のプロパティ（PowerShell 用の -J 引数例）
+================================================================================
+以下は JMX の既定値です。編集済み props の値は反映しません。実行時の設定は --plan を確認してください。
+RUN_ID / RESULT_DIR は実行スクリプトが実行ごとに指定します。
+  '-JPATTERN=P1'
+      負荷パターン（P0 = 疎通確認 / P1 = ピーク負荷 / P2 = ロングラン / P3 = 段階増加）。通常は -q のパターンのファイルで指定。既定値: P1
+  '-JLOAD_FACTORS='
+      負荷倍率（カンマ区切りで段階を並べる。例: 1.0,1.25,1.5,1.75。空欄 = PATTERN の既定値）。既定値: （空欄）
+  '-JRAMPUP_SEC='
+      0 件/s から 1 段目まで増やす秒数（スレッドを順に起動する。その後は定常稼働の指示を待つ。空欄 = PATTERN の既定値）。既定値: （空欄）
+  '-JHOLD_SEC='
+      各段階の定常（持続）秒数。ステージ1 は定常稼働の指示の時刻から（空欄 = PATTERN の既定値）。既定値: （空欄）
+  '-JSTEP_RAMP_SEC='
+      段階間の Ramp-Up 秒数（2 段目以降。空欄 = PATTERN の既定値）。既定値: （空欄）
+  '-JSETTLE_SEC='
+      2 段目以降の段階間 Ramp-Up の後で評価から除く安定待ちの秒数（ステージ1 は指示の時刻から評価区間。0 = 除かない。空欄 = PATTERN の既定値）。既定値: （空欄）
+  '-JBG_SCALE_MODE=follow'
+      背景負荷の倍率（follow = 計測と同じ倍率 / fixed = 1 段目の倍率で固定）。既定値: follow
+  '-JMEAS_MODE=independent'
+      計測 API の呼び出し方（independent = 独立送信 / chain = 1 反復で計測 API を上から順に送信）。既定値: independent
+  '-JCHAIN_GAP_MS=0'
+      chain のときの、前の API の応答受信から次の API の送信までの間隔（ミリ秒）。既定値: 0
+  '-JSEND_ONLY='
+      送信対象の絞り込み（空欄 = すべての API を送信）。条件 = API番号（API01 等）/ APIラベル / 集計グループ（IN / SF など。- = 集計グループなし）/ 負荷区分（M = 計測 / B = 背景）/ 集計グループ:負荷区分（例: IN:M）。カンマ区切りで並べた条件のどれかに当てはまる API だけを送信し、ログ・JTL・監視・集計（perf_summary）の対象にします（例: -JSEND_ONLY=API01 / -JSEND_ONLY=API02 / -JSEND_ONLY=B / -JSEND_ONLY=IN:M）。既定値: （空欄）
+  '-JTOLERANCE_PCT=5'
+      評価区間の送信量の許容誤差（±%。集計 CSV の判定に使用）。既定値: 5
+  '-JCTRL_INTERVAL_MS=1000'
+      負荷倍率コントローラの更新周期（ミリ秒）。既定値: 1000
+  '-JMONITOR_SEC=30'
+      実行中の状況表示と立ち上がりの判定の間隔（秒。1 以上）。コンソールの [監視] の行に、API 別の Active スレッド数（動作中のスレッド数）・送信量と、立ち上げの間は立ち上がりの推移（Active・達成率・平均応答時間・使用率）・判定を表示します。既定値: 30
+  '-JSTARTUP_WAIT_SEC=3600'
+      定常稼働の指示（実行スクリプトの steady・結果フォルダの steady_<RUN_ID>.flag）を待つ上限（秒。Ramp-Up の終わりから）。過ぎると試験を終了します（集計 CSV は出力）。既定値: 3600
+  '-JREADY_COUNT=3'
+      立ち上がりの判定（◎）に必要な、条件（全スレッドの起動・送信量が目標の ±TOLERANCE_PCT% 以内・エラー率 READY_ERROR_PCT% 以下）を続けて満たす回数（MONITOR_SEC 秒ごと）。既定値: 3
+  '-JREADY_ERROR_PCT=1'
+      立ち上がりの判定（◎）のエラー率の上限（%）。既定値: 1
+  '-JSTEADY_SUMMARY_ONLY=false'
+      定常稼働移行後の監視表示の切替（false = 既定。JMeter の summary 表示に続けて [監視] の拡張表示を行う / true = 立ち上げ中は通常通り [監視] の推移・判定を表示し、定常稼働への移行後は JMeter CLI 標準の summary 表示のみを行い画面描画負荷を抑える。実行スクリプトは --steady-summary-only でも指定可）。既定値: false
+  '-JDESIGN_RT_SEC_M=3'
+      スレッド数の算出に使う設計応答時間（秒）：計測 API。既定値: 3
+  '-JDESIGN_RT_SEC_B=3'
+      スレッド数の算出に使う設計応答時間（秒）：背景負荷 API。既定値: 3
+  '-JTHREAD_SAFETY=1.2'
+      スレッド数の算出に使う安全係数。既定値: 1.2
+  '-JTHREAD_MIN=2'
+      1 スレッドグループの最小スレッド数。既定値: 2
+  '-JM00_THREADS=0'
+      連続実行モード（MEAS_MODE=chain）のスレッド数（0 = 自動算出）。既定値: 0
+  '-JCONNECT_TIMEOUT=5000'
+      接続タイムアウト（ミリ秒）。既定値: 5000
+  '-JRESPONSE_TIMEOUT=30000'
+      応答タイムアウト（ミリ秒）。既定値: 30000
+  "-JRESULT_DIR=$out"
+      実行計画・集計 CSV・区間時刻表・エラー詳細（error_detail.xml）の出力先。上のコマンドでは "$out" を指定しています。既定値: results
+  "-JRUN_ID=$runId"
+      実行 ID（出力ファイル名に付与。空欄 = 開始時刻）。上のコマンドでは "$runId" を指定しています。既定値: ${__time(yyyyMMdd_HHmmss)}
+  '-JJTL_FILE='
+      結果 JTL のパス（区間別レポート作成コマンドの出力にのみ使用）。既定値: （空欄）
+  '-JDEBUG_LOG='
+      デバッグログ（1 リクエスト 1 行: 送信先 URL・HTTP ステータスコード・レスポンスメッセージ・リクエストボディ・リクエストヘッダ・エラーメッセージ）の出力先（空欄・false = 出力しない（本番）/ true = RESULT_DIR の debug_requests_<RUN_ID>.txt / それ以外 = ファイルのパス）。実行スクリプトでは --debug を付けると指定されます。既定値: （空欄）
+  '-JINFLUXDB_URL=http://influxdb.example.local:8086/write?db=jmeter'
+      リアルタイム監視（Backend Listener。既定は無効）の InfluxDB の送信先。既定値: http://influxdb.example.local:8086/write?db=jmeter
+  '-JINTRA_PROTOCOL=https'
+      共通変数（設定 user_variables）。JMX の中の ${名前} で参照されます。既定値: https
+  '-JINTRA_HOST=intra-api.example.local'
+      共通変数（設定 user_variables）。JMX の中の ${名前} で参照されます。既定値: intra-api.example.local
+  '-JINTRA_PORT=443'
+      共通変数（設定 user_variables）。JMX の中の ${名前} で参照されます。既定値: 443
+  '-JSF_PROTOCOL=https'
+      共通変数（設定 user_variables）。JMX の中の ${名前} で参照されます。既定値: https
+  '-JSF_HOST=sf-api.example.local'
+      共通変数（設定 user_variables）。JMX の中の ${名前} で参照されます。既定値: sf-api.example.local
+  '-JSF_PORT=443'
+      共通変数（設定 user_variables）。JMX の中の ${名前} で参照されます。既定値: 443
+  '-JAPI01_THREADS=0'
+      API01 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI02_THREADS=0'
+      API02 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI03_THREADS=0'
+      API03 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI04_THREADS=0'
+      API04 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI05_THREADS=0'
+      API05 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI06_THREADS=0'
+      API06 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI07_THREADS=0'
+      API07 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI08_THREADS=0'
+      API08 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI09_THREADS=0'
+      API09 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI10_THREADS=0'
+      API10 のスレッド数（0 = 自動算出）。既定値: 0
+  '-JAPI01_RATE_PH=220000'
+      API01 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 220000
+  '-JAPI02_RATE_PH=220000'
+      API02 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 220000
+  '-JAPI03_RATE_PH=324'
+      API03 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 324
+  '-JAPI04_RATE_PH=9900'
+      API04 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 9900
+  '-JAPI05_RATE_PH=576'
+      API05 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 576
+  '-JAPI06_RATE_PH=108'
+      API06 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 108
+  '-JAPI07_RATE_PH=8820'
+      API07 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 8820
+  '-JAPI08_RATE_PH=8712'
+      API08 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 8712
+  '-JAPI09_RATE_PH=4896'
+      API09 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 4896
+  '-JAPI10_RATE_PH=2232'
+      API10 の 100% 時の送信量（件/時。0 = 送信しない）。既定値: 2232
+  '-JAPI01_DATA_FILE=data/M01_hanbai_joken_check.csv'
+      API01 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/M01_hanbai_joken_check.csv
+  '-JAPI01_HEADER_FILE=data/M01_hanbai_joken_check_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/M01_hanbai_joken_check_headers.csv
+  '-JAPI02_DATA_FILE=data/M02_reihyo_simulation.csv'
+      API02 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/M02_reihyo_simulation.csv
+  '-JAPI02_HEADER_FILE=data/M02_reihyo_simulation_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/M02_reihyo_simulation_headers.csv
+  '-JAPI03_HEADER_FILE=data/API03_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API03_headers.csv
+  '-JAPI03_DATA_FILE=data/B01_hanbai_joken_check.csv'
+      API03 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/B01_hanbai_joken_check.csv
+  '-JAPI04_HEADER_FILE=data/API04_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API04_headers.csv
+  '-JAPI04_DATA_FILE=data/B02_keiyaku_naiyo_shokai_kana.csv'
+      API04 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/B02_keiyaku_naiyo_shokai_kana.csv
+  '-JAPI05_HEADER_FILE=data/API05_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API05_headers.csv
+  '-JAPI05_DATA_FILE=data/B03_kokyaku_joho_shokai_fastid.csv'
+      API05 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/B03_kokyaku_joho_shokai_fastid.csv
+  '-JAPI06_HEADER_FILE=data/API06_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API06_headers.csv
+  '-JAPI06_DATA_FILE=data/B04_moshikomi_shinchoku_shokai.csv'
+      API06 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/B04_moshikomi_shinchoku_shokai.csv
+  '-JAPI07_HEADER_FILE=data/API07_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API07_headers.csv
+  '-JAPI07_DATA_FILE=data/B05_keiyaku_naiyo_shokai_shoken.csv'
+      API07 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/B05_keiyaku_naiyo_shokai_shoken.csv
+  '-JAPI08_HEADER_FILE=data/API08_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API08_headers.csv
+  '-JAPI08_DATA_FILE=data/B06_kakaku_shisan_shokai_sonota.csv'
+      API08 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/B06_kakaku_shisan_shokai_sonota.csv
+  '-JAPI09_HEADER_FILE=data/API09_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API09_headers.csv
+  '-JAPI09_DATA_FILE=data/B07_kokyaku_joho_shokai_keiyaku.csv'
+      API09 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/B07_kokyaku_joho_shokai_keiyaku.csv
+  '-JAPI10_HEADER_FILE=data/API10_headers.csv'
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API10_headers.csv
+  '-JAPI10_DATA_FILE=data/B08_kokyaku_joho_shokai_fastid.csv'
+      API10 のテストデータ（相対パスは JMX のフォルダ基準）。既定値: data/B08_kokyaku_joho_shokai_fastid.csv
+
+================================================================================
+6. 実行後の確認（実行スクリプトが表示した RUN_ID に置き換え）
+================================================================================
+$runId = '<RUN_ID>'
+$out = Join-Path 'C:\jmeter_test\results' $runId
+Get-ChildItem -LiteralPath $out
+Select-String -LiteralPath (Join-Path $out "jmeter_$runId.log") -Pattern 'PERF' -Encoding Default | Select-Object -Last 40
+Select-String -LiteralPath (Join-Path $out "jmeter_$runId.log") -SimpleMatch 'PERF 監視' -Encoding Default
+    jmeter.log は Java の既定の文字コード（日本語の Windows は MS932）のため、Windows PowerShell 5.1 では -Encoding Default で読みます。
+    PERF 監視 の行は、全スレッドの起動・立ち上がりの条件（◎）・定常稼働への移行（★）・評価区間の開始の時刻です。
+Get-Content -LiteralPath (Join-Path $out "debug_requests_$runId.txt") -Encoding UTF8 -Tail 20 -Wait
+    Get-Content -Wait は --debug の場合に使います。Ctrl+C で表示だけ終了します。
+Select-String -LiteralPath (Join-Path $out "debug_requests_$runId.txt") -SimpleMatch ' | NG | ' -Encoding UTF8
+  result_<RUN_ID>.jtl           : リクエストの結果
+  jmeter_<RUN_ID>.log           : JMeter ログ
+  perf_summary_<RUN_ID>.csv     : API 別・小計・総合計 × 段階 × 区間の送信量・判定・エラー・応答時間
+  perf_minutely_<RUN_ID>.csv    : 1 分ごとの API 別送信件数
+  perf_windows_<RUN_ID>.csv     : 区間の開始・終了時刻
+  perf_plan_<RUN_ID>.txt        : 実行計画（定常稼働の指示の後に、確定した区間と総実行時間を追記）
+  perf_status_<RUN_ID>.txt      : 実行状況（立ち上げ中 / 定常稼働中 / 終了・立ち上がりの判定・最新の [監視] の表示）
+  steady_<RUN_ID>.flag          : 定常稼働の指示のファイル（steady が作成。stop の場合は stop_<RUN_ID>.flag）
+  perf_report_cmds_<RUN_ID>.txt : 区間・集計グループ別の HTML レポート作成コマンド（bash 用。Windows は下の例を参照）
+  report_all\index.html        : 全区間の HTML レポート
+  run_summary_<RUN_ID>.txt      : 実行スクリプトの計画・実行結果
+  debug_requests_<RUN_ID>.txt   : --debug の場合のリクエストごとの記録
+  results\<RUN_ID>.zip          : 結果の ZIP（実行スクリプトが作成）
+  終了コード 0 だけでは試験の合格を意味しません。JTL・ログ・集計 CSV の判定も確認してください。
+
+    試験完了後、ステージ 1 の評価区間だけの HTML レポートを Windows で作る例:
+    この端末でも「2. (4)」の環境変数を設定します。出力先は未作成のフォルダを指定してください。
+$eval = Import-Csv -LiteralPath (Join-Path $out "perf_windows_$runId.csv") -Encoding UTF8 | Where-Object { $_.PHASE -eq 'EVAL' -and $_.STAGE_NO -eq '1' } | Select-Object -First 1
+if ($null -eq $eval) { throw 'ステージ 1 の評価区間が見つかりません。区間時刻表を確認してください。' }
+$reportOut = Join-Path $out 'report_S1_EVAL_ALL'
+& "$env:JMETER_HOME\bin\jmeter.bat" -g (Join-Path $out "result_$runId.jtl") "-Jjmeter.reportgenerator.start_date=$($eval.REPORT_START_DATE)" "-Jjmeter.reportgenerator.end_date=$($eval.REPORT_END_DATE)" -o $reportOut
+if ($LASTEXITCODE -ne 0) { throw 'HTML レポートを生成できませんでした。出力先とログを確認してください。' }
+    グループ別の絞り込みは、perf_report_cmds の sample_filter の正規表現を参考にして、
+    '-Jjmeter.reportgenerator.sample_filter=正規表現' のように引数全体を引用符で囲んで追加します。
+
+================================================================================
+7. 実行中の停止（サーバ上の別の PowerShell で実行）
+================================================================================
+& 'C:\jmeter_test\run\run_STb4_FullPerfCapa.bat' stop
+    状況を表示して y で中止を指示します（実行中のリクエストの完了を待って停止し、集計 CSV・ZIP を作ります。Java は不要です）。
+    以下は JMeter の機能で止める場合です。この端末でも「2. (4)」の環境変数を設定し、java -version が成功することを確認します。
+& 'C:\apache-jmeter-5.6.3\bin\shutdown.cmd'
+    実行中のリクエストの完了を待って停止します。集計・ZIP の作成が終わるまで実行側のウィンドウを閉じません。
+& 'C:\apache-jmeter-5.6.3\bin\stoptest.cmd'
+    すぐに停止する場合に使用します。JMeter を別の場所に置いた場合はパスを変更してください。
+    タスクマネージャーなどで Java を強制終了すると、集計・HTML レポート・ZIP が完成しないことがあります。

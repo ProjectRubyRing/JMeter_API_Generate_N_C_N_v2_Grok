@@ -1,0 +1,12 @@
+﻿No,有効,API名,メソッド,URL,ボディ形式,リクエストボディ,期待ステータス,負荷区分,送信量(件/時),集計グループ,データファイル,備考,ヘッダ
+#説明,Y / N,任意,POST,${INTRA_*} / ${SF_*} の接続先 + API のパス【要置換】,json,${APIの本文の変数},空欄 = 2xx,計測 / 背景,件/時（100%）,IN / SF,テストデータ（CSV）,任意,名前: 値（改行区切り）
+1,Y,販売条件チェック,POST,${INTRA_PROTOCOL}://${INTRA_HOST}:${INTRA_PORT}/TODO/m01/hanbai-joken-check,json,${M01_BODY},,計測,220000,IN,data/M01_hanbai_joken_check.csv,計測対象API（イントラAPIコンテナ）。55000件/時 × 4回 = 220000件/時（61.11件/s）,User-ID: xxxxxx
+2,Y,例表シミュレーション算出,POST,${INTRA_PROTOCOL}://${INTRA_HOST}:${INTRA_PORT}/TODO/m02/reihyo-simulation,json,${M02_BODY},,計測,220000,IN,data/M02_reihyo_simulation.csv,計測対象API（イントラAPIコンテナ）。220000件/時（61.11件/s）,User-ID: xxxxxx
+3,Y,販売条件チェック,POST,${INTRA_PROTOCOL}://${INTRA_HOST}:${INTRA_PORT}/TODO/b01/hanbai-joken-check,json,${B01_BODY},,背景,324,IN,data/B01_hanbai_joken_check.csv,背景負荷API（イントラAPIコンテナ）。包括後 0.09件/s,User-ID: xxxxxx
+4,Y,契約内容照会（契約者名カナ）,POST,${INTRA_PROTOCOL}://${INTRA_HOST}:${INTRA_PORT}/TODO/b02/keiyaku-naiyo-shokai-kana,json,${B02_BODY},,背景,9900,IN,data/B02_keiyaku_naiyo_shokai_kana.csv,背景負荷API（イントラAPIコンテナ）。包括後 2.75件/s,User-ID: xxxxxx
+5,Y,顧客情報照会（FASTお客様ID）,POST,${INTRA_PROTOCOL}://${INTRA_HOST}:${INTRA_PORT}/TODO/b03/kokyaku-joho-shokai-fastid,json,${B03_BODY},,背景,576,IN,data/B03_kokyaku_joho_shokai_fastid.csv,背景負荷API（イントラAPIコンテナ）。包括後 0.16件/s,User-ID: xxxxxx
+6,Y,申込進捗状況照会,POST,${INTRA_PROTOCOL}://${INTRA_HOST}:${INTRA_PORT}/TODO/b04/moshikomi-shinchoku-shokai,json,${B04_BODY},,背景,108,IN,data/B04_moshikomi_shinchoku_shokai.csv,背景負荷API（イントラAPIコンテナ）。包括後 0.03件/s,User-ID: xxxxxx
+7,Y,契約内容照会（証券番号）,POST,${SF_PROTOCOL}://${SF_HOST}:${SF_PORT}/TODO/b05/keiyaku-naiyo-shokai-shoken,json,${B05_BODY},,背景,8820,SF,data/B05_keiyaku_naiyo_shokai_shoken.csv,背景負荷API（SalesforceAPIコンテナ）。包括後 2.45件/s,User-ID: xxxxxx
+8,Y,価格試算照会（その他訂正用）,POST,${SF_PROTOCOL}://${SF_HOST}:${SF_PORT}/TODO/b06/kakaku-shisan-shokai-sonota,json,${B06_BODY},,背景,8712,SF,data/B06_kakaku_shisan_shokai_sonota.csv,背景負荷API（SalesforceAPIコンテナ）。包括後 2.42件/s,User-ID: xxxxxx
+9,Y,顧客情報照会（契約番号）,POST,${SF_PROTOCOL}://${SF_HOST}:${SF_PORT}/TODO/b07/kokyaku-joho-shokai-keiyaku,json,${B07_BODY},,背景,4896,SF,data/B07_kokyaku_joho_shokai_keiyaku.csv,背景負荷API（SalesforceAPIコンテナ）。包括後 1.36件/s,User-ID: xxxxxx
+10,Y,顧客情報照会（FASTお客様ID）,POST,${SF_PROTOCOL}://${SF_HOST}:${SF_PORT}/TODO/b08/kokyaku-joho-shokai-fastid,json,${B08_BODY},,背景,2232,SF,data/B08_kokyaku_joho_shokai_fastid.csv,背景負荷API（SalesforceAPIコンテナ）。包括後 0.62件/s,User-ID: xxxxxx

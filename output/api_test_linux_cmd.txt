@@ -1,0 +1,297 @@
+################################################################################
+#  JMeter CLI の実行コマンド（Linux サーバ用）
+#    JMX          : api_test.jmx
+#    テストプラン : APIテスト
+#    作成         : jmeter_api_tool 1.5.0（2026-11-22 19:44:11）
+################################################################################
+このファイルは、JMX を Linux サーバに持ち込み、JMeter の CLI（非 GUI）モードで実行するためのコマンドと、
+各パラメータの説明です。-J で指定している値は JMX の既定値です。必要に応じて書き換えてから実行してください。
+
+================================================================================
+1. 前提
+================================================================================
+- Java 17（8 以上）と Apache JMeter 5.6.3 がインストールされていること（例: /opt/apache-jmeter-5.6.3）。
+  確認: java -version / jmeter -v
+  インストール・環境変数・OS の上限などの設定方法は、下の「2.」の移送ガイド (4) を参照してください。
+- jmeter にパスが通っていない場合は、下のコマンドの jmeter を /opt/apache-jmeter-5.6.3/bin/jmeter のように
+  フルパスで書いてください。
+- JMeter の前に、ウォームアップ（warmup/warmup.sh）を実行します（「3. 実行コマンド」の (A)）。接続先の名前解決と TCP 接続を、
+  成功するまで繰り返して確認するスクリプトです。bash・getent・timeout を使います（一般的な Linux には標準で入っています）。
+
+================================================================================
+2. サーバに持ち込むファイルと移送の手順（JMX と同じフォルダ構成で配置します）
+================================================================================
+  JMX を置くフォルダ（例: /opt/jmeter_test）
+    api_test.jmx                 テスト計画（JMX）
+    data/testdata.csv            CSV データ（CSV_FILE）
+    data/testdata.xlsx           Excel データ（EXCEL_FILE）
+    data/API01_headers.csv       API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）（API01_HEADER_FILE）
+    data/API02_headers.csv       API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）（API02_HEADER_FILE）
+    data/API03_headers.csv       API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）（API03_HEADER_FILE）
+    data/API04_headers.csv       API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）（API04_HEADER_FILE）
+    warmup/warmup.sh             ウォームアップ（接続先の名前解決・TCP 接続を確認。JMeter の前に実行。Linux 用）
+    warmup/warmup.bat            ウォームアップ（Windows 用の起動ファイル。Linux では不要）
+    warmup/warmup.ps1            ウォームアップ（Windows 用の本体。.bat から起動。Linux では不要）
+    warmup/api_test_targets.txt  ウォームアップの対象（JMX の接続先。接続先を変える場合は書き換え）
+
+  ※ 相対パスは JMX のフォルダが基準です。ファイルが無いと CSV データ読込などの要素がエラーになるため、
+     使わない要素は JMX から削除するか、ファイルを配置してください。
+  ※ warmup/api_test_targets.txt（ウォームアップの対象）には、JMX の接続先を既定値で書いています。-JHOST= などで
+     接続先を変える場合は、このファイルも同じ値（ホスト名:ポート）に書き換えてください。
+
+--------------------------------------------------------------------------------
+Linux サーバへの移送ガイド（api_test.jmx）
+  流れ: (1) アーカイブを作る → (2) サーバへ転送する → (3) サーバで展開する → (4) サーバの環境を整える
+        → (5) 実行する → (6) 結果を回収する
+--------------------------------------------------------------------------------
+(1) 転送用アーカイブの作成（この PC。JMX のあるフォルダで実行します）
+    アーカイブ api_test_bundle.tar.gz に入れるもの（フォルダは中身ごと）: api_test.jmx api_test_linux_cmd.txt data warmup
+    ■ Windows の PowerShell（Windows 10 / 11 に標準で入っている tar.exe を使います）
+        cd "<この JMX のあるフォルダ>"
+        tar.exe -czf api_test_bundle.tar.gz api_test.jmx api_test_linux_cmd.txt data warmup
+        tar.exe -tzf api_test_bundle.tar.gz                       # 中身の一覧を表示して確認
+    ■ Git Bash / Linux / macOS
+        cd "<この JMX のあるフォルダ>"
+        tar -czf api_test_bundle.tar.gz api_test.jmx api_test_linux_cmd.txt data warmup
+        tar -tzf api_test_bundle.tar.gz                           # 中身の一覧を表示して確認
+    ■ zip で作る場合（Linux / macOS。サーバ側に unzip が必要です。Git Bash には zip コマンドがありません）
+        zip -r api_test_bundle.zip api_test.jmx api_test_linux_cmd.txt data warmup
+        ※ Windows PowerShell 5.1 の Compress-Archive で作った zip は、フォルダの区切りが「\」で記録され、Linux の unzip で
+           正しいフォルダに展開されないことがあります。Windows では上の tar.exe を使ってください。
+    注意:
+      - 実行結果のフォルダ（result/・results/）や退避ファイル（*.bak）は入れません（上のコマンドは必要なものだけを指定しています）。
+      - アクセストークンのファイルや接続先を書いたファイルは機密情報です。転送の経路と、サーバ上の置き場所の権限に注意してください。
+      - ファイル名・フォルダ名は英数字にしてください（日本語の名前は、Windows と Linux の間で文字化けすることがあります）。
+
+(2) サーバへの転送（この PC で実行。ユーザー名・サーバ名・転送先は環境に合わせて書き換えます）
+        scp api_test_bundle.tar.gz ユーザー@サーバ:/tmp/
+        scp -o ProxyJump=ユーザー@踏み台サーバ api_test_bundle.tar.gz ユーザー@サーバ:/tmp/     # 踏み台サーバを経由する場合
+    - WinSCP や Tera Term（ファイル → SSH SCP）でも転送できます。WinSCP は転送モードを「バイナリ」にしてください
+      （「テキスト」で転送すると、アーカイブが壊れます）。
+    - 転送後に壊れていないことを確かめる場合（同じ値になれば正常）:
+        Get-FileHash api_test_bundle.tar.gz -Algorithm SHA256     # この PC（PowerShell）
+        sha256sum api_test_bundle.tar.gz                          # この PC（Git Bash）・サーバ
+
+(3) サーバ上での展開（サーバにログインして実行。置き場所の例: /opt/jmeter_test）
+        sudo mkdir -p /opt/jmeter_test && sudo chown "$(id -un):$(id -gn)" /opt/jmeter_test   # sudo が使えない場合: mkdir -p ~/jmeter_test
+        cd /opt/jmeter_test
+        tar -xzf /tmp/api_test_bundle.tar.gz                      # zip の場合: unzip -o /tmp/api_test_bundle.zip
+        sed -i 's/\r$//' warmup/*.sh                      # 改行コードを LF にそろえる（CRLF が混ざっていても動くように。何度実行してもよい）
+        chmod +x warmup/*.sh                              # 実行権限を付ける（Windows で作ったアーカイブには実行権限が入りません）
+        ls -l . warmup                                    # api_test.jmx・warmup/（とデータファイルのフォルダ）があること
+    - 同じ場所に前回のファイルがある場合、展開すると同じ名前のファイルは上書きされます。サーバ上で warmup/api_test_targets.txt を
+      書き換えている場合は、先に cp -a warmup/api_test_targets.txt warmup/api_test_targets.txt.bak で退避してください。
+    - 「bad interpreter」「$'\r': command not found」と表示された場合は、改行コードが CRLF のままです（上の sed を実行します）。
+    - 「Permission denied」と表示された場合は、実行権限がありません（上の chmod を実行します）。
+
+(4) サーバの環境設定（初回だけ。設定済みの項目は確認だけ行います）
+    a. Java（17 を推奨。8 以上で動きます）
+        java -version                                     # 例: openjdk version "17.0.x"
+        sudo dnf install -y java-17-openjdk-headless      # RHEL 9 / Rocky Linux / AlmaLinux で未導入の場合
+        sudo apt-get install -y openjdk-17-jre-headless   # Ubuntu / Debian で未導入の場合
+        ※ インターネットに出られないサーバでは、別の PC で入手した JDK（tar.gz）を転送して展開し、
+           export JAVA_HOME=/opt/jdk-17 と export PATH="$JAVA_HOME/bin:$PATH" を設定します。
+    b. Apache JMeter 5.6.3（プラグインは不要です）
+        入手先: https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.6.3.tgz
+        （サーバから取得できない場合は、この PC で取得し、(2) と同じ方法で /tmp/ に転送します）
+        sudo tar -xzf /tmp/apache-jmeter-5.6.3.tgz -C /opt          # /opt/apache-jmeter-5.6.3 ができます
+        /opt/apache-jmeter-5.6.3/bin/jmeter -v                       # 5.6.3 と表示されること
+    c. 環境変数（~/.bashrc の末尾に追記し、source ~/.bashrc で反映します。ログインし直しても有効です）
+        export JMETER_HOME=/opt/apache-jmeter-5.6.3
+        export PATH="$JMETER_HOME/bin:$PATH"
+        export HEAP="-Xms1g -Xmx1g -XX:MaxMetaspaceSize=256m"      # JMeter のヒープ（サーバの空きメモリ（free -g）の半分以下が目安）
+        確認: echo "$JMETER_HOME" ; jmeter -v
+    d. OS の上限（スレッド・接続が多い試験の場合。目安: スレッド数の合計が 500 以上）
+        ulimit -n                                         # 開けるファイル数。1024 の場合は増やします
+        ulimit -n 65535                                   # このログインの間だけ変更（恒久的には /etc/security/limits.conf に「ユーザー名 - nofile 65535」）
+        ulimit -u                                         # プロセス・スレッド数の上限（スレッド数の合計より十分に大きいこと）
+        sysctl net.ipv4.ip_local_port_range               # 送信元ポートの範囲（接続を張り直す試験で不足する場合に広げます）
+    e. 時刻・文字コード
+        date                                              # サーバの時計が合っていること（結果の時刻はサーバの時計です。timedatectl でも確認できます）
+        locale                                            # 日本語のメッセージを表示するため UTF-8 にします（例: export LANG=C.UTF-8）。
+                                                          # 端末ソフト（Tera Term など）の文字コードも UTF-8 にします
+    f. ディスクの空き容量
+        df -h /opt/jmeter_test                            # 結果（JTL・HTML レポートなど）の出力先。目安: 100 万リクエストで JTL 約 150 MB
+    g. 試験対象への疎通（名前解決・ファイアウォール・プロキシ）
+        curl -sS -o /dev/null -w '%{http_code}\n' https://試験対象のホスト/
+        ※ プロキシを通す場合は、JMeter のオプション -H プロキシのホスト -P ポート を付けます。
+        ※ 名前解決と TCP 接続は、(5) のウォームアップ（warmup/warmup.sh）でも、JMeter の実行前に毎回確認します。
+    h. 接続先・テストデータ・アクセストークン
+        接続先は、api_test_linux_cmd.txt の「3. 実行コマンド」の -JHOST= / -JPROTOCOL= / -JPORT= を、実行する環境の値に書き換えます。
+        vi warmup/api_test_targets.txt                    # ウォームアップの対象も、同じ接続先（ホスト名:ポート）に書き換えます
+        テストデータ（CSV / Excel）は、実際のデータに差し替えます（CSV の文字コードは UTF-8。相対パスは JMX のフォルダが基準）。
+        アクセストークンを使う場合は、トークンのファイルを所定のフォルダに置きます（「2.」の一覧の ACCESS_TOKEN_DIR の行）。
+
+(5) 実行（JMeter の前に、ウォームアップで接続先の名前解決・TCP 接続を確認します）
+        cd /opt/jmeter_test
+        ./warmup/warmup.sh -f warmup/api_test_targets.txt          # ウォームアップ（「3. 実行コマンド」の (A)）。最後に「RESULT: OK」と表示されることを確認
+        api_test_linux_cmd.txt の「3. 実行コマンド」の (B) を貼り付けて実行します（結果は result/api_test_日時/ に出力されます）。
+    - 「RESULT: NG」と表示された場合は、JMeter を実行しません。失敗した接続先の名前解決・ネットワーク・ファイアウォールを確認してから、
+      もう一度ウォームアップを実行します。
+
+(6) 結果の回収
+        cd /opt/jmeter_test && tar -czf result.tar.gz result       # サーバで実行（zip が使える場合: zip -r result.zip result）
+        scp ユーザー@サーバ:/opt/jmeter_test/result.tar.gz .        # この PC で実行
+        tar -xzf result.tar.gz                                      # 展開（PowerShell では tar.exe -xzf result.tar.gz）
+        .\jmeter_report.bat -i result                               # Excel レポートの作成（Windows。最も新しい結果フォルダを使います）
+
+【参考】Windows の Git Bash を Linux サーバの代わりにして、手順を確かめる場合
+        mkdir -p ~/jmeter_test && cd ~/jmeter_test
+        tar -xzf "<アーカイブを作ったフォルダ>/api_test_bundle.tar.gz"      # Windows のパスは /c/Users/... の形で書きます
+        export PATH="/c/apache-jmeter-5.6.3/bin:$PATH"             # Windows に展開した JMeter のフォルダ（jmeter コマンドが使えるようになります）
+        java -version                                               # Windows の Java に PATH が通っていること
+        ./warmup/warmup.bat -TargetFile warmup/api_test_targets.txt      # ウォームアップ（Windows 用。warmup.bat が warmup.ps1 を起動します）
+        api_test_linux_cmd.txt の「3. 実行コマンド」の (B) を貼り付けて実行します。
+    - (4) の dnf / ulimit などの OS の設定と、chmod は不要です。
+    - Git Bash には getent コマンドが無いため、ウォームアップは warmup.sh の代わりに Windows 用の warmup.bat（warmup.ps1）を使います。
+
+================================================================================
+3. 実行コマンド（そのまま貼り付けて実行できます）
+================================================================================
+(A) ウォームアップ（JMeter の前に毎回実行します。接続先の名前解決・TCP 接続を、成功するまで繰り返して確認します）
+cd /opt/jmeter_test
+chmod +x warmup/warmup.sh
+./warmup/warmup.sh -f warmup/api_test_targets.txt
+
+    最後に「=== RESULT: OK ... You can start JMeter. ===」と表示されたら、(B) に進みます。
+    「RESULT: NG」と表示された場合は JMeter を実行せずに、失敗した接続先の名前解決（/etc/resolv.conf の DNS サーバ・
+    /etc/hosts）・ネットワーク・ファイアウォールを確認してから、もう一度 (A) を実行します。
+    オプション: -n 最大試行回数（既定 10）/ -i 再試行の間隔の秒数（既定 3）/ -t 1 回の確認のタイムアウト秒数（既定 5）/ -h ヘルプ
+
+(B) JMeter の実行
+cd /opt/jmeter_test
+RUN_DIR="result/api_test_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$RUN_DIR"
+export HEAP="-Xms1g -Xmx1g -XX:MaxMetaspaceSize=256m"
+jmeter -n -t api_test.jmx \
+  -l "$RUN_DIR/result.jtl" \
+  -j "$RUN_DIR/jmeter.log" \
+  -e -o "$RUN_DIR/report" \
+  -Jjmeter.save.saveservice.subresults=false \
+  -JRESULT_DIR="$RUN_DIR" \
+  -JTHREADS=1 \
+  -JRAMP_UP=1 \
+  -JLOOPS=1 \
+  -JTHROUGHPUT=600 \
+  -JPROTOCOL=https \
+  -JHOST=postman-echo.com \
+  -JPORT= \
+  -JCONNECT_TIMEOUT=10000 \
+  -JRESPONSE_TIMEOUT=30000 \
+  -JCSV_FILE=data/testdata.csv \
+  -JEXCEL_FILE=data/testdata.xlsx \
+  -JEXCEL_SHEET= \
+  -JLOG_RESPONSE=error \
+  -JLOG_MAX_CHARS=1000 \
+  -JCUSTOM_ERROR= \
+  -JAPI01_HEADER_FILE=data/API01_headers.csv \
+  -JAPI02_HEADER_FILE=data/API02_headers.csv \
+  -JAPI03_HEADER_FILE=data/API03_headers.csv \
+  -JAPI04_HEADER_FILE=data/API04_headers.csv \
+  -JENV=staging \
+  -JCLIENT_ID=jmeter-client \
+  -JAPI01_CUSTOM_ERROR= \
+  -JAPI02_CUSTOM_ERROR=
+
+1 行で書く場合:
+jmeter -n -t api_test.jmx -l "$RUN_DIR/result.jtl" -j "$RUN_DIR/jmeter.log" -e -o "$RUN_DIR/report" -Jjmeter.save.saveservice.subresults=false -JRESULT_DIR="$RUN_DIR" -JTHREADS=1 -JRAMP_UP=1 -JLOOPS=1 -JTHROUGHPUT=600 -JPROTOCOL=https -JHOST=postman-echo.com -JPORT= -JCONNECT_TIMEOUT=10000 -JRESPONSE_TIMEOUT=30000 -JCSV_FILE=data/testdata.csv -JEXCEL_FILE=data/testdata.xlsx -JEXCEL_SHEET= -JLOG_RESPONSE=error -JLOG_MAX_CHARS=1000 -JCUSTOM_ERROR= -JAPI01_HEADER_FILE=data/API01_headers.csv -JAPI02_HEADER_FILE=data/API02_headers.csv -JAPI03_HEADER_FILE=data/API03_headers.csv -JAPI04_HEADER_FILE=data/API04_headers.csv -JENV=staging -JCLIENT_ID=jmeter-client -JAPI01_CUSTOM_ERROR= -JAPI02_CUSTOM_ERROR=
+
+ウォームアップが成功した（RESULT: OK の）ときだけ JMeter を実行する場合は、&& でつなぎます。
+  例: ./warmup/warmup.sh -f warmup/api_test_targets.txt && jmeter -n -t ...（上と同じオプション）
+
+長時間の実行で端末を閉じても続ける場合は、コマンドの前に nohup、後ろに > "$RUN_DIR/console.log" 2>&1 & を付けます。
+  例: nohup jmeter -n -t ...（上と同じオプション） > "$RUN_DIR/console.log" 2>&1 &
+
+================================================================================
+4. JMeter のオプション
+================================================================================
+  -n                          CLI（非 GUI）モードで実行します。
+  -t JMX                      実行するテスト計画（JMX）。
+  -l ファイル                 全リクエストの結果（JTL。CSV 形式）の出力先。
+  -j ファイル                 JMeter の実行ログ（jmeter.log）の出力先。
+  -e                          テスト終了後に HTML レポートを作成します。
+  -o フォルダ                 HTML レポートの出力先（存在しないか空のフォルダ）。
+  -J名前=値                   JMeter プロパティ。JMX の ${__P(名前,既定値)} の値を実行時に変更します（下記 5.）。
+  -Jjmeter.save.saveservice.subresults=false
+                              リダイレクトなどのサブ結果を JTL に出力しません（件数が API の実行回数と一致します）。
+  -f                          （任意）既存の結果ファイル・レポートフォルダを削除してから実行します。
+  -H ホスト -P ポート         （任意）プロキシサーバー経由で接続します。
+  -L レベル                   （任意）ログレベル（例: -LDEBUG）。
+  環境変数 HEAP               JVM のヒープサイズ。スレッド数が多い場合は増やします（例: -Xms4g -Xmx4g）。
+
+================================================================================
+5. プロパティ（-J名前=値）の説明（この JMX で使用しているもの）
+================================================================================
+  -JTHREADS=1
+      スレッド数（同時に実行する仮想ユーザー数）。既定値: 1
+  -JRAMP_UP=1
+      ランプアップ秒数（全スレッドが起動し終わるまでの秒数）。既定値: 1
+  -JLOOPS=1
+      ループ回数（各スレッドが API を繰り返す回数。-1 = 無限。DURATION と併用）。既定値: 1
+  -JTHROUGHPUT=600
+      スループット制御の目標（1 分あたりの件数。メイン処理全体の合計。スループット制御を有効にした場合のみ）。既定値: 600
+  -JPROTOCOL=https
+      接続先のプロトコル（http / https）。既定値: https
+  -JHOST=postman-echo.com
+      接続先のホスト名。既定値: postman-echo.com
+  -JPORT=
+      接続先のポート番号（空欄 = http は 80 / https は 443）。既定値: （空欄）
+  -JCONNECT_TIMEOUT=10000
+      接続タイムアウト（ミリ秒）。既定値: 10000
+  -JRESPONSE_TIMEOUT=30000
+      応答タイムアウト（ミリ秒）。既定値: 30000
+  -JCSV_FILE=data/testdata.csv
+      CSV データファイル（相対パスは JMX のフォルダ基準）。既定値: data/testdata.csv
+  -JEXCEL_FILE=data/testdata.xlsx
+      Excel データファイル（相対パスは JMX のフォルダ基準）。既定値: data/testdata.xlsx
+  -JEXCEL_SHEET=
+      Excel データのシート名（空欄 = 先頭のシート）。既定値: （空欄）
+  -JRESULT_DIR="$RUN_DIR"
+      結果ログ（api_result.log）・JTL 出力（result_all.jtl）・エラー詳細（error_detail.xml）の出力先。上のコマンドでは "$RUN_DIR" を指定しています。既定値: ~/result
+  -JLOG_RESPONSE=error
+      結果ログへの本文の出力（none = 出力しない / error = 失敗時のみ / all = 全件）。既定値: error
+  -JLOG_MAX_CHARS=1000
+      結果ログに出力する本文の最大文字数。既定値: 1000
+  -JCUSTOM_ERROR=
+      全 API のカスタムエラー検証の有効/無効を一括切替（true / false。空欄 = 各 API の初期設定を使用。-JAPIxx_CUSTOM_ERROR が優先）。既定値: （空欄）
+  -JAPI01_HEADER_FILE=data/API01_headers.csv
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API01_headers.csv
+  -JAPI02_HEADER_FILE=data/API02_headers.csv
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API02_headers.csv
+  -JAPI03_HEADER_FILE=data/API03_headers.csv
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API03_headers.csv
+  -JAPI04_HEADER_FILE=data/API04_headers.csv
+      API ごとのヘッダ CSV / 入力パターン CSV（JMX からの相対パス）。既定値: data/API04_headers.csv
+  -JENV=staging
+      共通変数（設定 user_variables）。JMX の中の ${名前} で参照されます。既定値: staging
+  -JCLIENT_ID=jmeter-client
+      共通変数（設定 user_variables）。JMX の中の ${名前} で参照されます。既定値: jmeter-client
+  -JAPI01_CUSTOM_ERROR=
+      API01 のカスタムエラー検証の有効/無効（true / false。空欄 = API一覧の初期設定を使用。-JCUSTOM_ERROR より優先）。既定値: （空欄）
+  -JAPI02_CUSTOM_ERROR=
+      API02 のカスタムエラー検証の有効/無効（true / false。空欄 = API一覧の初期設定を使用。-JCUSTOM_ERROR より優先）。既定値: （空欄）
+
+================================================================================
+6. 実行後の確認
+================================================================================
+  ls "$RUN_DIR"                                                   # result.jtl / jmeter.log / report/ / api_result.log など
+  awk -F',' 'NR>1 && $8=="false"' "$RUN_DIR/result.jtl" | wc -l   # 失敗件数（ラベルにカンマが無い場合）
+  grep -E ' (ERROR|WARN) ' "$RUN_DIR/jmeter.log" | tail -n 20     # エラー・警告の確認
+  HTML レポート: "$RUN_DIR/report/index.html" をブラウザで開きます
+  （手元に取得する例: scp -r ユーザー@サーバ:/opt/jmeter_test/result ./）
+  jmeter -g "$RUN_DIR/result.jtl" -o "$RUN_DIR/report_regen"      # HTML レポートだけを JTL から作り直す（出力先は新しいフォルダ）
+
+================================================================================
+7. 実行中の停止
+================================================================================
+  /opt/apache-jmeter-5.6.3/bin/shutdown.sh   # 実行中のリクエストの完了を待って停止
+  /opt/apache-jmeter-5.6.3/bin/stoptest.sh   # すぐに停止
+
+================================================================================
+8. 補足
+================================================================================
+- RESULT_DIR を相対パスで指定した場合は、jmeter を実行したフォルダ（カレントディレクトリ）が基準になります。
+  上のコマンドでは、結果をすべて "$RUN_DIR" にまとめています。
+- このツール（jmeter_api_tool.sh）もサーバに持ち込んだ場合は、次のコマンドでも同じように実行できます
+  （結果フォルダの作成・集計結果の表示まで行います。この場合も、先に (A) のウォームアップを実行します）。
+    ./warmup/warmup.sh -f warmup/api_test_targets.txt && ./jmeter_api_tool.sh run -t api_test.jmx --threads 10 --loops 100

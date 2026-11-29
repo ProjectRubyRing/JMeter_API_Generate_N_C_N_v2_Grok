@@ -1,0 +1,40 @@
+# HTTP requests for warmup.ps1 / warmup.sh
+# Copy this file to "requests.txt" (same folder as the scripts) and edit it.
+#
+# After the warm-up, each request below is sent once with curl, from top to
+# bottom. A request is OK when the response status is 200. All requests are
+# sent, even if some of them fail. The hosts of the URLs are warmed up, too.
+#
+# Format:
+#   [GET|POST] URL     start of a request (GET if the method is omitted)
+#   Name: value        request header (any number of lines)
+#   (blank line)
+#   body               request body (POST only, may span several lines)
+#
+#   - A request ends at the next request line or at a line starting with "###".
+#   - Lines starting with "#" are comments.
+#   - The URL must start with http:// or https://.
+#   - Save this file in UTF-8. The body is sent as UTF-8, with LF line breaks.
+#   - A POST without a Content-Type header is sent as
+#     "application/x-www-form-urlencoded" (curl default).
+
+### Top page (GET can be omitted)
+https://web.test.local/
+
+### GET with request headers
+GET https://web.test.local/login
+Accept: text/html
+Accept-Language: ja
+
+### POST a JSON body
+POST https://api.test.local:8443/api/login
+Content-Type: application/json
+Authorization: Bearer test-token
+
+{"user": "test01", "password": "secret"}
+
+### POST a form
+POST https://web.test.local/search
+Content-Type: application/x-www-form-urlencoded
+
+keyword=jmeter&page=1

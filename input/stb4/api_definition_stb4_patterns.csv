@@ -1,0 +1,11 @@
+﻿No,送信量比率(%),データファイル,ヘッダデータファイル,指定文字列,開始番号,終了番号
+1,100.0,data/M01_hanbai_joken_check.csv,data/M01_hanbai_joken_check_headers.csv,U,10001,11000
+2,100.0,data/M02_reihyo_simulation.csv,data/M02_reihyo_simulation_headers.csv,U,20001,21000
+3,100.0,data/B01_hanbai_joken_check.csv,,,,
+4,100.0,data/B02_keiyaku_naiyo_shokai_kana.csv,,,,
+5,100.0,data/B03_kokyaku_joho_shokai_fastid.csv,,,,
+6,100.0,data/B04_moshikomi_shinchoku_shokai.csv,,,,
+7,100.0,data/B05_keiyaku_naiyo_shokai_shoken.csv,,,,
+8,100.0,data/B06_kakaku_shisan_shokai_sonota.csv,,,,
+9,100.0,data/B07_kokyaku_joho_shokai_keiyaku.csv,,,,
+10,100.0,data/B08_kokyaku_joho_shokai_fastid.csv,,,,

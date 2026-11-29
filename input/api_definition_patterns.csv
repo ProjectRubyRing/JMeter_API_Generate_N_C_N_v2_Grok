@@ -1,0 +1,4 @@
+﻿No,送信量比率(%),データファイル,ヘッダデータファイル,指定文字列,開始番号,終了番号
+#例:1,33.3,data/API01_pattern1.csv,data/API01_pattern1_headers.csv,USER,0001,0100
+#例:1,66.7,data/API01_pattern2.csv,data/API01_pattern2.csv,USER,0101,0300
+#例:2,100.0,data/API02.csv,,,,

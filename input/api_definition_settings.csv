@@ -1,0 +1,83 @@
+﻿設定キー,設定項目,設定値,既定値,説明
+#■ 基本,,,,
+test_plan_name,テストプラン名,APIテスト,APIテスト,JMeter 上に表示されるテストプラン名
+output_file,出力JMXファイル名,api_test.jmx,api_test.jmx,生成する JMX のファイル名（英数字・_・-・. 以外の文字は _ に置き換えます）
+base_url,ベースURL,,（空欄）,API一覧の URL が「/」で始まる場合に先頭に付ける URL（例: https://api.example.com/v1）
+content_encoding,文字コード,UTF-8,UTF-8,リクエストの文字コード
+#■ 負荷,,,,
+threads,スレッド数,1,1,同時に実行する仮想ユーザー数。-JTHREADS
+ramp_up,ランプアップ(秒),1,1,全スレッドが起動し終わるまでの秒数。-JRAMP_UP
+loops,ループ回数,1,1,各スレッドが API 一覧を繰り返す回数。-1 = 無限（実行時間と併用）。-JLOOPS
+duration,実行時間(秒),,（空欄）,指定するとスケジューラを有効にし、この秒数で終了（ループ回数は -1 を推奨）。-JDURATION
+on_sample_error,エラー時の動作,continue,continue,continue = 続行 / startnextloop = 次のループへ / stopthread = スレッド停止 / stoptest = テスト停止 / stoptestnow = 即時停止
+throughput_timer,スループット制御,DISABLE,DISABLE,1 分あたりのリクエスト数を一定に保つ Constant Throughput Timer
+throughput_per_min,目標スループット(件/分),600,600,スループット制御の目標値（メイン処理全体の合計）。-JTHROUGHPUT
+#■ HTTP,,,,
+http_defaults,HTTPリクエスト初期値,ON,ON,文字コード・タイムアウトの共通設定（HTTP Request Defaults）
+connect_timeout,接続タイムアウト(ms),10000,10000,-JCONNECT_TIMEOUT
+response_timeout,応答タイムアウト(ms),30000,30000,-JRESPONSE_TIMEOUT
+common_headers,共通ヘッダ,"Accept: application/json
+User-Agent: JMeter-API-Test/1.0
+X-Client-Id: ${CLIENT_ID}",（空欄）,全 API に付けるヘッダ。「名前: 値」を改行区切り
+access_token_dir,アクセストークンのフォルダ,,（空欄）,指定すると、このフォルダ配下のファイルからアクセストークンを読み込み、共通ヘッダに Authorization: Bearer ${ACCESS_TOKEN} を付けます（共通ヘッダに Authorization がある場合はその値を使用）。空欄 = 使わない。JMX からの相対パスまたは絶対パス（区切りは \ と / のどちらでも可。; で区切って複数書くと、存在する最初のフォルダを使用）。-JACCESS_TOKEN_DIR
+access_token_file,アクセストークンのファイル名,access_token.txt,access_token.txt,アクセストークンを書いたファイルの名前（フォルダからの相対パス）。*.token のように * を含めると、一致するファイルのうち更新日時が最も新しいファイルを使います。前後の空白・改行は除き、実行中にファイルが更新されると読み直します。-JACCESS_TOKEN_FILE
+follow_redirects,リダイレクト追従,true,true,true = 3xx 応答の Location を自動で追従
+keep_alive,KeepAlive,true,true,true = 接続を再利用する
+default_wait_ms,既定の待機時間(ms),0,0,API一覧の「待機時間」が空欄の API に使う値（0 = 待機なし）
+#■ クッキー,,,,
+cookie_manager,クッキー管理,ON,ON,HTTP Cookie Manager（Set-Cookie を保存して以降のリクエストで送信）
+cookie_clear_each_iteration,反復ごとにクリア,true,true,true = ループのたびにクッキーを消去（毎回新しいセッション）
+cookies,事前設定クッキー,LANG=ja,（空欄）,最初から送信するクッキー。「名前=値」を改行区切り
+cookie_domain,クッキーのドメイン,,（空欄）,事前設定クッキーのドメイン。空欄 = 1 つ目の接続先（${HOST}）
+#■ 変数,,,,
+user_variables,共通変数,"ENV=staging
+CLIENT_ID=jmeter-client",（空欄）,「名前=値」を改行区切り。${名前} で参照でき、実行時に -J名前=値 で変更可
+counter,連番,ON,ON,反復ごとに連番を設定する Counter
+counter_name,連番の変数名,SEQ,SEQ,連番を入れる変数名
+counter_start,連番の開始値,1,1,
+counter_increment,連番の増分,1,1,
+counter_format,連番の書式,000000,000000,0 埋めの桁数など（Java の DecimalFormat 形式）。空欄 = 書式なし
+counter_per_thread,スレッドごとの連番,false,false,true = スレッドごとに開始値から採番 / false = 全スレッドで一意
+random_variable,乱数,ON,ON,反復ごとに乱数を設定する Random Variable
+random_name,乱数の変数名,RANDOM_NO,RANDOM_NO,
+random_min,乱数の最小値,1,1,
+random_max,乱数の最大値,99999,99999,
+#■ CSVデータ,,,,
+csv_data,CSVデータ読込,ON,ON,CSV Data Set Config（1 反復につき 1 行を読み込み、列を変数に設定）
+csv_file,CSVファイル,data/testdata.csv,data/testdata.csv,JMX からの相対パスまたは絶対パス。-JCSV_FILE
+csv_variables,CSVの変数名,,（空欄）,カンマ区切り。空欄 = 生成時に CSV ファイルの 1 行目を読み取って設定
+csv_encoding,CSVの文字コード,UTF-8,UTF-8,
+csv_delimiter,CSVの区切り文字,",",",",
+csv_recycle,終端で先頭に戻る,true,true,true = 最終行の次は先頭行に戻る
+csv_stop_thread,終端でスレッド停止,false,false,true = 最終行まで読んだらスレッドを停止（csv_recycle=false と併用）
+csv_share_mode,CSVの共有範囲,all,all,all = 全スレッドで共有 / group = スレッドグループ単位 / thread = スレッドごとに先頭から
+#■ Excelデータ,,,,
+excel_data,Excelデータ読込,ON,ON,Excel（.xlsx）の読み込み。Apache POI などの追加ライブラリは不要
+excel_file,Excelファイル,data/testdata.xlsx,data/testdata.xlsx,JMX からの相対パスまたは絶対パス。-JEXCEL_FILE
+excel_sheet,シート名,,（空欄）,空欄 = 先頭のシート。-JEXCEL_SHEET
+#■ 前後処理,,,,
+setup_teardown,開始・終了処理,ON,ON,テスト開始・終了時のログ出力と後片付け（setUp / tearDown Thread Group）
+common_preprocessor,共通前処理,ON,ON,全 API の直前に実行する JSR223 PreProcessor（REQUEST_ID・TIMESTAMP 等を生成）
+common_postprocessor,共通後処理,ON,ON,全 API の直後に実行する JSR223 PostProcessor（LAST_STATUS 等を設定）
+#■ 結果出力,,,,
+result_dir,結果出力フォルダ,~/result,~/result,JTL・結果ログの出力先。~/ = JMX のフォルダ。-JRESULT_DIR（run コマンドは自動設定）
+view_results_tree,結果ツリー,ON,ON,View Results Tree（GUI での確認用）
+summary_report,集計レポート,ON,ON,Summary Report（GUI での確認用）
+aggregate_report,統計レポート,ON,ON,Aggregate Report（GUI での確認用。パーセンタイル）
+jtl_writer,JTL出力(全件),ON,ON,全リクエストの結果を result_all.jtl（CSV）に出力
+error_writer,エラー詳細出力,ON,ON,失敗したリクエストのみ error_detail.xml（リクエスト・レスポンス全文）に出力
+result_log,結果ログ出力,ON,ON,1 リクエスト 1 行の結果ログ api_result.log を出力（JSR223 Listener）
+log_response,結果ログの本文出力,error,error,none = 出力しない / error = 失敗時のみ / all = 全件。-JLOG_RESPONSE
+log_max_chars,本文の最大文字数,1000,1000,結果ログに出力する本文の最大文字数。-JLOG_MAX_CHARS
+debug_sampler,変数確認(デバッグ),DISABLE,DISABLE,Debug Sampler（全変数を結果ツリーに表示）
+#■ 性能試験,,,,
+jmx_structure,JMXの構成,standard,standard,standard = 従来の構成（メイン処理の 1 つのスレッドグループで全 API を上から順に実行）/ perf = 性能・キャパシティ試験の構成（API ごとのスレッドグループ・定スループットタイマーによる API 別の送信量の制御・負荷パターン P0～P3・API 別の集計 CSV。プロパティファイル props/ と実行スクリプト run/ も出力）/ perf_manual = perf と同じ構成で、定常稼働への移行を人が判断する（Ramp-Up の後は定常稼働の指示を待ち、コンソールで API 別の Active スレッド数の推移と立ち上がりの判定を確認して、実行スクリプトの steady で定常稼働（評価区間）を開始する）。利用方法の「16.性能試験の構成（perf）」参照
+perf_rate_per_hour,既定の送信量(件/時),3600,3600,perf 構成: API一覧の「送信量(件/時)」が空欄の API に使う、100% 時の送信量（1 時間あたりの件数。3600 = 1 件/秒）。実行時は -JAPIxx_RATE_PH で API ごとに変更できます
+#■ ウォームアップ,,,,
+warmup_target_file,ウォームアップの対象ファイル,,（空欄）,perf / perf_manual 構成: 実行スクリプト（run/）が性能試験の前に実行するウォームアップ（warmup/warmup.sh・warmup.ps1）の対象の一覧ファイル（ターゲットファイル。warmup.sh -f / warmup.ps1 -TargetFile。接続先の名前解決・TCP 接続を、成功するまで繰り返して確認）。JMX のフォルダからの相対パスまたは絶対パス（例: warmup/api_test_targets.txt = generate が JMX の接続先から作る一覧 warmup/JMX名_targets.txt）。この項目か warmup_request_file を記入すると、実行スクリプトは開始の確認の後、JMeter を起動する前にウォームアップを実行し、RESULT: OK の場合だけ性能試験を開始します（両方とも空欄 = 実行しない）。記入していても、実行時に --no-warmup を付けると実行しません。props/JMX名_env.properties の WARMUP_TARGET_FILE に出力します
+warmup_request_file,ウォームアップのリクエストファイル,,（空欄）,perf / perf_manual 構成: ウォームアップの HTTP チェックで送るリクエストの一覧ファイル（warmup.sh -r / warmup.ps1 -RequestFile。各リクエストを 1 回ずつ送り、ステータス 200 を確認。書式はツールの warmup/requests.sample.txt。generate は作成しません）。JMX のフォルダからの相対パスまたは絶対パス（例: warmup/requests.txt）。記入すると warmup_target_file と同じく、実行スクリプトが開始の確認の後、JMeter の前にウォームアップを実行します（リクエスト先のホストも名前解決・TCP 接続の対象になります）。記入していても、実行時に --no-warmup を付けると実行しません。props/JMX名_env.properties の WARMUP_REQUEST_FILE に出力します
+#■ 環境変数,,,,
+jmeter_home,JMETER_HOME,,（空欄）,JMeter のインストールフォルダ（例: Windows C:\apache-jmeter-5.6.3 / Linux /opt/apache-jmeter-5.6.3）。設定すると run / perf 実行スクリプトの起動時に環境変数 JMETER_HOME として使用します（--jmeter-home / -JMeterHome 指定時はコマンドライン引数が優先）
+java_home,JAVA_HOME,,（空欄）,Java（JDK）のフォルダ（例: C:\Program Files\Eclipse Adoptium\jdk-17 / /usr/lib/jvm/java-17）。設定すると起動時に環境変数 JAVA_HOME と PATH（JAVA_HOME/bin）へ設定します。空欄の場合は既存環境の JAVA_HOME をそのまま利用します
+path,Path（追加するパス）,,（空欄）,起動時に環境変数 Path（PATH）の先頭へ追加するフォルダ。複数指定する場合は Windows は ;（セミコロン）、Linux / macOS は :（コロン）または改行で区切ります（空欄の場合は追加しません）
+heap,HEAP,,（空欄）,JMeter（JVM）のヒープ設定。サイズ指定（例: 2g / 512m）または JVM 引数（例: -Xms4g -Xmx4g -XX:MaxMetaspaceSize=512m）。設定すると起動時の環境変数 HEAP（run は -Xms/-Xmx 引数）として使用します（--heap / -Heap 指定時はコマンドライン引数が優先）

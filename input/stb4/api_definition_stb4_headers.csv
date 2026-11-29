@@ -1,0 +1,11 @@
+﻿No,ヘッダ名,データファイル,指定文字列,開始番号,終了番号
+1,User-ID,,,,
+2,User-ID,,,,
+3,User-ID,data/API03_headers.csv,U,00001,00100
+4,User-ID,data/API04_headers.csv,U,00001,00100
+5,User-ID,data/API05_headers.csv,U,00001,00100
+6,User-ID,data/API06_headers.csv,U,00001,00100
+7,User-ID,data/API07_headers.csv,U,00001,00100
+8,User-ID,data/API08_headers.csv,U,00001,00100
+9,User-ID,data/API09_headers.csv,U,00001,00100
+10,User-ID,data/API10_headers.csv,U,00001,00100

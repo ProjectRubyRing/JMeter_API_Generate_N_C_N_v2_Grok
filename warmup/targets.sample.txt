@@ -1,0 +1,12 @@
+# Warm-up targets for warmup.ps1 / warmup.sh
+# Copy this file to "targets.txt" (same folder as the scripts) and edit it.
+#
+# One target per line. '#' starts a comment.
+#   host                 name resolution only
+#   host:port            name resolution + TCP connect
+#   http[s]://host/...   name resolution + TCP connect (port 80/443 if omitted)
+
+app.test.local
+api.test.local:8443
+https://web.test.local/login
+db.test.local:5432

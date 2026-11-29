@@ -1,0 +1,32 @@
+﻿設定キー,設定項目,設定値,説明
+#■ 基本,,,
+test_plan_name,テストプラン名,STb4_全体パフォキャパ検証（FAST契約管理基盤）,
+output_file,出力JMXファイル名,STb4_FullPerfCapa.jmx,
+#■ 性能試験,,,
+jmx_structure,JMXの構成,perf_manual,perf と同じ構成で、定常稼働への移行を人が判断する（Ramp-Up の後は定常稼働の指示を待ち、run … steady で評価区間を開始）
+#■ HTTP,,,
+connect_timeout,接続タイムアウト(ms),5000,
+response_timeout,応答タイムアウト(ms),30000,呼出元システムのタイムアウトに合わせる
+common_headers,共通ヘッダ,"Content-Type: application/json; charset=UTF-8
+Accept: application/json",【要確認】API仕様
+follow_redirects,リダイレクト追従,false,3xx は異常として検知する
+#■ 接続先（イントラAPIコンテナ / SalesforceAPIコンテナ）【要置換】,,,
+user_variables,共通変数,"INTRA_PROTOCOL=https
+INTRA_HOST=intra-api.example.local
+INTRA_PORT=443
+SF_PROTOCOL=https
+SF_HOST=sf-api.example.local
+SF_PORT=443",実行時は props/STb4_FullPerfCapa_env.properties または -J で変更
+#■ 使わない要素,,,
+cookie_manager,クッキー管理,OFF,API はセッション Cookie を使わない前提
+counter,連番,OFF,
+random_variable,乱数,OFF,
+csv_data,CSVデータ読込,OFF,API ごとのデータファイル（CSV）を使う
+excel_data,Excelデータ読込,OFF,
+setup_teardown,開始・終了処理,OFF,
+common_preprocessor,共通前処理,OFF,
+common_postprocessor,共通後処理,OFF,
+#■ 結果出力,,,
+result_dir,結果出力フォルダ,results,実行スクリプトは results/<RUN_ID> を指定
+jtl_writer,JTL出力(全件),OFF,JTL は -l で出力
+result_log,結果ログ出力,OFF,

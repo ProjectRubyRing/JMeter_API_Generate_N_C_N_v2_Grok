@@ -1,0 +1,1803 @@
+"""jmeter_report.ps1（JMeter の実行結果 → Excel レポート）のテスト。
+
+合成した結果フォルダ（standard 構成 / perf 構成）からレポートを作り、xlsx の構造・統計値・判定・説明書を確認する。
+PowerShell が無い環境では skip（Windows PowerShell 5.1 / PowerShell 7）。
+"""
+import base64
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import unittest
+import xml.dom.minidom
+import xml.etree.ElementTree as ET
+import zipfile
+
+from support import POWERSHELL, ROOT, workdir
+
+REPORT = ROOT / 'jmeter_report.ps1'
+GUIDE = ROOT / 'docs' / 'JMeter_Report_Metrics_Guide.xlsx'
+GUIDE_B64 = ROOT / 'docs' / 'JMeter_Report_Metrics_Guide_base64.txt'
+NS = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+T0 = 1794200000000
+JTL_HEAD = ('timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,'
+            'bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect')
+
+
+# jmeter_report.ps1 を実行し、(終了コード, 出力) を返す
+def run_report(*args):
+    cmd = [POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(REPORT)] + [str(a) for a in args]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    try:
+        out = result.stdout.decode('utf-8')
+    except UnicodeDecodeError:
+        out = result.stdout.decode('cp932', errors='replace')
+    return result.returncode, out
+
+
+def pct(values, p):
+    """JMeter の HTML レポート（commons-math の Percentile）と同じ算出方法。"""
+    a = sorted(values)
+    n = len(a)
+    pos = p * (n + 1) / 100.0
+    if pos < 1:
+        return float(a[0])
+    if pos >= n:
+        return float(a[-1])
+    f = math.floor(pos)
+    return a[int(f) - 1] + (pos - f) * (a[int(f)] - a[int(f) - 1])
+
+
+# CSV の 1 フィールド（, " 改行を含む値は "..." で囲む）
+def csv_field(s):
+    s = str(s)
+    return '"' + s.replace('"', '""') + '"' if any(c in s for c in ',"\n\r') else s
+
+
+class Book:
+    """xlsx の各シートのセルの値（共有文字列を展開）を読む。"""
+
+    def __init__(self, path):
+        self.zip = zipfile.ZipFile(str(path))
+        sst = ET.fromstring(self.zip.read('xl/sharedStrings.xml'))
+        self.strings = [''.join(t.text or '' for t in si.iter('{%s}t' % NS['m'])) for si in sst.findall('m:si', NS)]
+        wb = ET.fromstring(self.zip.read('xl/workbook.xml'))
+        self.names = [s.get('name') for s in wb.find('m:sheets', NS)]
+
+    def xml(self, name):
+        return self.zip.read('xl/worksheets/sheet%d.xml' % (self.names.index(name) + 1)).decode('utf-8')
+
+    def cells(self, name):
+        root = ET.fromstring(self.xml(name))
+        out = {}
+        for c in root.iter('{%s}c' % NS['m']):
+            v = c.find('m:v', NS)
+            if v is None:
+                continue
+            out[c.get('r')] = self.strings[int(v.text)] if c.get('t') == 's' else float(v.text)
+        return out
+
+    def rows(self, name):
+        rows = {}
+        for ref, v in self.cells(name).items():
+            m = re.match(r'([A-Z]+)(\d+)$', ref)
+            rows.setdefault(int(m.group(2)), {})[m.group(1)] = v
+        return rows
+
+    def text(self, name):
+        return '\n'.join(str(v) for v in self.cells(name).values())
+
+
+ALL_SHEETS = ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', '1分値推移', 'ログ分析', '試験情報']
+# (シート, サマリーの「シートの構成」の項目, そのシートの見出し): 見出しを出力した場合だけ、目次に項目が載る
+TOC_ITEMS = [('API別統計', '応答時間の内訳', '応答時間の内訳（平均）'),
+             ('API別統計', 'スレッドグループ別', 'スレッドグループ（JTL のスレッド名から集計）'),
+             ('時系列', 'API 別の平均応答時間の推移', 'API 別の平均応答時間（ms）'),
+             ('エラー分析', 'エラーの種類別', 'エラーの種類別（件数の多い順）'),
+             ('エラー分析', 'エラーの例', 'エラーの例（JTL'),
+             ('エラー分析', 'エラーの詳細', 'エラーの詳細（'),
+             ('送信量判定', '評価区間以外の区間', '評価区間以外の区間（参考: 総合計）'),
+             ('1分値推移', '評価区間の 1 分値の安定性', '対象の分数'),
+             ('ログ分析', 'summariser', 'summariser（JMeter が'),
+             ('ログ分析', 'PERF ログ', 'PERF のログ'),
+             ('ログ分析', 'テスト終了のログ', 'テスト終了のログ（'),
+             ('試験情報', '実行時のプロパティ', '実行時のプロパティ（-J'),
+             ('試験情報', '読み込んだプロパティファイル', '読み込んだプロパティファイル（-q）'),
+             ('試験情報', '区間時刻表', '区間時刻表（perf_windows）'),
+             ('試験情報', '実行計画', '実行計画（perf_plan）'),
+             ('試験情報', '区間別の HTML レポート', '区間別の HTML レポートを作るコマンド')]
+# (シート, 説明文に出てくる語, そのシートの見出し)
+DESC_ITEMS = [('ログ分析', 'summariser', 'summariser（JMeter が'), ('ログ分析', 'PERF', 'PERF のログ'),
+              ('試験情報', '実行計画', '実行計画（perf_plan）'), ('試験情報', '区間時刻表', '区間時刻表（perf_windows）'),
+              ('試験情報', '実行時のプロパティ', '実行時のプロパティ（-J'), ('エラー分析', 'エラーの例', 'エラーの例（JTL')]
+
+
+# シートの見出し（1 行目）
+def rows_title(book, name):
+    return str(book.rows(name)[1]['B'])
+
+
+# 日時（yyyy/mm/dd hh:mm:ss）の表示に必要な幅（Excel の列幅の単位。結合したセルは列の幅の合計）。日時の文字列の幅は
+# 約 18.3（Meiryo UI 10pt）で、余裕が無いと、表示倍率・画面の拡大率によって Excel が「########」と表示する
+DT_MIN_WIDTH = 20
+
+
+# セル番地（例: AB12）→ 列番号（1 始まり）
+def col_index(ref):
+    return sum((ord(ch) - 64) * 26 ** i for i, ch in enumerate(reversed(re.match(r'[A-Z]+', ref).group(0))))
+
+
+def date_cell_widths(book, name):
+    """シートの日時のセル（表示形式に yyyy を含む、値のあるセル）ごとの [(セル番地, 表示に使える幅)]。結合したセルは列の幅の合計。"""
+    styles = ET.fromstring(book.zip.read('xl/styles.xml'))
+    fmts = dict((int(f.get('numFmtId')), f.get('formatCode')) for f in styles.iter('{%s}numFmt' % NS['m']))
+    xfs = [int(x.get('numFmtId')) for x in styles.find('m:cellXfs', NS).findall('m:xf', NS)]
+    root = ET.fromstring(book.xml(name))
+    widths = {}
+    for col in root.iter('{%s}col' % NS['m']):
+        for c in range(int(col.get('min')), int(col.get('max')) + 1):
+            widths[c] = float(col.get('width'))
+    merges = dict(m.get('ref').split(':') for m in root.iter('{%s}mergeCell' % NS['m']))
+    out = []
+    for c in root.iter('{%s}c' % NS['m']):
+        if c.find('m:v', NS) is None or c.get('t') or 'yyyy' not in fmts.get(xfs[int(c.get('s', '0'))], ''):
+            continue
+        ref = c.get('r')
+        out.append((ref, sum(widths.get(k, 8.09) for k in range(col_index(ref), col_index(merges.get(ref, ref)) + 1))))
+    return out
+
+
+# ブック内のすべてのグラフのタイトル・系列名
+def chart_titles(book):
+    out = []
+    for name in book.zip.namelist():
+        if name.startswith('xl/charts/chart'):
+            out.extend(re.findall(r'<a:t>([^<]*)</a:t>', book.zip.read(name).decode('utf-8')))
+    return '\n'.join(out)
+
+
+def write_standard(folder):
+    """standard 構成の結果フォルダ（run コマンドの出力と同じファイル）を作る。"""
+    rnd = random.Random(42)
+    labels = ['API01_ログイン(POST JSON)', 'API02_検索, 一覧(GET)']
+    samples = []
+    for i in range(600):
+        lb = labels[i % 2]
+        el = int(rnd.lognormvariate(5.0 if i % 2 == 0 else 5.6, 0.4))
+        ok = not (i % 2 == 1 and rnd.random() < 0.08)
+        samples.append({'ts': T0 + i * 150 + rnd.randint(0, 40), 'el': el, 'lb': lb, 'ok': ok, 'th': 'TG 1-%d' % (i % 5 + 1)})
+    folder.mkdir(parents=True)
+    lines = [JTL_HEAD]
+    for s in samples:
+        fm = '' if s['ok'] else 'Test failed: code expected something using /\n\n****** received  : [[[5]]]00\n\n/'
+        rc, rm = ('200', 'OK') if s['ok'] else ('500', 'Internal Server Error, "x"')
+        lines.append(','.join(csv_field(x) for x in [s['ts'], s['el'], s['lb'], rc, rm, s['th'], 'text', str(s['ok']).lower(), fm,
+                                                       700, 300, 5, 5, 'http://127.0.0.1/a', max(0, s['el'] - 3), 0, 0]))
+    (folder / 'result.jtl').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='')
+    (folder / 'result_all.jtl').write_text('\n'.join([lines[0]] + lines[:0:-1]) + '\n', encoding='utf-8', newline='')
+    api = ['日時\t結果\tステータス\t応答時間ms\t受信バイト\tラベル\tリクエスト\tスレッド\tメッセージ']
+    for s in samples:
+        api.append('2026-11-08 10:00:00.000\t%s\t%s\t%d\t700\t%s\tGET http://127.0.0.1/a\t%s\t%s' % (
+            'OK' if s['ok'] else 'NG', '200' if s['ok'] else '500', s['el'], s['lb'], s['th'], 'OK' if s['ok'] else 'Internal Server Error / 検証: NG'))
+        if not s['ok']:
+            api.append('\t[REQUEST] GET http://127.0.0.1/a')
+            api.append('\t[RESPONSE] {"error": "x"}')
+    ng = sum(1 for s in samples if not s['ok'])
+    api.append('# ==== テスト終了: 合計=%d 成功=%d 失敗=%d 経過秒=90' % (len(samples), len(samples) - ng, ng))
+    (folder / 'api_result.log').write_text('\n'.join(api) + '\n', encoding='utf-8', newline='')
+    log = ['2026-11-08 10:00:00,001 INFO o.a.j.JMeter: Setting JMeter property: THREADS=5',
+           '2026-11-08 10:00:00,002 INFO o.a.j.JMeter: Version 5.6.3',
+           '2026-11-08 10:00:00,003 INFO o.a.j.JMeter: java.version=17.0.11',
+           '2026-11-08 10:00:00,004 INFO o.a.j.JMeter: file.encoding=MS932',
+           '2026-11-08 10:00:01,000 INFO o.a.j.s.SaveService: Loading file: C:\\work\\api_test.jmx',
+           '2026-11-08 10:00:02,000 WARN o.a.j.p.h.s.HTTPSamplerBase: Existing CookieManager [任意] クッキー管理 superseded by [任意] クッキー管理',
+           '2026-11-08 10:00:02,001 INFO o.a.j.e.J.[任意] API03 後処理 (JSR223 PostProcessor): 注文番号=ORD1 / ステータス=200',
+           '2026-11-08 10:00:30,000 INFO o.a.j.r.Summariser: summary +    300 in 00:00:30 =   10.0/s Avg:   200 Min:    50 Max:   900 Err:     5 (1.67%) Active: 5 Started: 5 Finished: 0',
+           '2026-11-08 10:01:30,000 INFO o.a.j.r.Summariser: summary =    600 in 00:01:30 =    6.7/s Avg:   210 Min:    40 Max:   990 Err:    %d (%.2f%%)' % (ng, ng * 100.0 / len(samples)),
+           '2026-11-08 10:01:31,000 INFO o.a.j.e.StandardJMeterEngine: Notifying test listeners of end of test']
+    (folder / 'jmeter.log').write_bytes(('\r\n'.join(log) + '\r\n').encode('cp932'))
+    stats = {}
+    for name in labels + ['Total']:
+        sub = [s for s in samples if name == 'Total' or s['lb'] == name]
+        stats[name] = {'transaction': name, 'sampleCount': len(sub), 'errorCount': sum(1 for s in sub if not s['ok'])}
+    (folder / 'report').mkdir()
+    (folder / 'report' / 'statistics.json').write_text(json.dumps(stats, ensure_ascii=False), encoding='utf-8')
+    return samples
+
+
+def write_perf(folder, run_id='P3_TEST'):
+    """perf 構成の結果フォルダ（集計 CSV なし: JTL・区間時刻表・実行計画から送信量を判定する）を作る。"""
+    folder.mkdir(parents=True)
+    wins = [(1, 'RAMP', 0, 20, 1.0, 1.0), (1, 'EVAL', 20, 80, 1.0, 1.0), (2, 'TRANS', 80, 90, 1.0, 1.5), (2, 'EVAL', 90, 150, 1.5, 1.5)]
+    w = ['\ufeffSTAGE_NO,PHASE,FACTOR_M_START,FACTOR_M_END,FACTOR_B_START,FACTOR_B_END,START,END,DURATION_SEC,START_MS,END_MS,REPORT_START_DATE,REPORT_END_DATE']
+    for st, ph, a, b, f0, f1 in wins:
+        w.append('%d,%s,%.4f,%.4f,%.4f,%.4f,2026/11/08 10:%02d:%02d,2026/11/08 10:%02d:%02d,%d,%d,%d,x,y' % (
+            st, ph, f0, f1, f0, f1, a // 60, a % 60, b // 60, b % 60, b - a, T0 + a * 1000, T0 + b * 1000))
+    (folder / ('perf_windows_%s.csv' % run_id)).write_text('\r\n'.join(w) + '\r\n', encoding='utf-8')
+    plan = ['==================== 性能試験 実行計画 ====================',
+            'パターン          : P3_STEP（高負荷・段階増加）  (PATTERN=P3)',
+            '負荷倍率（段階）  : 1.0000,1.5000',
+            'Ramp-Up           : 20 秒 ／ 段階間Ramp-Up: 10 秒 ／ 定常(各段階): 60 秒（うち安定待ち 0 秒）',
+            '総実行時間        : 150 秒 (0:02:30)',
+            '計測APIの呼出方式 : independent ／ 背景負荷の倍率: follow',
+            '  API01_IN_計測_照会                 [計測/IN] 100%=   2.0000件/s(     7200件/時)  最大倍率時=   3.0000件/s  スレッド=11[自動]  1スレッドの送信間隔(最大倍率時)=3.67秒',
+            '  API02_SF_背景_試算                 [背景/SF] 100%=   1.0000件/s(     3600件/時)  最大倍率時=   1.5000件/s  スレッド=6[自動]  1スレッドの送信間隔(最大倍率時)=4.00秒']
+    (folder / ('perf_plan_%s.txt' % run_id)).write_text('\n'.join(plan) + '\n', encoding='utf-8')
+    rows = [JTL_HEAD.replace(',URL', '') + ',"API_ID","CONTAINER","CATEGORY","STAGE_NO","PHASE","TARGET_FACTOR"']
+    rnd = random.Random(7)
+    # API01 は目標どおり（2 件/秒 → 3 件/秒）、API02 はステージ 2 で目標 1.5 件/秒に対して 1 件/秒（NG）
+    for api, lab, cont, cat, rates in (('API01', 'API01_IN_計測_照会', 'IN', '計測', (2, 3)), ('API02', 'API02_SF_背景_試算', 'SF', '背景', (1, 1))):
+        for st, ph, a, b, f0, f1 in wins:
+            rate = rates[0] if st == 1 else rates[1]
+            for k in range((b - a) * rate):
+                ts = T0 + a * 1000 + int(k * 1000 / rate)
+                el = int(rnd.lognormvariate(5.2 if st == 1 else 5.8, 0.3))
+                if api == 'API02' and st == 2:
+                    el = int(rnd.gauss(3900, 40))   # 1 スレッドの送信間隔（4.00 秒）に近い → スレッド数の不足で送れない
+                rows.append(','.join(str(x) for x in [ts, el, lab, 200, 'OK', 'TG_%s 1-1' % api, 'text', 'true', '', 196, 300, 3, 6, el, 0, 0,
+                                                      api, cont, cat, st, ph, '%.4f' % f1]))
+    (folder / ('result_%s.jtl' % run_id)).write_text('\n'.join(rows) + '\n', encoding='utf-8', newline='')
+
+
+def write_perf_chain(folder, run_id='P1_CHAIN'):
+    """perf 構成・連続実行モード（MEAS_MODE=chain）の結果フォルダ（集計 CSV なし）。JMeter 5.6.3 の実際の出力と同じ形の、
+    API名に空白があるラベル・応答の無い例外（URL の置換されていない変数）・shutdown での停止のログと、結果フォルダで後から実行した
+    jmeter -g（区間別 HTML レポートの作成。-j なし）が作った jmeter.log を置く。"""
+    folder.mkdir(parents=True)
+    wins = [(1, 'RAMP', 0, 10), (1, 'EVAL', 10, 70)]
+    w = ['\ufeffSTAGE_NO,PHASE,FACTOR_M_START,FACTOR_M_END,FACTOR_B_START,FACTOR_B_END,START,END,DURATION_SEC,START_MS,END_MS,REPORT_START_DATE,REPORT_END_DATE']
+    for st, ph, a, b in wins:
+        w.append('%d,%s,1.0000,1.0000,1.0000,1.0000,2026/11/08 10:%02d:%02d,2026/11/08 10:%02d:%02d,%d,%d,%d,x,y' % (
+            st, ph, a // 60, a % 60, b // 60, b % 60, b - a, T0 + a * 1000, T0 + b * 1000))
+    (folder / ('perf_windows_%s.csv' % run_id)).write_text('\r\n'.join(w) + '\r\n', encoding='utf-8')
+    # (ラベル, 区分, 集計グループ, 100% 時の件/秒, スレッド数の表示, 算出, 1 スレッドの送信間隔（秒。M00 で送信する API は 0）)
+    apis = [('API01_IN_計測_照会 A', '計測', 'IN', 2.0, 'M00で実行(4)', 'M00で実行', 0.0),
+            ('API02_IN_計測_更新', '計測', 'IN', 2.0, 'M00で実行(4)', 'M00で実行', 0.0),
+            ('API03_SF_背景_試算 B', '背景', 'SF', 1.0, '2', '自動', 2.0),
+            ('API04_SF_背景_変数', '背景', 'SF', 1.0, '2', '自動', 2.0)]
+    plan = ['==================== 性能試験 実行計画 ====================',
+            'パターン          : P1_PEAK（ピーク負荷）  (PATTERN=P1)',
+            '負荷倍率（段階）  : 1.0000',
+            'Ramp-Up           : 10 秒 ／ 段階間Ramp-Up: 300 秒 ／ 定常(各段階): 60 秒（うち安定待ち 0 秒）',
+            '総実行時間        : 70 秒 (0:01:10)',
+            '計測APIの呼出方式 : chain ／ 背景負荷の倍率: follow']
+    for lab, cat, cont, tps, th, mode, iv in apis:
+        # S01 と同じ書式（ラベルは 34 文字に左寄せ）
+        plan.append('  %-34s [%s/%s] 100%%=%9.4f件/s(%9.0f件/時)  最大倍率時=%9.4f件/s  スレッド=%s[%s]  1スレッドの送信間隔(最大倍率時)=%.2f秒'
+                    % (lab, cat, cont, tps, tps * 3600, tps, th, mode, iv))
+    plan += ['  M00（連続実行モード）スレッド=4  1反復で API01→API02 を順に送信', '============================================================']
+    (folder / ('perf_plan_%s.txt' % run_id)).write_text('\n'.join(plan) + '\n', encoding='utf-8')
+    rows = [JTL_HEAD.replace(',URL', '') + ',"API_ID","CONTAINER","CATEGORY","STAGE_NO","PHASE","TARGET_FACTOR"']
+    # 評価区間の件/秒: 連続実行の API01・API02 は 1.5（目標 2 → NG。応答は速い）、API03 は 0.8（目標 1 → NG。応答時間が送信間隔 2 秒に近い）、
+    # API04 は 1（OK）。API04 の立ち上がりの 3 件は、URL の置換されていない変数による送信前の例外（応答なし。perf 構成の
+    # 共通_応答コード検証が失敗のメッセージを付ける）
+    for (lab, cat, cont, tps, th, mode, iv), rate, el in zip(apis, (1.5, 1.5, 0.8, 1.0), (120, 130, 1950, 100)):
+        api = lab[:5]
+        thread = 'TG_M00_計測_連続実行モード[IN] 1-1' if mode == 'M00で実行' else 'TG_%s_%s_x[%s] 1-1' % (api, cat, cont)
+        for st, ph, a, b in wins:
+            r = 1.0 if ph == 'RAMP' else rate
+            for k in range(int((b - a) * r)):
+                ts = T0 + a * 1000 + int(k * 1000 / r)
+                if api == 'API04' and ph == 'RAMP' and k < 3:
+                    fields = [ts, 0, lab, 'Non HTTP response code: java.net.URISyntaxException',
+                              'Non HTTP response message: Illegal character in query at index 30: http://127.0.0.1/x?v=${V}', thread, 'text',
+                              'false', 'HTTPステータスが2xx以外', 2600, 0, 1, 9, 0, 0, 0, api, cont, cat, st, ph, '1.0000']
+                else:
+                    fields = [ts, el, lab, 200, 'OK', thread, 'text', 'true', '', 196, 300, 1, 9, el, 0, 0, api, cont, cat, st, ph, '1.0000']
+                rows.append(','.join(csv_field(x) for x in fields))
+    (folder / ('result_%s.jtl' % run_id)).write_text('\n'.join(rows) + '\n', encoding='utf-8', newline='')
+    # 試験のログ（実行スクリプトの -j）。JMeter 5.6.3 が shutdown.sh / shutdown.cmd（Shutdown コマンド）を受け取ったときの行を含む
+    log = ['2026-11-08 10:00:00,001 INFO o.a.j.JMeter: Version 5.6.3',
+           '2026-11-08 10:00:00,002 INFO o.a.j.JMeter: java.version=17.0.11',
+           '2026-11-08 10:00:00,003 INFO o.a.j.JMeter: Setting JMeter property: HOST=perf-target.test',
+           '2026-11-08 10:00:01,000 INFO o.a.j.s.SaveService: Loading file: C:\\work\\perf.jmx',
+           '2026-11-08 10:01:10,000 INFO o.a.j.JMeter: Command: Shutdown received from /127.0.0.1',
+           '2026-11-08 10:01:10,001 INFO o.a.j.t.JMeterThread: Stopping: TG_M00_計測_連続実行モード[IN] 1-1',
+           '2026-11-08 10:01:12,000 INFO o.a.j.e.StandardJMeterEngine: Notifying test listeners of end of test']
+    run_log = folder / ('jmeter_%s.log' % run_id)
+    run_log.write_bytes(('\r\n'.join(log) + '\r\n').encode('cp932'))
+    # 結果フォルダで後から実行した jmeter -g のログ（試験のログより新しい）
+    report_log = folder / 'jmeter.log'
+    report_log.write_bytes(b'2026-11-08 11:00:00,001 INFO o.a.j.JMeter: Version 5.6.3\r\n'
+                           b'2026-11-08 11:00:00,002 INFO o.a.j.JMeter: Setting JMeter property: HOST=report-only.test\r\n'
+                           b'2026-11-08 11:00:00,003 INFO o.a.j.JMeter: Setting JMeter property: jmeter.reportgenerator.start_date=20261108100010\r\n')
+    st = run_log.stat()
+    os.utime(str(report_log), (st.st_atime + 60, st.st_mtime + 60))
+
+
+def write_perf_manual(folder, run_id, steady):
+    """perf_manual 構成（定常稼働への移行を人が判断する）の結果フォルダ（集計 CSV なし）。steady=True は定常稼働の指示を T0 の 30 秒後に
+    受け付けて評価区間（EVAL）60 秒の後に終わった試験、False は指示が無いまま、指示を待つ上限で終わった試験（評価区間が無い）。"""
+    folder.mkdir(parents=True)
+    wins = [(1, 'RAMP', 0, 10), (1, 'SETTLE', 10, 30)] + ([(1, 'EVAL', 30, 90)] if steady else [])
+    w = ['﻿STAGE_NO,PHASE,FACTOR_M_START,FACTOR_M_END,FACTOR_B_START,FACTOR_B_END,START,END,DURATION_SEC,START_MS,END_MS,REPORT_START_DATE,REPORT_END_DATE']
+    for st, ph, a, b in wins:
+        w.append('%d,%s,1.0000,1.0000,1.0000,1.0000,2026/11/08 10:%02d:%02d,2026/11/08 10:%02d:%02d,%d,%d,%d,x,y' % (
+            st, ph, a // 60, a % 60, b // 60, b % 60, b - a, T0 + a * 1000, T0 + b * 1000))
+    (folder / ('perf_windows_%s.csv' % run_id)).write_text('\r\n'.join(w) + '\r\n', encoding='utf-8')
+    # S01 の実行計画（総実行時間は定常稼働の指示の後に決まる）。指示を受け付けた場合は C01 が確定した総実行時間と区間を追記する
+    plan = ['==================== 性能試験 実行計画 ====================',
+            'パターン          : P1_PEAK（ピーク負荷）  (PATTERN=P1)',
+            '負荷倍率（段階）  : 1.0000',
+            'Ramp-Up           : 10 秒 ／ 段階間Ramp-Up: 300 秒 ／ 定常(各段階): 60 秒（うち安定待ち 300 秒）',
+            '定常稼働への移行  : 人が判断します（perf_manual）。Ramp-Up の後は 1 段目の負荷のまま定常稼働の指示（実行スクリプトの steady）を最大 20 秒'
+            '（STARTUP_WAIT_SEC）待ち、指示の時刻からステージ1 の評価区間（EVAL）を始めます',
+            '総実行時間        : 定常稼働の指示の後に決まります（Ramp-Up 10 秒 ＋ 指示を待つ時間（最大 20 秒）＋ 指示の後 60 秒。最長 120 秒 (0:02:00)）',
+            '計測APIの呼出方式 : independent ／ 背景負荷の倍率: follow',
+            '  API01_IN_計測_照会                 [計測/IN] 100%=   2.0000件/s(     7200件/時)  最大倍率時=   2.0000件/s  スレッド=8[自動]  1スレッドの送信間隔(最大倍率時)=4.00秒',
+            '============================================================']
+    if steady:
+        plan += ['--- 定常稼働の指示（2026/11/08 10:00:30 に受け付け（2026-11-08 10:00:29 tester@pc01）） ---',
+                 '総実行時間        : 90 秒 (0:01:30)（T0 2026/11/08 10:00:00 ～ 終了予定 2026/11/08 10:01:30）',
+                 '--- 区間（T0 からの経過。確定） ---',
+                 '  ステージ1 RAMP         0～     10秒 (0:00:00～0:00:10)  計測倍率 0.000→1.000  背景倍率 0.000→1.000',
+                 '  ステージ1 SETTLE      10～     30秒 (0:00:10～0:00:30)  計測倍率 1.000→1.000  背景倍率 1.000→1.000',
+                 '  ステージ1 EVAL        30～     90秒 (0:00:30～0:01:30)  計測倍率 1.000→1.000  背景倍率 1.000→1.000',
+                 '============================================================']
+    (folder / ('perf_plan_%s.txt' % run_id)).write_text('\n'.join(plan) + '\n', encoding='utf-8')
+    rows = [JTL_HEAD.replace(',URL', '') + ',"API_ID","CONTAINER","CATEGORY","STAGE_NO","PHASE","TARGET_FACTOR"']
+    for st, ph, a, b in wins:
+        for k in range((b - a) * 2):
+            ts = T0 + a * 1000 + k * 500
+            rows.append(','.join(str(x) for x in [ts, 150, 'API01_IN_計測_照会', 200, 'OK', 'TG_API01 1-1', 'text', 'true', '', 196, 300, 8, 8, 150, 0, 0,
+                                                  'API01', 'IN', '計測', st, ph, '1.0000']))
+    (folder / ('result_%s.jtl' % run_id)).write_text('\n'.join(rows) + '\n', encoding='utf-8', newline='')
+
+
+@unittest.skipUnless(POWERSHELL, 'PowerShell がありません')
+# jmeter_report.ps1 が作る Excel レポート・説明書の構造と数値を確かめる（PowerShell が無い場合は skip）
+class ReportTests(unittest.TestCase):
+    def check_package(self, path):
+        with zipfile.ZipFile(str(path)) as z:
+            for name in z.namelist():
+                if name.endswith('.xml') or name.endswith('.rels'):
+                    xml.dom.minidom.parseString(z.read(name))   # 整形式であること
+            for name in z.namelist():
+                if not name.startswith('xl/worksheets/sheet'):
+                    continue
+                text = z.read(name).decode('utf-8')
+                # 結合セルが重ならないこと（重なると Excel が修復の対象にする）
+                cells = set()
+                for ref in re.findall(r'<mergeCell ref="([A-Z]+\d+:[A-Z]+\d+)"/>', text):
+                    a, b = ref.split(':')
+                    ca, ra = re.match(r'([A-Z]+)(\d+)', a).groups()
+                    cb, rb = re.match(r'([A-Z]+)(\d+)', b).groups()
+                    col = lambda s: sum((ord(ch) - 64) * 26 ** i for i, ch in enumerate(reversed(s)))
+                    for r in range(int(ra), int(rb) + 1):
+                        for c in range(col(ca), col(cb) + 1):
+                            self.assertNotIn((r, c), cells, '%s: 結合セルの重なり %s' % (name, ref))
+                            cells.add((r, c))
+                # フッターの文字の大きさ（&9）の直後に数字が続かないこと（&91 = 91pt になる）
+                self.assertIsNone(re.search(r'&amp;9[0-9]', text), name)
+
+    def check_consistency(self, book):
+        """レポートの目次・説明文・参照先が、そのレポートに実際に出力した内容と合っていること。"""
+        texts = dict((name, book.text(name)) for name in book.names)
+        whole = '\n'.join(texts.values())
+        # サマリーの「シートの構成」: 並びはブックのシートと同じ
+        rows = book.rows('サマリー')
+        top = [r for r, cells in rows.items() if cells.get('B') == 'シートの構成'][0]
+        toc = dict((rows[r]['B'], rows[r].get('E', '')) for r in rows if r > top + 1 and 'B' in rows[r])
+        self.assertEqual(list(toc), book.names[1:])
+        self.assertTrue(all(toc.values()), toc)
+        # 目次の項目は、そのシートに見出しがある場合だけ載る（出力していない内容を目次に書かない）
+        for sheet, item, heading in TOC_ITEMS:
+            if sheet not in book.names:
+                continue
+            self.assertEqual(item in toc[sheet], heading in texts[sheet], '%s: 目次「%s」と見出し「%s」' % (sheet, item, heading))
+        # 各シートの説明文（3 行目）も、出力した内容だけを挙げる
+        for sheet, word, heading in DESC_ITEMS:
+            desc = str(book.rows(sheet).get(3, {}).get('B', ''))
+            self.assertEqual(word in desc, heading in texts[sheet], '%s: 説明文の「%s」と見出し「%s」' % (sheet, word, heading))
+        self.assertEqual('スレッド数' in rows_title(book, '時系列'), '同時に動いているスレッド数' in chart_titles(book), '時系列の見出しとグラフ')
+        # このレポートに無いシートを、本文から参照しない
+        for name in ALL_SHEETS:
+            if name not in book.names:
+                self.assertNotIn(name + 'シート', whole)
+                self.assertNotIn('「' + name + '」', whole)
+        # 丸数字などの番号（凡例・一覧に無い番号の参照）を出力しない
+        self.assertIsNone(re.search('[①-⓿❶-➓㉑-㉟㊱-㊿]', whole))
+        return toc
+
+    def check_view(self, book):
+        """Excel で開いたときの表示を確かめる。戻り値は {シート: 日時のセルの数}。
+        - 時系列: ウィンドウ枠を固定しない（グラフが表の上にあるため、表の見出し行で固定するとグラフ全体が固定範囲になり、
+          スクロールしても下の表だけが動いてグラフ全体を確認できない）
+        - 日時の列: 「########」と表示されない幅（DT_MIN_WIDTH 以上）"""
+        self.assertEqual(re.findall(r'<pane\b[^>]*>', book.xml('時系列')), [], '時系列のウィンドウ枠を固定しない')
+        counts = {}
+        for name in book.names:
+            for ref, width in date_cell_widths(book, name):
+                self.assertGreaterEqual(width, DT_MIN_WIDTH, '%s!%s: 日時の列の幅' % (name, ref))
+                counts[name] = counts.get(name, 0) + 1
+        return counts
+
+    def check_items(self, report_path, items_path):
+        """出力項目一覧（_Items.xlsx）が、レポートに実際に出力した項目だけを、レポートの位置とともに載せていること。
+        戻り値は {シート: [(表・グラフ, 項目, 種類, 説明, 見方, 注意点), ...]}。"""
+        self.assertTrue(items_path.is_file(), items_path)
+        self.check_package(items_path)
+        rep = Book(report_path)
+        book = Book(items_path)
+        self.assertEqual(book.names, ['概要', '項目一覧'])
+        rows = book.rows('項目一覧')
+        hdr = [r for r, c in rows.items() if c.get('B') == 'No' and c.get('C') == 'シート'][0]
+        data = [rows[r] for r in sorted(rows) if r > hdr]
+        self.assertEqual([int(c['B']) for c in data], list(range(1, len(data) + 1)))
+        # シートはレポートと同じ順で、すべてのシートが載る
+        order = []
+        for c in data:
+            if c['C'] not in order:
+                order.append(c['C'])
+        self.assertEqual(order, rep.names)
+        cells = dict((name, rep.cells(name)) for name in rep.names)
+        charts = chart_titles(rep)
+        out = {}
+        for c in data:
+            name = str(c.get('E'))
+            kind = c.get('F')
+            # 説明が未登録の項目が無いこと・説明の中の {P} などがすべて置き換わっていること
+            self.assertNotIn('未登録', str(c.get('H', '')), c)
+            for col in 'HIJ':
+                self.assertIsNone(re.search(r'\{[A-Z0-9]+\}', str(c.get(col, ''))), c)
+            if kind == '－':
+                self.assertEqual(name, '（項目なし）')
+            else:
+                self.assertTrue(str(c.get('H', '')), c)
+            # 項目の表記: 列名が変わる列は「一覧での名前\n（実際の列名・…）」→ 先頭の実際の列名で照合する
+            label = name.split('\n（', 1)[1][:-1].split('・')[0].split(' ほか ')[0] if '\n（' in name else name
+            if kind == 'グラフ':
+                self.assertIn(label, charts, c)
+            elif kind in ('列', '項目', '指標', '判定項目', '行'):
+                # 位置のセルに、その項目の表記がある（レポートに実際に出力した項目である）
+                self.assertEqual(str(cells[c['C']].get(c['K'])), label, '%s!%s' % (c['C'], c.get('K')))
+            out.setdefault(c['C'], []).append((str(c.get('D')), name, kind, str(c.get('H', '')), str(c.get('I', '')), str(c.get('J', ''))))
+        # 概要: シート別の行（レポートのシートの順）と、項目一覧の各シートの先頭の行へのリンク
+        top = book.rows('概要')
+        head = [r for r, c in top.items() if c.get('B') == 'シート' and c.get('E') == '項目一覧の行'][0]
+        listed = [top[r]['B'] for r in sorted(top) if r > head and top[r].get('B') in rep.names]
+        self.assertEqual(listed, rep.names)
+        links = re.findall(r'location="&apos;項目一覧&apos;!B(\d+)"|location="\'項目一覧\'!B(\d+)"', book.xml('概要'))
+        firsts = [r for r in sorted(rows) if r > hdr and rows[r]['C'] != rows.get(r - 1, {}).get('C')]
+        self.assertEqual([int(a or b) for a, b in links], firsts)
+        return out
+
+    def test_source_files(self):
+        ps = REPORT.read_bytes()
+        self.assertTrue(ps.startswith(b'\xef\xbb\xbf'), '.ps1 は BOM 付き UTF-8（Windows PowerShell 5.1 の文字化け防止）')
+        self.assertEqual(ps.count(b'\r\n'), ps.count(b'\n'), '.ps1 の改行は CRLF')
+        bat = (ROOT / 'jmeter_report.bat').read_bytes()
+        self.assertEqual(bat.count(b'\r\n'), bat.count(b'\n'), '.bat の改行は CRLF')
+        script = ("$t = $null; $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$t, [ref]$e); "
+                  "if ($e.Count) { $e | Out-String -Width 200; exit 1 }" % str(REPORT).replace("'", "''"))
+        result = subprocess.run([POWERSHELL, '-NoProfile', '-Command', script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, 0, result.stdout.decode('utf-8', 'replace'))
+
+    def test_standard_report(self):
+        with workdir() as td:
+            folder = td / 'result' / 'api_test_20261108_100000'
+            samples = write_standard(folder)
+            rc, out = run_report('-i', td / 'result', '-Base64')
+            self.assertEqual(rc, 0, out)
+            path = folder / 'JMeter_Report_api_test_20261108_100000.xlsx'
+            self.assertTrue(path.is_file(), out)
+            self.check_package(path)
+            # -Base64: 改行なしの 1 行で、復元すると xlsx と一致
+            b64 = (folder / 'JMeter_Report_api_test_20261108_100000_base64.txt').read_bytes()
+            self.assertNotIn(b'\n', b64)
+            self.assertEqual(base64.b64decode(b64), path.read_bytes())
+            book = Book(path)
+            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
+            # API 別の統計値（件数・エラー・平均・90%tile）が JTL から求めた値と一致すること
+            found = 0
+            seen = set()
+            for _, row in sorted(book.rows('API別統計').items()):
+                lb = row.get('C')
+                sub = [s for s in samples if s['lb'] == lb]
+                if not sub or lb in seen:
+                    continue   # 同じシートの 2 つ目以降の表（応答時間の内訳など）は対象外
+                seen.add(lb)
+                found += 1
+                el = [s['el'] for s in sub]
+                self.assertEqual(row['F'], len(sub), lb)
+                self.assertEqual(row['G'], sum(1 for s in sub if not s['ok']), lb)
+                self.assertAlmostEqual(row['I'], sum(el) / len(el), places=6, msg=lb)
+                self.assertAlmostEqual(row['L'], pct(el, 90), places=6, msg=lb)
+                self.assertAlmostEqual(row['N'], pct(el, 99), places=6, msg=lb)
+            self.assertEqual(found, 2, 'カンマを含むラベルも 1 つの API として集計すること')
+            summary = book.text('サマリー')
+            self.assertIn('不合格', summary)                       # API02 のエラー率が 1% を超える
+            self.assertIn('API02_検索, 一覧(GET)', summary)
+            info = book.text('試験情報')
+            self.assertGreaterEqual(info.count('一致'), 3, info)   # statistics.json・結果ログ・result_all.jtl と一致
+            self.assertNotIn('差あり', info)
+            log = book.text('ログ分析')
+            self.assertIn('Existing CookieManager', log)
+            self.assertNotIn('注文番号=ORD1', log, 'ロガー名に空白がある INFO の行を、直前の WARN の続きとして扱わないこと')
+            self.assertIn('MS932', log)
+            # 目次・説明文は出力した内容どおり。standard 構成のレポートに、perf 構成だけの内容（PERF ログ・実行計画など）を書かない
+            toc = self.check_consistency(book)
+            self.assertIn('エラーの詳細', toc['エラー分析'])
+            self.assertIn('summariser', toc['ログ分析'])
+            # Excel での表示: 時系列はウィンドウ枠を固定せず、エラーの発生日時（エラーの種類別・例・詳細）・ファイルの更新日時は
+            # 「########」にならない幅
+            dates = self.check_view(book)
+            self.assertGreaterEqual(dates.get('エラー分析', 0), 3, dates)
+            self.assertGreater(dates.get('試験情報', 0), 0, dates)
+            whole = '\n'.join(book.text(name) for name in book.names)
+            for word in ('PERF', 'perf_', '実行計画', '区間時刻表', '送信量'):
+                self.assertNotIn(word, whole)
+            # 出力項目一覧: レポートと同じフォルダに出力し、サマリーから参照する。-Base64 で一覧の Base64 も出力する
+            items_path = folder / 'JMeter_Report_api_test_20261108_100000_Items.xlsx'
+            self.assertIn('JMeter_Report_api_test_20261108_100000_Items.xlsx', str(book.rows('サマリー')[3]['B']))
+            self.assertIn('項目一覧 : ', out)
+            b64 = (folder / 'JMeter_Report_api_test_20261108_100000_Items_base64.txt').read_bytes()
+            self.assertNotIn(b'\n', b64)
+            self.assertEqual(base64.b64decode(b64), items_path.read_bytes())
+            items = self.check_items(path, items_path)
+            self.assertNotIn('送信量判定', items)
+            names = dict((sheet, set(x[1] for x in rows)) for sheet, rows in items.items())
+            for sheet, name in (('API別統計', '平均Latency(ms)'), ('API別統計', '処理待ち(ms)'), ('API別統計', '全体（合計）'), ('時系列', 'スレッド数'),
+                                ('時系列', '同時に動いているスレッド数'), ('エラー分析', '検証の結果'), ('ログ分析', '動作中'), ('試験情報', '名前'),
+                                ('サマリー', '90%tile 応答時間'), ('サマリー', 'エラー率（全体）')):
+                self.assertIn(name, names[sheet], sheet)
+            # 列名が試験で変わる列は 1 行にまとめ、実際の列名を併記する
+            self.assertIn('応答コードごとの列\n（200・500）', names['エラー分析'])
+            self.assertIn('分類ごとの列\n（HTTP 5xx（サーバエラー））', names['エラー分析'])
+            self.assertIn('API ごとの列\n（API01_ログイン(POST JSON)・API02_検索, 一覧(GET)）', names['時系列'])
+            # 実行していない perf 構成の項目・この結果に無い表は載らない
+            for word in ('送信量', '負荷倍率', 'PERF のログの行', 'プロパティファイルのパス'):
+                self.assertFalse([x for rows in items.values() for x in rows if word in x[1]], word)
+
+    def test_headerless_legacy_jtl_counts_samples(self):
+        """見出しのない旧形式 JTL（9 列・引用符内カンマ）と、URL なし 16 列を件数どおり集計する。"""
+        with workdir() as td:
+            short = td / 'short'
+            short.mkdir()
+            (short / 'result.jtl').write_text(
+                '1700000000001,10,"GET /a,b",500,NG,TG 1-1,text,false,err\n'
+                '1700000000002,12,GET /c,200,OK,TG 1-1,text,true,\n',
+                encoding='utf-8', newline='')
+            rc, out = run_report('-i', short, '-o', short / 'short.xlsx')
+            self.assertEqual(rc, 0, out)
+            book = Book(short / 'short.xlsx')
+            self.check_package(short / 'short.xlsx')
+            rows = {}
+            for _, row in book.rows('API別統計').items():
+                lb = row.get('C')
+                if lb in ('GET /a,b', 'GET /c', '全体（合計）'):
+                    rows[lb] = row
+            self.assertEqual(rows['GET /a,b']['F'], 1)
+            self.assertEqual(rows['GET /a,b']['G'], 1)
+            self.assertEqual(rows['GET /c']['F'], 1)
+            self.assertEqual(rows['GET /c']['G'], 0)
+            self.assertEqual(rows['全体（合計）']['F'], 2)
+            self.assertEqual(rows['全体（合計）']['G'], 1)
+            short_summary = book.text('サマリー')
+            self.assertNotIn('読み込めるリクエストがありません', short_summary)
+            # 2 件の時刻差は 13ms。秒へ四捨五入すると 0 秒になり、件数/秒と矛盾する
+            self.assertIn('13 ミリ秒', short_summary)
+            self.assertIn('0:00:00.013', short_summary)
+            self.assertNotIn('（0 秒）', short_summary)
+
+            wide = td / 'wide16'
+            wide.mkdir()
+            (wide / 'result.jtl').write_text(
+                '1700000000003,20,GET /d,200,OK,TG 1-1,text,true,,100,40,1,1,15,0,4\n',
+                encoding='utf-8', newline='')
+            rc, out = run_report('-i', wide, '-o', wide / 'wide.xlsx')
+            self.assertEqual(rc, 0, out)
+            book = Book(wide / 'wide.xlsx')
+            # 件数の行（F=件数）。応答時間の内訳表も同じラベルを C 列に出すため、件数 1・エラー 0 の行で判定する
+            hit = [row for row in book.rows('API別統計').values()
+                   if row.get('C') == 'GET /d' and row.get('F') == 1 and row.get('G') == 0]
+            self.assertEqual(len(hit), 1, book.text('サマリー'))
+            summary = book.text('サマリー')
+            # 16 列（URL なし）の末尾は Connect=4・Latency=15。URL ありの並びに誤認すると列不足で 0 件になる
+            self.assertIn('接続 4.0 ms', summary)
+            self.assertIn('処理待ち（最初の 1 バイトまで）11.0 ms', summary)
+            self.assertIn('20 ミリ秒', summary)
+            self.assertNotIn('（0 秒）', summary)
+            self.assertNotIn('読み込めるリクエストがありません', summary)
+
+            bad = td / 'bad'
+            bad.mkdir()
+            (bad / 'result.jtl').write_text('1700000000001,xx,GET /x\n', encoding='utf-8', newline='')
+            rc, out = run_report('-i', bad, '-o', bad / 'bad.xlsx')
+            self.assertEqual(rc, 0, out)
+            self.assertIn('読み込めるリクエストがありません', Book(bad / 'bad.xlsx').text('サマリー'))
+
+    def test_report_lists_only_what_it_outputs(self):
+        # JTL だけの結果フォルダ（jmeter.log・HTML レポート・結果ログなし、Latency / スレッド数 / スレッド名の列なし、エラー 0 件）:
+        # 出力しない表・グラフ（応答時間の内訳・スレッドグループ・スレッド数・summariser・実行時のプロパティなど）を、目次・説明文に書かない
+        with workdir() as td:
+            folder = td / 'result' / 'only_jtl_20261108_100000'
+            folder.mkdir(parents=True)
+            lines = ['timeStamp,elapsed,label,responseCode,success,bytes']
+            for i in range(120):
+                lines.append('%d,%d,API%02d_x,200,true,500' % (T0 + i * 500, 100 + i % 7, i % 2 + 1))
+            (folder / 'result.jtl').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='')
+            # フォルダ名の末尾の \（Tab キーの補完で付く）があっても、RUN ID・既定のレポート名はフォルダ名から決まる
+            # （判定の基準を変えて、出力項目一覧の説明・列名がこのレポートの値になることも確かめる）
+            rc, out = run_report('-i', str(folder) + '\\', '-Percentile', '95', '-ResponseTimeLimit', '2500')
+            self.assertEqual(rc, 0, out)
+            path = folder / 'JMeter_Report_only_jtl_20261108_100000.xlsx'
+            self.assertTrue(path.is_file(), out)
+            self.check_package(path)
+            book = Book(path)
+            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
+            toc = self.check_consistency(book)
+            summary = book.text('サマリー')
+            self.assertIn('RUN ID: only_jtl_20261108_100000', summary)
+            self.assertIn('合格', summary)
+            self.assertNotIn('応答時間の内訳', toc['API別統計'])
+            self.assertNotIn('スレッドグループ', toc['API別統計'])
+            self.assertIn('受信量', toc['時系列'])
+            self.assertNotIn('スレッド数', toc['時系列'])
+            self.assertEqual(rows_title(book, '時系列'), '時系列（スループット・応答時間・エラー・受信量の推移）')
+            self.assertIn('受信量（KB/秒）', chart_titles(book))
+            self.assertEqual(toc['エラー分析'], 'エラーの有無（0 件）、応答コードの内訳')
+            self.assertEqual(toc['ログ分析'], 'jmeter.log が無いため、分析していません')
+            self.assertEqual(toc['試験情報'], '入力ファイル、データの照合、このレポートの判定基準')
+            self.assertEqual(rows_title(book, '試験情報'), '試験情報（入力ファイル・データの照合・判定基準）')
+            whole = '\n'.join(book.text(name) for name in book.names)
+            for word in ('PERF', 'perf_', '実行計画', '区間時刻表', '送信量', 'summariser', 'よくある問題と対策'):
+                self.assertNotIn(word, whole)
+            # 出力項目一覧: 出力しなかった表・列（応答時間の内訳・スレッドグループ・スレッド数・エラーの種類別など）は載らない
+            items = self.check_items(path, folder / 'JMeter_Report_only_jtl_20261108_100000_Items.xlsx')
+            names = dict((sheet, [x[1] for x in rows]) for sheet, rows in items.items())
+            for sheet, name in (('API別統計', '処理待ち(ms)'), ('API別統計', '起動したスレッド数（ログ）'), ('時系列', 'スレッド数'), ('時系列', '同時に動いているスレッド数'),
+                                ('エラー分析', '分類'), ('エラー分析', '発生日時'), ('試験情報', '名前')):
+                self.assertNotIn(name, names[sheet], sheet)
+            self.assertIn('受信量（KB/秒）', names['時系列'])
+            # jmeter.log が無いログ分析は、項目なしとその理由（目次の内容）の 1 行
+            self.assertEqual([(x[1], x[3]) for x in items['ログ分析']], [('（項目なし）', 'jmeter.log が無いため、分析していません')])
+            # 列名・説明は、このレポートの判定基準（95%tile・2,500 ms）による
+            rows = dict((x[1], x) for x in items['サマリー'])
+            self.assertIn('95%tile 応答時間', rows)
+            self.assertIn('全リクエストの 95%tile', rows['95%tile 応答時間'][3])
+            self.assertIn('基準（2,500 ms）', rows['95%tile 応答時間'][4])
+            within = [x for x in items['応答時間分布'] if x[1] == '基準(2,500ms)以内の割合']
+            self.assertEqual(len(within), 1)
+            self.assertIn('基準（2,500 ms）以下', within[0][3])
+            p95 = [x for x in items['API別統計'] if x[1] == '95%tile(ms)'][0]
+            self.assertIn('判定に使うパーセンタイル', p95[4])
+            self.assertNotIn('判定に使う', [x for x in items['API別統計'] if x[1] == '90%tile(ms)'][0][4])
+
+    def test_perf_report_recomputes_send_rate_from_jtl(self):
+        with workdir() as td:
+            folder = td / 'results' / 'P3_TEST'
+            write_perf(folder)
+            rc, out = run_report('-i', folder, '-o', td / 'perf.xlsx')
+            self.assertEqual(rc, 0, out)
+            self.check_package(td / 'perf.xlsx')
+            book = Book(td / 'perf.xlsx')
+            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', 'ログ分析', '試験情報'])
+            judge = book.rows('送信量判定')
+            ng = [r for r in judge.values() if r.get('K') == 'NG']
+            self.assertEqual([(r['C'], round(r['I'], 4), round(r['H'], 4)) for r in ng], [('API02', 1.0, 1.5)])
+            ok = [r for r in judge.values() if r.get('K') == 'OK']
+            self.assertEqual(sorted(r['C'] for r in ok), ['API01', 'API01', 'API02'])
+            summary = book.text('サマリー')
+            self.assertIn('perf_summary_P3_TEST.csv が見つかりません', summary)
+            self.assertIn('不合格', summary)
+            # 1 スレッドの送信間隔は、そのステージの負荷倍率で換算する（ステージ 2 の API02: 4.00 × 最大 1.5 ÷ 1.5 = 4.00 秒）
+            self.assertIn('ステージ2: 4.00 秒', summary)
+            self.assertIn('API02_THREADS', summary)
+            # 目次・説明文は出力した内容どおり（この結果フォルダには jmeter.log・集計 CSV・1 分値 CSV が無い）
+            toc = self.check_consistency(book)
+            self.check_view(book)
+            self.assertEqual(toc['ログ分析'], 'jmeter.log が無いため、分析していません')
+            self.assertEqual(toc['試験情報'], '入力ファイル、データの照合、このレポートの判定基準、区間時刻表、実行計画')
+            self.assertIn('S + ステージ', str(book.rows('時系列')[3]['B']))
+            self.assertIn('TRANS = 段階間の増加', str(book.rows('時系列')[3]['B']))
+            self.assertNotIn('SETTLE', str(book.rows('時系列')[3]['B']), 'この試験の区間時刻表に無い区間の種類は、説明に挙げない')
+            # 出力項目一覧（-o の名前 + _Items.xlsx）: perf 構成のシートの項目。ステージごとの表・列は 1 行にまとめる
+            items = self.check_items(td / 'perf.xlsx', td / 'perf_Items.xlsx')
+            self.assertIn('perf_Items.xlsx', str(book.rows('サマリー')[3]['B']))
+            judge = [x for x in items['送信量判定'] if x[1] == '差(%)']
+            self.assertEqual(len(judge), 1, 'ステージ 1・2 の表の同じ列は 1 行')
+            self.assertEqual(judge[0][0], '評価区間ごとの送信量（ステージ別の表）')
+            self.assertIn('±5%', judge[0][4])
+            self.assertIn('ステージごとの列\n（S1・S2）', [x[1] for x in items['ステージ別']])
+            self.assertIn('区間', [x[1] for x in items['時系列']])
+            self.assertNotIn('1分値推移', items, '1 分値 CSV が無いため、1分値推移シートと項目は無い')
+
+    def test_items_of_minutely_sheet(self):
+        # perf_minutely（1 分ごとの送信件数）がある perf 構成: 1分値推移シートの列（API の番号・小計）とグラフも出力項目一覧に載る
+        import datetime
+        with workdir() as td:
+            folder = td / 'results' / 'P3_MIN'
+            write_perf(folder, 'P3_MIN')
+            mm = ['MINUTE_NO,MINUTE_START,STAGE_NO,PHASE,API01,API02,SUB_M,SUB_B,SUB_B_SF,TOTAL']
+            for no, off, st, ph, a1, a2 in ((1, 0, 1, 'RAMP', 40, 20), (2, 20, 1, 'EVAL', 120, 60), (3, 90, 2, 'EVAL', 180, 60)):
+                start = datetime.datetime.fromtimestamp((T0 + off * 1000) / 1000.0).strftime('%Y/%m/%d %H:%M:%S')
+                mm.append('%d,%s,%d,%s,%d,%d,%d,%d,%d,%d' % (no, start, st, ph, a1, a2, a1, a2, a2, a1 + a2))
+            (folder / 'perf_minutely_P3_MIN.csv').write_text('\n'.join(mm) + '\n', encoding='utf-8')
+            rc, out = run_report('-i', folder, '-o', td / 'min.xlsx')
+            self.assertEqual(rc, 0, out)
+            book = Book(td / 'min.xlsx')
+            self.assertIn('1分値推移', book.names)
+            items = self.check_items(td / 'min.xlsx', td / 'min_Items.xlsx')
+            names = [x[1] for x in items['1分値推移']]
+            for name in ('1 分ごとの送信件数（件/分）', '分', '開始時刻', 'API ごとの列\n（API01・API02）', '計測 計', '背景 計', '背景負荷のグループ別の計の列\n（背景 SF）',
+                         '総合計', '対象の分数', '変動係数'):
+                self.assertIn(name, names)
+
+    def test_perf_report_chain_mode_stopped_run_and_extra_log(self):
+        # JMeter 5.6.3 での実行結果から見つかった誤りの再発防止（結果フォルダは write_perf_chain の説明を参照）
+        with workdir() as td:
+            folder = td / 'results' / 'P1_CHAIN'
+            write_perf_chain(folder)
+            (folder / 'debug_requests_P1_CHAIN.txt').write_text(
+                '2026-11-08 10:00:10.000 | OK | 200 OK | 120ms | GET | http://127.0.0.1/a | API01_IN_計測_照会 A | BODY= | HEADERS=\n',
+                encoding='utf-8')
+            (folder / 'run_summary_P1_CHAIN.txt').write_text('パターン: P1\n終了コード: 0\n', encoding='utf-8')
+            rc, out = run_report('-i', folder, '-o', td / 'chain.xlsx')
+            self.assertEqual(rc, 0, out)
+            self.check_package(td / 'chain.xlsx')
+            book = Book(td / 'chain.xlsx')
+            self.check_consistency(book)
+            items = self.check_items(td / 'chain.xlsx', td / 'chain_Items.xlsx')
+            self.assertIn('計測 API の呼び出し方 ／ 背景負荷の倍率', [x[1] for x in items['試験情報']])
+            summary = book.rows('サマリー')
+            info = book.rows('試験情報')
+
+            def finding(view, target):
+                hits = [r for r in summary.values() if r.get('B') in ('重大', '警告', '注意', '情報') and r.get('C') == view and r.get('D') == target]
+                self.assertEqual(len(hits), 1, (view, target))
+                return hits[0]
+            # API名に空白があるラベル（API01・API03）も実行計画の行を読み、目標の件数から判定する（以前は読めずに判定なし）
+            self.assertIn('M00で実行(4)', [r.get('M') for r in info.values() if r.get('B') == 'API01_IN_計測_照会 A'])
+            judge = book.rows('送信量判定')
+            self.assertEqual(sorted(r['C'] for r in judge.values() if r.get('K') == 'NG'), ['API01', 'API02', 'API03'])
+            self.assertEqual([r['C'] for r in judge.values() if r.get('K') == 'OK'], ['API04'])
+            # 連続実行モードの API の送信量 NG: M00 のスレッド数を案内する（以前は送信間隔 0.00 秒に近いとして APIxx_THREADS を案内していた）
+            for label, api in (('API01_IN_計測_照会 A', 'API01'), ('API02_IN_計測_更新', 'API02')):
+                act = finding('送信量', label)['J']
+                self.assertIn('M00_THREADS', act)
+                self.assertNotIn(api + '_THREADS', act)
+                self.assertNotIn('0.00 秒', act)
+            # 自分のスレッドで送信する API は、そのステージの 1 スレッドの送信間隔と比べる（空白を含むラベルでも）
+            act = finding('送信量', 'API03_SF_背景_試算 B')['J']
+            self.assertIn('ステージ1: 2.00 秒', act)
+            self.assertIn('API03_THREADS', act)
+            # 応答の無い例外（Non HTTP response code）は、共通_応答コード検証の失敗メッセージがあっても「検証エラー（応答内容）」にしない
+            err = finding('エラー', 'API04_SF_背景_変数')
+            self.assertIn('主なエラー: その他 Non HTTP response code: java.net.URISyntaxException', err['F'])
+            self.assertIn('応答を受け取る前に失敗', err['J'])
+            self.assertNotIn('検証エラー（応答内容）', book.text('サマリー'))
+            # shutdown（Command: Shutdown received）で停止した試験として扱う
+            self.assertEqual(finding('実行', 'JMeter')['F'], 'テストが停止操作または停止条件で終了しています。')
+            # 試験のログ（jmeter_<RUN_ID>.log）を読み、後から作られた jmeter.log（jmeter -g のログ）は使わない
+            self.assertEqual(dict((r.get('E'), r.get('L')) for r in info.values() if r.get('B') == 'JMeter ログ'),
+                             {'jmeter_P1_CHAIN.log': '使用', 'jmeter.log': '未使用（別のログを使用）'})
+            # perf 構成のデバッグログ・実行サマリーが「その他」ではなく専用の種類として分類される
+            self.assertEqual(dict((r.get('E'), (r.get('B'), r.get('L'))) for r in info.values()
+                                  if r.get('E') in ('debug_requests_P1_CHAIN.txt', 'run_summary_P1_CHAIN.txt')),
+                             {'debug_requests_P1_CHAIN.txt': ('デバッグログ（perf 構成）', '未使用（参考）'),
+                              'run_summary_P1_CHAIN.txt': ('実行サマリー（perf 構成）', '未使用（参考）')})
+            self.assertIn('HOST=perf-target.test', book.text('サマリー'))
+            self.assertNotIn('report-only.test', '\n'.join(book.text(name) for name in book.names))
+
+    def test_perf_manual_report_needs_the_steady_order(self):
+        # perf_manual 構成: 定常稼働の指示を受け付けた試験は、C01 が実行計画に追記した総実行時間と評価区間で判定する（R20 にならない）。
+        # 指示が無いまま終わった試験（評価区間が無い）は、R20（警告）で知らせ、合格にしない
+        manual_msg = '定常稼働の指示を受け付けずに試験が終了したため、評価区間（EVAL）がありません（perf_manual 構成。送信量の判定はしていません）。'
+        with workdir() as td:
+            for run_id, steady in (('P1_MANUAL_OK', True), ('P1_MANUAL_NG', False)):
+                with self.subTest(steady=steady):
+                    folder = td / 'results' / run_id
+                    write_perf_manual(folder, run_id, steady)
+                    xlsx = td / ('%s.xlsx' % run_id)
+                    rc, out = run_report('-i', folder, '-o', xlsx)
+                    self.assertEqual(rc, 0, out)
+                    self.check_package(xlsx)
+                    book = Book(xlsx)
+                    self.check_consistency(book)
+                    summary = book.rows('サマリー')
+                    found = [(r.get('B'), r.get('C'), r.get('D'), r.get('F')) for r in summary.values() if r.get('B') in ('重大', '警告', '注意', '情報')]
+                    texts = [f[3] for f in found]
+                    # 総合判定（見出し「総合判定」の次の行の B 列）
+                    head = min(n for n, r in summary.items() if r.get('B') == '総合判定')
+                    verdict = summary[head + 1]['B']
+                    if steady:
+                        self.assertNotIn(manual_msg, texts)
+                        self.assertFalse([t for t in texts if t and t.startswith('計画の総実行時間 ')], found)
+                        judge = book.rows('送信量判定')
+                        self.assertEqual([(r.get('C'), r.get('K')) for r in judge.values() if r.get('C') == 'API01'], [('API01', 'OK')])
+                        # 問題点は、集計 CSV を置いていないこと（JTL から再計算）の警告だけ
+                        self.assertEqual([f[:3] for f in found], [('警告', 'データ', '集計 CSV')], found)
+                        self.assertEqual(verdict, '要確認', found)
+                    else:
+                        self.assertIn(('警告', '実行', '全体', manual_msg), found)
+                        self.assertEqual(sorted(f[:3] for f in found), [('警告', 'データ', '集計 CSV'), ('警告', '実行', '全体')], found)
+                        self.assertEqual(verdict, '要確認', found)
+                        self.assertFalse([r for r in book.rows('送信量判定').values() if r.get('K') in ('OK', 'NG')])
+
+    def test_guide_and_base64_are_current(self):
+        with workdir() as td:
+            rc, out = run_report('-Guide', '-o', td / 'guide.xlsx')
+            self.assertEqual(rc, 0, out)
+            self.check_package(td / 'guide.xlsx')
+            with zipfile.ZipFile(str(td / 'guide.xlsx')) as a, zipfile.ZipFile(str(GUIDE)) as b:
+                self.assertEqual(sorted(a.namelist()), sorted(b.namelist()))
+                for name in a.namelist():
+                    if name == 'docProps/core.xml':
+                        continue   # 作成日時
+                    self.assertEqual(a.read(name), b.read(name), 'docs の説明書が最新ではありません（-Guide で再出力）: ' + name)
+        # 説明書の中の番号の参照（No.7・R04 など）は、説明書に載っている番号だけを指す
+        book = Book(GUIDE)
+        basic = book.rows('基本指標')
+        numbers = set(int(cells['B']) for cells in basic.values() if isinstance(cells.get('B'), float))
+        for n in re.findall(r'No\.(\d+)', book.text('基本指標')):
+            self.assertIn(int(n), numbers, '基本指標の No.%s' % n)
+        ids = set(str(cells.get('B')) for cells in book.rows('判定ロジック').values())
+        for name in book.names:
+            text = book.text(name)
+            for rid in re.findall(r'\bR\d\d\b', text):
+                self.assertIn(rid, ids, '%s: 判定ロジックの ID %s' % (name, rid))
+            self.assertIsNone(re.search('[①-⓿❶-➓㉑-㉟㊱-㊿]', text), name)
+        b64 = GUIDE_B64.read_bytes()
+        self.assertNotIn(b'\n', b64, 'GitHub のコピーボタンで復元できるよう改行なしの 1 行')
+        self.assertEqual(base64.b64decode(b64), GUIDE.read_bytes(), 'Base64 の内容が docs の xlsx と一致すること')
+
+    def _run_ps_harness(self, ps_code):
+        """PowerShell ハーネスを一時スクリプトで実行し、(終了コード, 出力) を返す。"""
+        with workdir() as hd:
+            harness = hd / 'harness.ps1'
+            harness.write_bytes(b'\xef\xbb\xbf' + ps_code.replace('\r\n', '\n').replace('\n', '\r\n').encode('utf-8'))
+            cmd = [POWERSHELL, '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(harness)]
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+            try:
+                out = result.stdout.decode('utf-8')
+            except UnicodeDecodeError:
+                out = result.stdout.decode('cp932', errors='replace')
+            return result.returncode, out
+
+    def test_auto_detect_input_candidates_and_display_names(self):
+        """同階層の input 配下から出力可能なディレクトリだけを自動認識し、わかりやすい選択名と重複しない出力名を作ること。"""
+        import shutil
+        with workdir() as td:
+            app = td / 'app'
+            app.mkdir()
+            shutil.copy2(str(REPORT), str(app / 'jmeter_report.ps1'))
+            shutil.copy2(str(ROOT / 'jmeter_report.bat'), str(app / 'jmeter_report.bat'))
+            inp = app / 'input'
+            inp.mkdir()
+
+            # 出力不可（無視すべきファイル・ディレクトリ）
+            (inp / 'api_definition.csv').write_text('No,有効,API名,URL\n1,Y,テスト,https://example.test\n', encoding='utf-8')
+            (inp / 'stb4').mkdir()
+            (inp / 'stb4' / 'api_definition_stb4.csv').write_text('No,有効,API名,URL\n1,Y,テスト,https://example.test\n', encoding='utf-8')
+            (inp / 'empty_dir').mkdir()
+            (inp / 'only_log').mkdir()
+            (inp / 'only_log' / 'jmeter.log').write_text('2026-11-08 10:00:00,001 INFO o.a.j.JMeter: Version 5.6.3\n', encoding='utf-8')
+            (inp / 'only_summary').mkdir()
+            (inp / 'only_summary' / 'perf_summary_X.csv').write_text('STAGE_NO,PHASE\n1,EVAL\n', encoding='utf-8')
+            only_html = inp / 'only_html' / 'report'
+            (only_html / 'content' / 'js').mkdir(parents=True)
+            (only_html / 'sbadmin2-1.0.7').mkdir(parents=True)
+            (only_html / 'statistics.json').write_text('{"Total":{"transaction":"Total","sampleCount":10,"errorCount":0}}', encoding='utf-8')
+            (only_html / 'index.html').write_text('<html></html>', encoding='utf-8')
+
+            # 出力可能 1: standard 構成（HTML レポート・ログ・JTL あり）
+            std_dir = inp / 'api_test_20261108_100000'
+            write_standard(std_dir)
+            (std_dir / 'report' / 'index.html').write_text('<html></html>', encoding='utf-8')
+            (std_dir / 'report' / 'content').mkdir()
+
+            # 出力可能 2: perf 構成（ネストされた結果フォルダ + jmeter_<RUN_ID>.log）
+            perf_dir = inp / '20261118_結合試験' / 'results' / 'P3_20261118_140500'
+            write_perf(perf_dir, 'P3_20261118_140500')
+            (perf_dir / 'jmeter_P3_20261118_140500.log').write_text(
+                '2026-11-18 14:05:00,001 INFO o.a.j.JMeter: Version 5.6.3\n'
+                '2026-11-18 14:05:01,000 INFO o.a.j.s.SaveService: Loading file: /opt/jmeter_test/STb4_FullPerfCapa.jmx\n',
+                encoding='utf-8')
+
+            # 出力可能 3 & 4: JTL 形式の CSV と、そのさらに配下にネストされた結果フォルダ
+            csv_dir = inp / 'csv_jtl_run'
+            csv_dir.mkdir()
+            (csv_dir / 'results.csv').write_text(
+                '\ufefftimeStamp,elapsed,label,responseCode,success,bytes\n%d,120,API01,200,true,500\n' % (T0 + 10000),
+                encoding='utf-8')
+            nested_dir = csv_dir / 'nested_retry'
+            nested_dir.mkdir()
+            (nested_dir / 'result.jtl').write_text(
+                'timeStamp,elapsed,label,responseCode,success,bytes\n%d,150,API01,200,true,500\n' % (T0 + 20000),
+                encoding='utf-8')
+
+            # 出力可能 5: api_result.log のみ（JTL なし）
+            apilog_dir = inp / 'log_only_run'
+            apilog_dir.mkdir()
+            (apilog_dir / 'api_result.log').write_text(
+                '日時\t結果\tステータス\t応答時間ms\t受信バイト\tラベル\tリクエスト\tスレッド\tメッセージ\n'
+                '2026-11-09 11:00:00.000\tOK\t200\t120\t500\tAPI01\tGET http://127.0.0.1/a\tTG 1-1\tOK\n',
+                encoding='utf-8')
+
+            # 出力可能 6 & 7: 親フォルダ違いで同名の RUN ID（衝突回避の検証）
+            for env_name in ('envA', 'envB'):
+                d = inp / env_name / 'dup_run'
+                d.mkdir(parents=True)
+                (d / 'result.jtl').write_text(
+                    'timeStamp,elapsed,label,responseCode,success,bytes\n%d,100,API01,200,true,400\n' % (T0 + 30000),
+                    encoding='utf-8')
+
+            # 出力可能 8: 角括弧・空白・括弧を含むフォルダ名
+            special_dir = inp / 'special [1]' / 'run (a)'
+            special_dir.mkdir(parents=True)
+            (special_dir / 'result.jtl').write_text(
+                'timeStamp,elapsed,label,responseCode,success,bytes\n%d,110,API01,200,true,400\n' % (T0 + 40000),
+                encoding='utf-8')
+
+            json_out = td / 'candidates.json'
+            ps = (
+                "$ErrorActionPreference = 'Stop'\n"
+                ". '%s'\n"
+                "$inDir = Get-DefaultInputDir\n"
+                "$outDir = Get-DefaultOutputDir\n"
+                "$cands = Get-ReportCandidates $inDir\n"
+                "$payload = @{\n"
+                "  DefaultInput = $inDir\n"
+                "  DefaultOutput = $outDir\n"
+                "  Candidates = @($cands | ForEach-Object {\n"
+                "    @{ Dir = $_.Dir; RelPath = $_.RelPath; RelDisplay = $_.RelDisplay; RunId = $_.RunId;\n"
+                "       StructLabel = $_.StructLabel; DisplayName = $_.DisplayName; DataSummary = $_.DataSummary;\n"
+                "       SuggestedBaseName = $_.SuggestedBaseName; IsApiLogOnly = $_.IsApiLogOnly }\n"
+                "  })\n"
+                "}\n"
+                "[System.IO.File]::WriteAllText('%s', ($payload | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))\n"
+            ) % (str(app / 'jmeter_report.ps1').replace("'", "''"), str(json_out).replace("'", "''"))
+            rc, out = self._run_ps_harness(ps)
+            self.assertEqual(rc, 0, out)
+            data = json.loads(json_out.read_text(encoding='utf-8'))
+            self.assertEqual(os.path.normcase(data['DefaultInput']), os.path.normcase(str(inp)))
+            self.assertEqual(os.path.normcase(data['DefaultOutput']), os.path.normcase(str(app / 'output')))
+
+            by_rel = dict((c['RelPath'], c) for c in data['Candidates'])
+            expected_rels = {
+                'api_test_20261108_100000',
+                '20261118_結合試験\\results\\P3_20261118_140500',
+                'csv_jtl_run',
+                'csv_jtl_run\\nested_retry',
+                'log_only_run',
+                'envA\\dup_run',
+                'envB\\dup_run',
+                'special [1]\\run (a)',
+            }
+            self.assertEqual(set(by_rel.keys()), expected_rels, by_rel.keys())
+            # わかりやすい選択名の確認
+            perf_c = by_rel['20261118_結合試験\\results\\P3_20261118_140500']
+            self.assertEqual(perf_c['StructLabel'], 'perf')
+            self.assertIn('[perf]', perf_c['DisplayName'])
+            self.assertIn('20261118_結合試験', perf_c['DisplayName'])
+            self.assertIn('STb4_FullPerfCapa', perf_c['DisplayName'])
+            self.assertIn('P3_STEP（高負荷・段階増加）', perf_c['DisplayName'])
+            self.assertIn('[P3_20261118_140500]', perf_c['DisplayName'])
+            self.assertNotIn('results', perf_c['DisplayName'])
+
+            std_c = by_rel['api_test_20261108_100000']
+            self.assertEqual(std_c['StructLabel'], 'standard')
+            self.assertIn('[standard]', std_c['DisplayName'])
+            self.assertIn('api_test_20261108_100000', std_c['DisplayName'])
+            self.assertIn('600 件', std_c['DataSummary'])
+
+            self.assertIn('(api_result.log のみ)', by_rel['log_only_run']['DisplayName'])
+            self.assertTrue(by_rel['log_only_run']['IsApiLogOnly'])
+
+            # 選択名・出力ベース名がすべて一意で衝突しないこと
+            disp_names = [c['DisplayName'] for c in data['Candidates']]
+            base_names = [c['SuggestedBaseName'].lower() for c in data['Candidates']]
+            self.assertEqual(len(disp_names), len(set(disp_names)), disp_names)
+            self.assertEqual(len(base_names), len(set(base_names)), base_names)
+            self.assertEqual(by_rel['envA\\dup_run']['SuggestedBaseName'], 'JMeter_Report_envA_dup_run')
+            self.assertEqual(by_rel['envB\\dup_run']['SuggestedBaseName'], 'JMeter_Report_envB_dup_run')
+            self.assertEqual(perf_c['SuggestedBaseName'], 'JMeter_Report_P3_20261118_140500')
+
+            # input 直下に JTL を置いた場合も認識すること
+            (inp / 'result.jtl').write_text(
+                'timeStamp,elapsed,label,responseCode,success,bytes\n%d,90,API01,200,true,300\n' % (T0 + 50000),
+                encoding='utf-8')
+            rc2, out2 = self._run_ps_harness(ps)
+            self.assertEqual(rc2, 0, out2)
+            data2 = json.loads(json_out.read_text(encoding='utf-8'))
+            root_hits = [c for c in data2['Candidates'] if c['RelPath'] == '']
+            self.assertEqual(len(root_hits), 1)
+            self.assertEqual(root_hits[0]['RelDisplay'], '(input 直下)')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows のみ（WinForms ダイアログ検証）')
+    def test_selection_dialog_ui_and_default_output_end_to_end(self):
+        """選択ダイアログ（WinForms）の操作・レイアウト・絞り込み・キャンセル・空状態と、同階層 output への一括レポート出力を検証する。"""
+        import shutil
+        with workdir() as td:
+            app = td / 'app'
+            app.mkdir()
+            shutil.copy2(str(REPORT), str(app / 'jmeter_report.ps1'))
+            shutil.copy2(str(ROOT / 'jmeter_report.bat'), str(app / 'jmeter_report.bat'))
+            inp = app / 'input'
+            inp.mkdir()
+            (inp / 'api_definition.csv').write_text('No,有効,API名,URL\n1,Y,dummy,https://example.test\n', encoding='utf-8')
+
+            # 出力可能な 4 フォルダ（perf / 同名重複 2 件 / api_result.log のみ）
+            write_perf(inp / 'phase1' / 'results' / 'P3_UI', 'P3_UI')
+            for env_name in ('envA', 'envB'):
+                d = inp / env_name / 'same_run'
+                d.mkdir(parents=True)
+                lines = ['timeStamp,elapsed,label,responseCode,success,bytes']
+                for i in range(40):
+                    lines.append('%d,%d,API01_%s,200,true,500' % (T0 + i * 200, 100 + i, env_name))
+                (d / 'result.jtl').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+            apilog_dir = inp / 'apilog_only'
+            apilog_dir.mkdir()
+            api_lines = ['日時\t結果\tステータス\t応答時間ms\t受信バイト\tラベル\tリクエスト\tスレッド\tメッセージ']
+            for i in range(20):
+                api_lines.append('2026-11-08 10:00:%02d.000\tOK\t200\t120\t500\tAPI01_LOG\tGET http://127.0.0.1/a\tTG 1-1\tOK' % i)
+            (apilog_dir / 'api_result.log').write_text('\n'.join(api_lines) + '\n', encoding='utf-8')
+
+            # 空の入力ディレクトリ（0 件時の空状態表示の検証用）
+            empty_root = td / 'empty_in'
+            empty_root.mkdir()
+
+            res_json = td / 'ui_result.json'
+            ps = (
+                "$ErrorActionPreference = 'Stop'\n"
+                ". '%s'\n"
+                "$inDir = Get-DefaultInputDir\n"
+                "$outDir = Get-DefaultOutputDir\n"
+                "$checks = @{}\n"
+                # 1. 空の入力フォルダ: 表示時に EmptyLabel が表示され、レポート出力ボタンが無効であること
+                "$dEmpty = New-CandidateDialog '%s' $outDir\n"
+                "try {\n"
+                "  $tE = New-Object System.Windows.Forms.Timer; $tE.Interval = 80\n"
+                "  $tE.Tag = @($dEmpty, $checks)\n"
+                "  $tE.Add_Tick({\n"
+                "    $this.Stop()\n"
+                "    $d = $this.Tag[0]; $ck = $this.Tag[1]\n"
+                "    $ck.EmptyRows = $d.Controls.Grid.Rows.Count\n"
+                "    $ck.EmptyLabelVisible = [bool]$d.Controls.EmptyLabel.Visible\n"
+                "    $ck.EmptyLabelText = [string]$d.Controls.EmptyLabel.Text\n"
+                "    $ck.EmptyOkEnabled = [bool]$d.Controls.BtnOk.Enabled\n"
+                "    $d.Controls.BtnCancel.PerformClick()\n"
+                "  })\n"
+                "  $dEmpty.Form.Add_Shown({ $tE.Start() })\n"
+                "  [void]$dEmpty.Form.ShowDialog()\n"
+                "  $tE.Dispose()\n"
+                "} finally {\n"
+                "  $dEmpty.Form.Dispose(); foreach ($fk in $dEmpty.Fonts.Keys) { $dEmpty.Fonts[$fk].Dispose() }\n"
+                "}\n"
+                # 2. キャンセル動作: ShowDialog が Cancel を返し Confirmed = false であること
+                "$dCancel = New-CandidateDialog $inDir $outDir\n"
+                "try {\n"
+                "  $tC = New-Object System.Windows.Forms.Timer; $tC.Interval = 120\n"
+                "  $tC.Tag = $dCancel\n"
+                "  $tC.Add_Tick({ $this.Stop(); $this.Tag.Controls.BtnCancel.PerformClick() })\n"
+                "  $dCancel.Form.Add_Shown({ $tC.Start() })\n"
+                "  $drC = $dCancel.Form.ShowDialog()\n"
+                "  $tC.Dispose()\n"
+                "  $checks.CancelDialogResult = [string]$drC\n"
+                "  $checks.CancelConfirmed = [bool]$dCancel.State.Confirmed\n"
+                "} finally {\n"
+                "  $dCancel.Form.Dispose(); foreach ($fk in $dCancel.Fonts.Keys) { $dCancel.Fonts[$fk].Dispose() }\n"
+                "}\n"
+                # 3. 通常の選択・絞り込み・全解除・全選択・ボタン配置検証・OK 確定 → output へ一括出力
+                "$dlg = New-CandidateDialog $inDir $outDir\n"
+                "try {\n"
+                "  $tOk = New-Object System.Windows.Forms.Timer; $tOk.Interval = 120\n"
+                "  $tOk.Tag = @($dlg, $checks, $outDir)\n"
+                "  $tOk.Add_Tick({\n"
+                "    $this.Stop()\n"
+                "    $d = $this.Tag[0]; $ck = $this.Tag[1]; $od = $this.Tag[2]\n"
+                "    $f = $d.Form\n"
+                "    $ck.InitInput = $d.Controls.InputBox.Text\n"
+                "    $ck.InitOutput = $d.Controls.OutputBox.Text\n"
+                "    $ck.InitRows = $d.Controls.Grid.Rows.Count\n"
+                "    $ck.InitChecked = $d.State.CheckedDirs.Count\n"
+                "    $ck.InitDetailHasOutput = $d.Controls.DetailBox.Text.Contains($od)\n"
+                "    $d.Controls.FilterBox.Text = 'envA'\n"
+                "    $ck.FilteredRows = $d.Controls.Grid.Rows.Count\n"
+                "    $d.Controls.BtnFilterClear.PerformClick()\n"
+                "    $ck.AfterClearFilterRows = $d.Controls.Grid.Rows.Count\n"
+                "    $d.Controls.BtnClearAll.PerformClick()\n"
+                "    $ck.AfterClearAllChecked = $d.State.CheckedDirs.Count\n"
+                "    $ck.AfterClearAllOkEnabled = [bool]$d.Controls.BtnOk.Enabled\n"
+                "    $d.Controls.BtnSelectAll.PerformClick()\n"
+                "    $ck.AfterSelectAllChecked = $d.State.CheckedDirs.Count\n"
+                "    $ck.AfterSelectAllOkEnabled = [bool]$d.Controls.BtnOk.Enabled\n"
+                "    $okPt = $f.PointToClient($d.Controls.BtnOk.PointToScreen([System.Drawing.Point]::Empty))\n"
+                "    $cnPt = $f.PointToClient($d.Controls.BtnCancel.PointToScreen([System.Drawing.Point]::Empty))\n"
+                "    $ck.OkInsideClient = ($okPt.X -ge 0 -and ($okPt.X + $d.Controls.BtnOk.Width) -le $f.ClientSize.Width -and $okPt.Y -ge 0 -and ($okPt.Y + $d.Controls.BtnOk.Height) -le $f.ClientSize.Height)\n"
+                "    $ck.CancelInsideClient = ($cnPt.X -ge 0 -and ($cnPt.X + $d.Controls.BtnCancel.Width) -le $f.ClientSize.Width -and $cnPt.Y -ge 0 -and ($cnPt.Y + $d.Controls.BtnCancel.Height) -le $f.ClientSize.Height)\n"
+                "    $d.Controls.BtnOk.PerformClick()\n"
+                "  })\n"
+                "  $dlg.Form.Add_Shown({ $tOk.Start() })\n"
+                "  $dr = $dlg.Form.ShowDialog()\n"
+                "  $tOk.Dispose()\n"
+                "  $checks.OkDialogResult = [string]$dr\n"
+                "  $checks.OkConfirmed = [bool]$dlg.State.Confirmed\n"
+                "  $checks.SelectedCount = $dlg.State.Selected.Count\n"
+                "  $selected = $dlg.State.Selected\n"
+                "  $outTarget = $dlg.State.OutputTarget\n"
+                "} finally {\n"
+                "  $dlg.Form.Dispose(); foreach ($fk in $dlg.Fonts.Keys) { $dlg.Fonts[$fk].Dispose() }\n"
+                "}\n"
+                "$batch = Invoke-ReportBatch $selected $outTarget\n"
+                "$checks.BatchSucceeded = $batch.Succeeded.Count\n"
+                "$checks.BatchFailed = $batch.Failed.Count\n"
+                "$checks.OutFiles = @($batch.Succeeded | ForEach-Object { $_.Result.OutPath })\n"
+                "$checks.ItemsFiles = @($batch.Succeeded | ForEach-Object { $_.Result.ItemsPath })\n"
+                "[System.IO.File]::WriteAllText('%s', ($checks | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))\n"
+            ) % (
+                str(app / 'jmeter_report.ps1').replace("'", "''"),
+                str(empty_root).replace("'", "''"),
+                str(res_json).replace("'", "''"),
+            )
+            rc, out = self._run_ps_harness(ps)
+            self.assertEqual(rc, 0, out)
+            ck = json.loads(res_json.read_text(encoding='utf-8'))
+            self.assertEqual(ck['EmptyRows'], 0)
+            self.assertTrue(ck['EmptyLabelVisible'])
+            self.assertIn('レポート出力可能なディレクトリが見つかりませんでした', ck['EmptyLabelText'])
+            self.assertFalse(ck['EmptyOkEnabled'])
+            self.assertEqual(ck['CancelDialogResult'], 'Cancel')
+            self.assertFalse(ck['CancelConfirmed'])
+            self.assertEqual(os.path.normcase(ck['InitInput']), os.path.normcase(str(inp)))
+            self.assertEqual(os.path.normcase(ck['InitOutput']), os.path.normcase(str(app / 'output')))
+            self.assertEqual(ck['InitRows'], 4)
+            self.assertEqual(ck['InitChecked'], 1)
+            self.assertTrue(ck['InitDetailHasOutput'])
+            self.assertEqual(ck['FilteredRows'], 1)
+            self.assertEqual(ck['AfterClearFilterRows'], 4)
+            self.assertEqual(ck['AfterClearAllChecked'], 0)
+            self.assertFalse(ck['AfterClearAllOkEnabled'])
+            self.assertEqual(ck['AfterSelectAllChecked'], 4)
+            self.assertTrue(ck['AfterSelectAllOkEnabled'])
+            self.assertTrue(ck['OkInsideClient'], 'レポート出力ボタンがウィンドウ内に収まっていること')
+            self.assertTrue(ck['CancelInsideClient'], 'キャンセルボタンがウィンドウ内に収まっていること')
+            self.assertEqual(ck['OkDialogResult'], 'OK')
+            self.assertTrue(ck['OkConfirmed'])
+            self.assertEqual(ck['SelectedCount'], 4)
+            self.assertEqual(ck['BatchSucceeded'], 4, out)
+            self.assertEqual(ck['BatchFailed'], 0, out)
+
+            # 同階層の output ディレクトリに 4 件すべてのレポートと項目一覧が衝突せず出力されていること
+            out_dir = app / 'output'
+            expected_reports = {
+                'JMeter_Report_P3_UI.xlsx',
+                'JMeter_Report_envA_same_run.xlsx',
+                'JMeter_Report_envB_same_run.xlsx',
+                'JMeter_Report_apilog_only.xlsx',
+            }
+            actual_reports = set(os.path.basename(p) for p in ck['OutFiles'])
+            self.assertEqual(actual_reports, expected_reports)
+            for rep_p, items_p in zip(ck['OutFiles'], ck['ItemsFiles']):
+                rp = out_dir / os.path.basename(rep_p)
+                ip = out_dir / os.path.basename(items_p)
+                self.assertEqual(os.path.normcase(str(rp)), os.path.normcase(rep_p))
+                self.assertTrue(rp.is_file(), rp)
+                self.assertTrue(ip.is_file(), ip)
+                self.check_package(rp)
+                self.check_consistency(Book(rp))
+                self.check_items(rp, ip)
+
+    def test_cli_out_directory_and_bat_help(self):
+        """-i と -o <フォルダ> の直接指定でそのフォルダにレポートが出力されること、および jmeter_report.bat -Help が動くこと。"""
+        with workdir() as td:
+            folder = td / 'run1'
+            folder.mkdir()
+            (folder / 'result.jtl').write_text(
+                'timeStamp,elapsed,label,responseCode,success,bytes\n%d,100,API01,200,true,500\n' % T0,
+                encoding='utf-8')
+            out_dir = td / 'out_dir'
+            out_dir.mkdir()
+            rc, out = run_report('-i', folder, '-o', out_dir)
+            self.assertEqual(rc, 0, out)
+            rep = out_dir / 'JMeter_Report_run1.xlsx'
+            self.assertTrue(rep.is_file(), out)
+            self.assertTrue((out_dir / 'JMeter_Report_run1_Items.xlsx').is_file(), out)
+            self.check_package(rep)
+        if os.name == 'nt':
+            bat_text = (ROOT / 'jmeter_report.bat').read_text(encoding='ascii')
+            self.assertIn('-STA', bat_text, 'WinForms ダイアログ用に -STA を指定すること')
+            r = subprocess.run(['cmd.exe', '/d', '/c', str(ROOT / 'jmeter_report.bat'), '-Help'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout)
+            with workdir() as td2:
+                run_dir = td2 / 'run_bat'
+                run_dir.mkdir()
+                (run_dir / 'result.jtl').write_text(
+                    'timeStamp,elapsed,label,responseCode,success,bytes\n%d,100,API01,200,true,500\n' % T0,
+                    encoding='utf-8')
+                new_space_dir = td2 / 'new out dir'
+                cmd_str = '"%s" -i "%s" -o "%s\\"' % (ROOT / 'jmeter_report.bat', run_dir, new_space_dir)
+                r2 = subprocess.run('cmd.exe /d /c "%s"' % cmd_str,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+                self.assertEqual(r2.returncode, 0, r2.stdout)
+                self.assertTrue((new_space_dir / 'JMeter_Report_run_bat.xlsx').is_file(),
+                                '末尾 \\ 付きの引用符フォルダ指定が新規フォルダ出力として扱われること')
+                self.assertFalse((td2 / 'new out dir.xlsx').exists())
+
+    def test_audit_bugfix_regressions(self):
+        """監査で修正した不具合（FATAL ログ・全件参考 EVAL・DURATION_SEC=0・JTL 内 EVAL の R20 誤検知・XML httpSample・ガイドのフォルダ指定）の回帰検証。"""
+        with workdir() as td:
+            # 1) FATAL ログの検知・XML <httpSample> の正常分類・Invoke-Guide のディレクトリ出力
+            f1 = td / 'fatal_run'
+            f1.mkdir()
+            (f1 / 'result.jtl').write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n<testResults version="1.2">\n'
+                '<httpSample t="50" lt="40" ct="5" ts="%d" s="true" lb="API01_ok" rc="200" rm="OK" tn="TG 1-1" by="100" sby="50" ng="1" na="1"/>\n'
+                '</testResults>\n' % T0,
+                encoding='utf-8')
+            (f1 / 'jmeter.log').write_text(
+                '2026-11-08 10:00:01,000 FATAL o.a.j.JMeter: Fatal error in test\n'
+                '  at line1\n  at line2\n  at line3\n  at line4\n  java.lang.OutOfMemoryError: Java heap space\n',
+                encoding='utf-8')
+            rc, out = run_report('-i', f1, '-o', td / 'fatal_rep.xlsx')
+            self.assertEqual(rc, 0, out)
+            book = Book(td / 'fatal_rep.xlsx')
+            summary = book.text('サマリー')
+            log_sheet = book.text('ログ分析')
+            err_sheet = book.text('エラー分析')
+            self.assertIn('不合格', summary)
+            self.assertIn('FATAL', summary)
+            self.assertIn('FATAL', log_sheet)
+            self.assertIn('OutOfMemoryError', summary)
+            self.assertNotIn('HTTP 以外', err_sheet)
+
+            # 2) perf_windows の DURATION_SEC=0・全 API 参考の EVAL・JTL のみ EVAL（R20 誤検知なし）
+            f2 = td / 'P1_REF_ONLY'
+            f2.mkdir()
+            (f2 / 'result_P1_REF_ONLY.jtl').write_text(
+                'timeStamp,elapsed,label,responseCode,success,bytes,API_ID,STAGE_NO,PHASE\n'
+                '%d,20,API01_x,200,true,100,API01,1,EVAL\n'
+                '%d,25,API01_x,200,true,100,API01,1,EVAL\n' % (T0, T0 + 1000),
+                encoding='utf-8')
+            (f2 / 'perf_windows_P1_REF_ONLY.csv').write_text(
+                'RUN_ID,PATTERN,STAGE_NO,PHASE,START_TIME,END_TIME,DURATION_SEC,MEAS_FACTOR,BG_FACTOR\n'
+                'P1_REF_ONLY,P1,1,RAMP,2026/11/08 09:59:00,2026/11/08 09:59:00,0,1.0,1.0\n'
+                'P1_REF_ONLY,P1,1,EVAL,2026/11/08 10:00:00,2026/11/08 10:01:00,60,1.0,1.0\n',
+                encoding='utf-8')
+            (f2 / 'perf_summary_P1_REF_ONLY.csv').write_text(
+                'RUN_ID,PATTERN,STAGE_NO,PHASE,WINDOW_START,WINDOW_END,WINDOW_SEC,ROW_TYPE,API_ID,CONTAINER,CATEGORY,LABEL,TARGET_FACTOR,'
+                'TARGET_TPS,TARGET_COUNT,ACTUAL_COUNT,ACTUAL_TPS,DEVIATION_PCT,JUDGE,ERROR_COUNT,ERROR_PCT,AVG_MS,MIN_MS,P50_MS,P90_MS,P95_MS,P99_MS,MAX_MS,AVG_LATENCY_MS,AVG_CONNECT_MS\n'
+                'P1_REF_ONLY,P1,1,EVAL,2026/11/08 10:00:00,2026/11/08 10:01:00,60,API,API01,IN,計測,API01_x,1.0,0.05,3,2,0.0333,-33.33,参考,0,0.0,22.5,20,20,25,25,25,25,0,0\n',
+                encoding='utf-8')
+            rc2, out2 = run_report('-i', f2, '-o', td / 'ref_rep.xlsx')
+            self.assertEqual(rc2, 0, out2)
+            book2 = Book(td / 'ref_rep.xlsx')
+            sum2 = book2.text('サマリー')
+            self.assertNotIn('判定対象の 0 件すべて', sum2)
+            self.assertNotIn('定常稼働の指示（steady）が無い', sum2)
+            self.assertNotIn('NaN', sum2)
+            self.assertNotIn('Infinity', sum2)
+
+            # 3) -Guide -o <dir> がフォルダ内に JMeter_Report_Metrics_Guide.xlsx を出力すること
+            gdir = td / 'guide_dir'
+            gdir.mkdir()
+            rc3, out3 = run_report('-Guide', '-o', gdir)
+            self.assertEqual(rc3, 0, out3)
+            self.assertTrue((gdir / 'JMeter_Report_Metrics_Guide.xlsx').is_file(), out3)
+            self.assertTrue((gdir / 'JMeter_Report_Metrics_Guide_base64.txt').is_file(), out3)
+
+    def _build_split_perf_zip(self, zip_path, run_id, host_name, send_only, apis_spec,
+                              nested=True, err_count=0, log_warn='', log_err=''):
+        """分散実行サーバ 1 台分の perf 構成結果 ZIP を作成する（JTL・perf_summary・perf_minutely・perf_windows・perf_plan・jmeter.log・error_detail.xml・statistics.json）。"""
+        wins = [(1, 'RAMP', 0, 20, 1.0, 1.0), (1, 'EVAL', 20, 80, 1.0, 1.0),
+                (2, 'TRANS', 80, 90, 1.0, 1.5), (2, 'EVAL', 90, 150, 1.5, 1.5)]
+        prefix = (run_id + '/') if nested else ''
+        rnd = random.Random(hash((run_id, send_only)) & 0xFFFFFFFF)
+        jtl_rows = [JTL_HEAD.replace(',URL', '') + ',"API_ID","CONTAINER","CATEGORY","STAGE_NO","PHASE","TARGET_FACTOR"']
+        err_xml_items = []
+        per_api_eval = {}
+        minutely_counts = {0: {}, 1: {}, 2: {}}
+        all_samples = []
+        tot_threads = sum(a['threads'] for a in apis_spec)
+        for a in apis_spec:
+            aid, lab, cont, cat = a['id'], a['label'], a['cont'], a['cat']
+            err_rem = err_count if a is apis_spec[0] else 0
+            for st, ph, sa, sb, f0, f1 in wins:
+                rate = a['tps'] * f1
+                cnt = int(round((sb - sa) * rate))
+                eval_els = []
+                eval_errs = 0
+                for k in range(cnt):
+                    ts = T0 + sa * 1000 + int(k * 1000 / max(rate, 0.1))
+                    el = a['base_ms'] + (st - 1) * 40 + (k % 30)
+                    ok = True
+                    rc, rm, fm = '200', 'OK', ''
+                    if ph == 'EVAL' and st == 1 and err_rem > 0:
+                        ok = False; rc = '500'; rm = 'Internal Server Error'; fm = 'HTTPステータスが2xx以外'
+                        err_rem -= 1; eval_errs += 1
+                        err_xml_items.append(
+                            '<httpSample t="%d" lt="%d" ct="2" ts="%d" s="false" lb="%s" rc="500" rm="Internal Server Error" '
+                            'tn="TG_%s 1-1" by="250" sby="120" ng="%d" na="%d">'
+                            '<assertionResult><name>共通_応答コード検証</name><failure>true</failure><error>false</error>'
+                            '<failureMessage>HTTPステータスが2xx以外</failureMessage></assertionResult>'
+                            '<responseData class="java.lang.String">{"err":"%s"}</responseData>'
+                            '<java.net.URL>http://127.0.0.1/%s</java.net.URL><method>POST</method></httpSample>'
+                            % (el, max(1, el - 5), ts, lab, aid, a['threads'], tot_threads, aid, aid.lower())
+                        )
+                    all_samples.append((ts, el, lab, ok, aid, cont, cat, st, ph))
+                    if ph == 'EVAL':
+                        eval_els.append(el)
+                    m_idx = (ts - T0) // 60000
+                    if m_idx in minutely_counts:
+                        minutely_counts[m_idx][aid] = minutely_counts[m_idx].get(aid, 0) + 1
+                    jtl_rows.append(','.join(csv_field(x) for x in [
+                        ts, el, lab, rc, rm, 'TG_%s 1-1' % aid, 'text', str(ok).lower(), fm,
+                        500, 200, a['threads'], tot_threads, max(1, el - 4), 0, 2,
+                        aid, cont, cat, st, ph, '%.4f' % f1
+                    ]))
+                if ph == 'EVAL':
+                    per_api_eval[(st, aid)] = (a, cnt, eval_errs, eval_els, f1, sb - sa)
+
+        # perf_windows
+        w_lines = ['\ufeffSTAGE_NO,PHASE,FACTOR_M_START,FACTOR_M_END,FACTOR_B_START,FACTOR_B_END,START,END,DURATION_SEC,START_MS,END_MS,REPORT_START_DATE,REPORT_END_DATE']
+        for st, ph, sa, sb, f0, f1 in wins:
+            w_lines.append('%d,%s,%.4f,%.4f,%.4f,%.4f,2026/11/08 10:%02d:%02d,2026/11/08 10:%02d:%02d,%d,%d,%d,x,y' % (
+                st, ph, f0, f1, f0, f1, sa // 60, sa % 60, sb // 60, sb % 60, sb - sa, T0 + sa * 1000, T0 + sb * 1000))
+
+        # perf_plan (target-only)
+        p_lines = [
+            '==================== 性能試験 実行計画 ====================',
+            'パターン          : P3_STEP（高負荷・段階増加）  (PATTERN=P3)',
+            '負荷倍率（段階）  : 1.0000,1.5000',
+            'Ramp-Up           : 20 秒 ／ 段階間Ramp-Up: 10 秒 ／ 定常(各段階): 60 秒（うち安定待ち 0 秒）',
+            '総実行時間        : 150 秒 (0:02:30)',
+            '計測APIの呼出方式 : independent ／ 背景負荷の倍率: follow',
+            '送信対象          : SEND_ONLY=%s（対象 API のみを送信・集計）→ 対象 %d 件: %s' % (
+                send_only, len(apis_spec), ' '.join(a['id'] for a in apis_spec)),
+        ]
+        for a in apis_spec:
+            p_lines.append('  %-34s [%s/%s] 100%%=%9.4f件/s(%9.0f件/時)  最大倍率時=%9.4f件/s  スレッド=%d[自動]  1スレッドの送信間隔(最大倍率時)=%.2f秒' % (
+                a['label'], a['cat'], a['cont'], a['tps'], a['tps'] * 3600, a['tps'] * 1.5, a['threads'], a['threads'] / (a['tps'] * 1.5)))
+
+        # perf_summary (server-local API rows + server-local TOTAL)
+        s_lines = ['\ufeffSTAGE_NO,PHASE,WINDOW_START,WINDOW_END,WINDOW_SEC,ROW_TYPE,API_ID,CONTAINER,CATEGORY,LABEL,TARGET_FACTOR,'
+                   'TARGET_TPS,TARGET_COUNT,ACTUAL_COUNT,ACTUAL_TPS,DEVIATION_PCT,JUDGE,ERROR_COUNT,ERROR_PCT,'
+                   'AVG_MS,MIN_MS,P50_MS,P90_MS,P95_MS,P99_MS,MAX_MS,AVG_LATENCY_MS,AVG_CONNECT_MS,'
+                   'PER_MIN_TARGET,PER_MIN_MIN,PER_MIN_MAX,PER_MIN_MAX_DEV_PCT']
+        for st, sa, sb in ((1, 20, 80), (2, 90, 150)):
+            ws = '2026/11/08 10:%02d:%02d' % (sa // 60, sa % 60)
+            we = '2026/11/08 10:%02d:%02d' % (sb // 60, sb % 60)
+            tot_tgt = tot_cnt = tot_err = 0.0
+            for a in apis_spec:
+                _, cnt, errs, els, f1, dur = per_api_eval[(st, a['id'])]
+                tgt_tps = a['tps'] * f1
+                act_tps = cnt / float(dur)
+                dev = (act_tps - tgt_tps) / tgt_tps * 100.0
+                avg = sum(els) / float(len(els))
+                s_lines.append('%d,EVAL,%s,%s,%d,API,%s,%s,%s,%s,%.4f,%.4f,%.1f,%d,%.4f,%.2f,OK,%d,%.2f,%.1f,%d,%.1f,%.1f,%.1f,%.1f,%d,%.1f,2.0,%.1f,%d,%d,0.0' % (
+                    st, ws, we, dur, a['id'], a['cont'], a['cat'], a['label'], f1, tgt_tps, tgt_tps * dur, cnt, act_tps, dev,
+                    errs, errs * 100.0 / cnt, avg, min(els), pct(els, 50), pct(els, 90), pct(els, 95), pct(els, 99), max(els), max(1.0, avg - 4),
+                    tgt_tps * 60.0, cnt, cnt))
+                tot_tgt += tgt_tps; tot_cnt += cnt; tot_err += errs
+            s_lines.append('%d,EVAL,%s,%s,60,SUBTOTAL,TOTAL,-,-,【総合計】全API,,%.4f,%.1f,%d,%.4f,0.00,OK,%d,%.2f,100.0,50,100.0,120.0,125.0,130.0,150,95.0,2.0,%.1f,%d,%d,0.0' % (
+                st, ws, we, tot_tgt, tot_tgt * 60, int(tot_cnt), tot_cnt / 60.0, int(tot_err), tot_err * 100.0 / tot_cnt,
+                tot_tgt * 60.0, int(tot_cnt), int(tot_cnt)))
+
+        # perf_minutely
+        ids = [a['id'] for a in apis_spec]
+        has_m = any(a['cat'] == '計測' for a in apis_spec)
+        has_b = any(a['cat'] == '背景' for a in apis_spec)
+        b_conts = sorted({a['cont'] for a in apis_spec if a['cat'] == '背景'})
+        sub_cols = (['SUB_M'] if has_m else []) + ['SUB_B_' + c for c in b_conts] + (['SUB_B'] if has_b else []) + ['TOTAL']
+        m_lines = ['\ufeff' + ','.join(['MINUTE_NO', 'MINUTE_START', 'STAGE_NO', 'PHASE'] + ids + sub_cols)]
+        for mi, (stg, ph) in enumerate(((1, 'EVAL'), (2, 'EVAL'), (2, 'EVAL'))):
+            mc = minutely_counts[mi]
+            vals = [mc.get(aid, 0) for aid in ids]
+            svals = []
+            if has_m:
+                svals.append(sum(mc.get(a['id'], 0) for a in apis_spec if a['cat'] == '計測'))
+            for c in b_conts:
+                svals.append(sum(mc.get(a['id'], 0) for a in apis_spec if a['cat'] == '背景' and a['cont'] == c))
+            if has_b:
+                svals.append(sum(mc.get(a['id'], 0) for a in apis_spec if a['cat'] == '背景'))
+            svals.append(sum(vals))
+            m_lines.append(','.join([str(mi + 1), '2026/11/08 10:%02d:00' % mi, str(stg), ph] + [str(x) for x in vals + svals]))
+
+        # jmeter log (with transient .run_<RUN_ID>__ JMX path)
+        l_lines = [
+            '2026-11-08 10:00:00,001 INFO o.a.j.JMeter: Version 5.6.3',
+            '2026-11-08 10:00:00,002 INFO o.a.j.JMeter: java.version=17.0.11',
+            '2026-11-08 10:00:00,003 INFO o.a.j.JMeter: os.name=Linux',
+            '2026-11-08 10:00:00,004 INFO o.a.j.JMeter: IP: 10.0.0.1 Name: %s' % host_name,
+            '2026-11-08 10:00:00,005 INFO o.a.j.JMeter: Available Processors = 8',
+            '2026-11-08 10:00:00,006 INFO o.a.j.JMeter: Max memory = 2147483648',
+            '2026-11-08 10:00:00,007 INFO o.a.j.JMeter: file.encoding=UTF-8',
+            '2026-11-08 10:00:00,010 INFO o.a.j.JMeter: Setting JMeter property: SEND_ONLY=%s' % send_only,
+            '2026-11-08 10:00:00,011 INFO o.a.j.JMeter: Setting JMeter property: INTRA_HOST=https://api.example.test',
+            '2026-11-08 10:00:00,020 INFO o.a.j.s.SaveService: Loading file: /opt/loadtest/.run_%s__STb4_FullPerfCapa.jmx' % run_id,
+        ]
+        for a in apis_spec:
+            l_lines.append('2026-11-08 10:00:01,000 INFO o.a.j.e.StandardJMeterEngine: Starting %d threads for group TG_%s.' % (a['threads'], a['id']))
+        l_lines.append('2026-11-08 10:00:01,500 INFO o.a.j.e.StandardJMeterEngine: All thread groups have been started')
+        l_lines.append('2026-11-08 10:00:02,000 INFO o.a.j.m.J.C01: PERF 基準時刻T0=2026/11/08 10:00:00 許容 ±5%% (%s)' % send_only)
+        if log_warn:
+            l_lines.append('2026-11-08 10:00:30,000 WARN o.a.j.p.h.s.HTTPSamplerBase: %s' % log_warn)
+        if log_err:
+            l_lines.append('2026-11-08 10:00:40,000 ERROR o.a.j.t.JMeterThread: %s' % log_err)
+        tot_n = len(all_samples)
+        tot_e = sum(1 for s in all_samples if not s[3])
+        l_lines.append('2026-11-08 10:00:30,000 INFO o.a.j.r.Summariser: summary +    %d in 00:00:30 =   10.0/s Avg:   120 Min:    50 Max:   250 Err:     %d (%.2f%%) Active: %d Started: %d Finished: 0' % (
+            tot_n // 2, tot_e, tot_e * 100.0 / max(1, tot_n // 2), tot_threads, tot_threads))
+        l_lines.append('2026-11-08 10:02:30,000 INFO o.a.j.r.Summariser: summary =    %d in 00:02:30 =   10.0/s Avg:   120 Min:    50 Max:   250 Err:     %d (%.2f%%)' % (
+            tot_n, tot_e, tot_e * 100.0 / max(1, tot_n)))
+        l_lines.append('2026-11-08 10:02:31,000 INFO o.a.j.e.StandardJMeterEngine: Notifying test listeners of end of test')
+
+        # statistics.json
+        stats = {'Total': {'transaction': 'Total', 'sampleCount': tot_n, 'errorCount': tot_e}}
+        for a in apis_spec:
+            sub = [s for s in all_samples if s[2] == a['label']]
+            stats[a['label']] = {'transaction': a['label'], 'sampleCount': len(sub), 'errorCount': sum(1 for s in sub if not s[3])}
+
+        with zipfile.ZipFile(str(zip_path), 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(prefix + 'result_%s.jtl' % run_id, ('\n'.join(jtl_rows) + '\n').encode('utf-8'))
+            zf.writestr(prefix + 'perf_windows_%s.csv' % run_id, ('\r\n'.join(w_lines) + '\r\n').encode('utf-8'))
+            zf.writestr(prefix + 'perf_plan_%s.txt' % run_id, ('\n'.join(p_lines) + '\n').encode('utf-8'))
+            zf.writestr(prefix + 'perf_summary_%s.csv' % run_id, ('\r\n'.join(s_lines) + '\r\n').encode('utf-8'))
+            zf.writestr(prefix + 'perf_minutely_%s.csv' % run_id, ('\r\n'.join(m_lines) + '\r\n').encode('utf-8'))
+            zf.writestr(prefix + 'perf_report_cmds_%s.txt' % run_id, ('# cmds for %s\njmeter -g result_%s.jtl\n' % (send_only, run_id)).encode('utf-8'))
+            zf.writestr(prefix + 'jmeter_%s.log' % run_id, ('\n'.join(l_lines) + '\n').encode('utf-8'))
+            zf.writestr(prefix + 'report_all/statistics.json', json.dumps(stats, ensure_ascii=False).encode('utf-8'))
+            if err_xml_items:
+                xml_body = '<?xml version="1.0" encoding="UTF-8"?>\n<testResults version="1.2">\n' + '\n'.join(err_xml_items) + '\n</testResults>\n'
+                zf.writestr(prefix + 'error_detail.xml', xml_body.encode('utf-8'))
+        return all_samples
+
+    def test_multi_zip_merge_perf_three_servers_and_recalculations(self):
+        """3 サーバ分散実行（API01 / API02 / 背景負荷 B）の ZIP をマージし、通常と同じレポート構成・正確な小計再計算・スレッド合算・エラー詳細/ログ統合・項目一覧を検証する。"""
+        with workdir() as td:
+            z1 = td / 'srv1_api01.zip'
+            z2 = td / 'srv2_api02.zip'
+            z3 = td / 'srv3_bg.zip'
+            s1 = self._build_split_perf_zip(
+                z1, 'P3_SRV1', 'load-srv1', 'API01',
+                [{'id': 'API01', 'label': 'API01_IN_計測_販売条件チェック', 'cont': 'IN', 'cat': '計測', 'tps': 2.0, 'threads': 10, 'base_ms': 100}],
+                nested=True, err_count=2, log_warn='Server1 sample warning 123',
+            )
+            s2 = self._build_split_perf_zip(
+                z2, 'P3_SRV2', 'load-srv2', 'API02',
+                [{'id': 'API02', 'label': 'API02_IN_計測_例表シミュレーション算出', 'cont': 'IN', 'cat': '計測', 'tps': 2.0, 'threads': 12, 'base_ms': 150}],
+                nested=True, err_count=3, log_err='Server2 thread error 456',
+            )
+            s3 = self._build_split_perf_zip(
+                z3, 'P3_SRV3', 'load-srv3', 'B',
+                [{'id': 'API03', 'label': 'API03_IN_背景_販売条件チェック', 'cont': 'IN', 'cat': '背景', 'tps': 1.0, 'threads': 4, 'base_ms': 80},
+                 {'id': 'API07', 'label': 'API07_SF_背景_契約内容照会', 'cont': 'SF', 'cat': '背景', 'tps': 1.0, 'threads': 2, 'base_ms': 90}],
+                nested=False, err_count=1, log_warn='Server1 sample warning 789',
+            )
+            all_s = s1 + s2 + s3
+            out_dir = td / 'merged_out'
+            out_dir.mkdir()
+            # CLI -MergeZip（カンマ区切り・-Base64）
+            rc, out = run_report('-MergeZip', '%s,%s,%s' % (z1, z2, z3), '-o', out_dir, '-Base64')
+            self.assertEqual(rc, 0, out)
+            xlsx_list = [p for p in out_dir.glob('*.xlsx') if not p.name.endswith('_Items.xlsx')]
+            self.assertEqual(len(xlsx_list), 1, out)
+            rep_path = xlsx_list[0]
+            items_path = out_dir / (rep_path.stem + '_Items.xlsx')
+            b64_path = out_dir / (rep_path.stem + '_base64.txt')
+            self.assertTrue(items_path.is_file())
+            self.assertTrue(b64_path.is_file())
+            self.assertEqual(base64.b64decode(b64_path.read_bytes()), rep_path.read_bytes())
+
+            self.check_package(rep_path)
+            book = Book(rep_path)
+            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', '1分値推移', 'ログ分析', '試験情報'])
+            self.check_consistency(book)
+            self.check_view(book)
+            self.check_items(rep_path, items_path)
+
+            # サマリー: 合算件数・合算最大スレッド数 (10+12+6=28)・一時 JMX 名 .run_ の非漏洩・マージ元 ZIP 表示
+            summary_txt = book.text('サマリー')
+            self.assertIn('STb4_FullPerfCapa.jmx', summary_txt)
+            self.assertNotIn('.run_P3_SRV', summary_txt)
+            self.assertIn('マージ元 ZIP', summary_txt)
+            self.assertIn('srv1_api01.zip', summary_txt)
+            self.assertIn('28', summary_txt)
+            # 総リクエスト数の一致
+            api_rows = book.rows('API別統計')
+            tot_row = [r for r in api_rows.values() if r.get('C') == '全体（合計）'][0]
+            self.assertEqual(int(tot_row['F']), len(all_s))
+            self.assertEqual(int(tot_row['G']), 6)
+
+            # エラー分析: 3 ZIP の error_detail.xml が統合（2 + 3 + 1 = 6 件）
+            err_txt = book.text('エラー分析')
+            self.assertIn('error_detail.xml（3 件の ZIP から統合）', err_txt)
+            self.assertIn('API01_IN_計測_販売条件チェック', err_txt)
+            self.assertIn('API02_IN_計測_例表シミュレーション算出', err_txt)
+            self.assertIn('API03_IN_背景_販売条件チェック', err_txt)
+
+            # 送信量判定: 再計算された全小計（SUB_M / SUB_B_IN / SUB_B_SF / SUB_B / CONT_IN / CONT_SF / TOTAL）が存在し正確であること
+            judge_rows = book.rows('送信量判定')
+            sub_ids = {r.get('C') for r in judge_rows.values() if r.get('B') == '小計'}
+            self.assertEqual(sub_ids, {'SUB_M', 'SUB_B_IN', 'SUB_B_SF', 'SUB_B', 'CONT_IN', 'CONT_SF', 'TOTAL'})
+            s1_sub_m = [r for r in judge_rows.values() if r.get('B') == '小計' and r.get('C') == 'SUB_M'][0]
+            s1_meas_els = [x[1] for x in all_s if x[7] == 1 and x[8] == 'EVAL' and x[6] == '計測']
+            self.assertEqual(int(s1_sub_m['M']), len(s1_meas_els))
+            self.assertAlmostEqual(float(s1_sub_m['Q']), pct(s1_meas_els, 90), places=0)
+            s1_total = [r for r in judge_rows.values() if r.get('B') == '小計' and r.get('C') == 'TOTAL'][0]
+            s1_all_els = [x[1] for x in all_s if x[7] == 1 and x[8] == 'EVAL']
+            self.assertEqual(int(s1_total['M']), len(s1_all_els))
+            self.assertAlmostEqual(float(s1_total['H']), 6.0, places=2)  # 2+2+1+1 = 6.0 TPS
+
+            # 1分値推移: 全 4 API と再計算小計列があること
+            min_txt = book.text('1分値推移')
+            for col_name in ('API01', 'API02', 'API03', 'API07', '計測 計', '背景 IN', '背景 SF', '背景 計', '総合計'):
+                self.assertIn(col_name, min_txt)
+
+            # ログ分析: 3 サーバのホスト・WARN/ERROR 集約・PERF タグ付き行
+            log_txt = book.text('ログ分析')
+            for h in ('load-srv1', 'load-srv2', 'load-srv3'):
+                self.assertIn(h, log_txt)
+            self.assertIn('Server1 sample warning', log_txt)
+            self.assertIn('Server2 thread error', log_txt)
+            self.assertIn('[srv1_api01]', log_txt)
+            self.assertIn('[srv3_bg]', log_txt)
+
+            # 試験情報: マージ元 ZIP 一覧 + データ照合すべて一致（差あり 0）
+            info_txt = book.text('試験情報')
+            self.assertIn('マージ元 ZIP 一覧', info_txt)
+            for zn in ('srv1_api01.zip', 'srv2_api02.zip', 'srv3_bg.zip'):
+                self.assertIn(zn, info_txt)
+            self.assertGreaterEqual(info_txt.count('一致'), 3)
+            self.assertNotIn('差あり', info_txt)
+
+            # jmeter_report.bat -MergeZip 経由でも動作すること
+            if os.name == 'nt':
+                bat_out = td / 'bat_merged.xlsx'
+                cmd_str = '"%s" -MergeZip "%s,%s,%s" -o "%s"' % (ROOT / 'jmeter_report.bat', z1, z2, z3, bat_out)
+                r_bat = subprocess.run('cmd.exe /d /c "%s"' % cmd_str,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+                self.assertEqual(r_bat.returncode, 0, r_bat.stdout)
+                self.assertTrue(bat_out.is_file())
+                self.assertTrue((td / 'bat_merged_Items.xlsx').is_file())
+
+    def test_multi_zip_merge_dialog_ui_and_edge_cases(self):
+        """複数 ZIP マージの異常系（1件のみ・Zip-Slip・JTL なし）、standard 構成 2 ZIP マージ、WinForms ダイアログ切替 UI を検証する。"""
+        import shutil
+        with workdir() as td:
+            # 1) 異常系: 1 ZIP のみ
+            z_one = td / 'only1.zip'
+            with zipfile.ZipFile(str(z_one), 'w') as zf:
+                zf.writestr('result.jtl', 'timeStamp,elapsed,label,responseCode,success,bytes\n%d,50,API01,200,true,100\n' % T0)
+            rc1, out1 = run_report('-MergeZip', z_one)
+            self.assertNotEqual(rc1, 0)
+            self.assertIn('2 つ以上', out1)
+
+            # 2) 異常系: Zip-Slip（ディレクトリトラバーサル）拒否
+            z_slip = td / 'slip.zip'
+            with zipfile.ZipFile(str(z_slip), 'w') as zf:
+                zf.writestr('../escape.txt', 'bad')
+                zf.writestr('result.jtl', 'timeStamp,elapsed,label,responseCode,success,bytes\n%d,50,API01,200,true,100\n' % T0)
+            rc2, out2 = run_report('-MergeZip', '%s,%s' % (z_one, z_slip), '-o', td / 'slip.xlsx')
+            self.assertNotEqual(rc2, 0)
+            self.assertIn('不正なパス', out2)
+
+            # 3) 異常系: JTL なしの ZIP
+            z_empty = td / 'no_jtl.zip'
+            with zipfile.ZipFile(str(z_empty), 'w') as zf:
+                zf.writestr('readme.txt', 'no jtl here')
+            rc3, out3 = run_report('-MergeZip', '%s,%s' % (z_one, z_empty), '-o', td / 'empty.xlsx')
+            self.assertNotEqual(rc3, 0)
+            self.assertIn('見つかりません', out3)
+
+            # 4) standard 構成 2 ZIP マージ（同一 API が 2 サーバに分散）
+            z_st1 = td / 'std1.zip'
+            z_st2 = td / 'std2.zip'
+            for zp, base_el, th in ((z_st1, 100, 4), (z_st2, 200, 6)):
+                rows = [JTL_HEAD]
+                for i in range(25):
+                    rows.append('%d,%d,API01_共通,200,OK,TG 1-1,text,true,,400,100,%d,%d,http://127.0.0.1/x,50,0,1' % (T0 + i * 1000, base_el + i, th, th))
+                with zipfile.ZipFile(str(zp), 'w') as zf:
+                    zf.writestr('run/result.jtl', ('\n'.join(rows) + '\n').encode('utf-8'))
+            std_out = td / 'std_merged.xlsx'
+            rc4, out4 = run_report('-MergeZip', '%s,%s' % (z_st1, z_st2), '-o', std_out)
+            self.assertEqual(rc4, 0, out4)
+            self.check_package(std_out)
+            b_std = Book(std_out)
+            self.assertEqual(b_std.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
+            self.check_consistency(b_std)
+            self.check_items(std_out, td / 'std_merged_Items.xlsx')
+            self.assertIn('50 件', b_std.text('サマリー'))
+            self.assertIn('10', b_std.text('サマリー'))  # 最大スレッド数 4 + 6 = 10
+
+            # 5) WinForms ダイアログ: 通常出力 ⇔ 複数 ZIP マージ出力の切替・ZIP 検出・2件未満で無効・マージ出力実行
+            if os.name == 'nt':
+                app = td / 'app'
+                app.mkdir()
+                shutil.copy2(str(REPORT), str(app / 'jmeter_report.ps1'))
+                inp = app / 'input'
+                inp.mkdir()
+                self._build_split_perf_zip(inp / 's1.zip', 'P3_U1', 'h1', 'API01',
+                                           [{'id': 'API01', 'label': 'API01_IN_計測_販売条件チェック', 'cont': 'IN', 'cat': '計測', 'tps': 1.0, 'threads': 5, 'base_ms': 80}])
+                self._build_split_perf_zip(inp / 's2.zip', 'P3_U2', 'h2', 'API02',
+                                           [{'id': 'API02', 'label': 'API02_IN_計測_例表シミュレーション算出', 'cont': 'IN', 'cat': '計測', 'tps': 1.0, 'threads': 5, 'base_ms': 90}])
+                res_json = td / 'merge_ui.json'
+                ps = (
+                    "$ErrorActionPreference = 'Stop'\n"
+                    ". '%s'\n"
+                    "$inDir = Get-DefaultInputDir; $outDir = Get-DefaultOutputDir\n"
+                    "$ck = @{}\n"
+                    "$dlg = New-CandidateDialog $inDir $outDir\n"
+                    "try {\n"
+                    "  $tm = New-Object System.Windows.Forms.Timer; $tm.Interval = 120\n"
+                    "  $tm.Tag = @($dlg, $ck)\n"
+                    "  $tm.Add_Tick({\n"
+                    "    $this.Stop()\n"
+                    "    $d = $this.Tag[0]; $c = $this.Tag[1]; $f = $d.Form\n"
+                    "    $c.InitMode = $d.State.Mode\n"
+                    "    $d.Controls.RadioMergeZip.Checked = $true\n"
+                    "    $c.MergeMode = $d.State.Mode\n"
+                    "    $c.ZipPanelVisible = [bool]$d.Controls.ZipPanel.Visible\n"
+                    "    $c.ZipRows = $d.Controls.ZipGrid.Rows.Count\n"
+                    "    $c.ZipCheckedInit = $d.State.CheckedZips.Count\n"
+                    "    $c.OkEnabledTwo = [bool]$d.Controls.BtnOk.Enabled\n"
+                    "    $c.OkTextMerge = $d.Controls.BtnOk.Text\n"
+                    "    Toggle-ZipGridRowCheck $d.State 0\n"
+                    "    $c.OkEnabledOne = [bool]$d.Controls.BtnOk.Enabled\n"
+                    "    Toggle-ZipGridRowCheck $d.State 0\n"
+                    "    $d.Controls.MergedNameBox.Text = 'Custom_Merged_UI'\n"
+                    "    $c.DetailHasPreview = $d.Controls.DetailBox.Text.Contains('Custom_Merged_UI.xlsx')\n"
+                    "    $okPt = $f.PointToClient($d.Controls.BtnOk.PointToScreen([System.Drawing.Point]::Empty))\n"
+                    "    $cnPt = $f.PointToClient($d.Controls.BtnCancel.PointToScreen([System.Drawing.Point]::Empty))\n"
+                    "    $c.OkInside = ($okPt.X -ge 0 -and ($okPt.X + $d.Controls.BtnOk.Width) -le $f.ClientSize.Width -and $okPt.Y -ge 0 -and ($okPt.Y + $d.Controls.BtnOk.Height) -le $f.ClientSize.Height)\n"
+                    "    $c.CancelInside = ($cnPt.X -ge 0 -and ($cnPt.X + $d.Controls.BtnCancel.Width) -le $f.ClientSize.Width -and $cnPt.Y -ge 0 -and ($cnPt.Y + $d.Controls.BtnCancel.Height) -le $f.ClientSize.Height)\n"
+                    "    $d.Controls.BtnOk.PerformClick()\n"
+                    "  })\n"
+                    "  $dlg.Form.Add_Shown({ $tm.Start() })\n"
+                    "  $dr = $dlg.Form.ShowDialog(); $tm.Dispose()\n"
+                    "  $ck.DialogResult = [string]$dr\n"
+                    "  $ck.Confirmed = [bool]$dlg.State.Confirmed\n"
+                    "  $ck.SelectedZips = $dlg.State.SelectedZips.Count\n"
+                    "  $resolved = Resolve-MergedOutputPath $dlg.State.SelectedZips $dlg.State.OutputTarget $dlg.State.MergedFileName\n"
+                    "  $zpaths = @($dlg.State.SelectedZips | ForEach-Object { $_.ZipPath })\n"
+                    "  $res = Invoke-MergedZipReport -ZipPaths $zpaths -TargetOut $resolved.OutPath -CustomBaseName $dlg.State.MergedFileName\n"
+                    "  $ck.OutPath = $res.OutPath; $ck.ItemsPath = $res.ItemsPath\n"
+                    "} finally {\n"
+                    "  $dlg.Form.Dispose(); foreach ($fk in $dlg.Fonts.Keys) { $dlg.Fonts[$fk].Dispose() }\n"
+                    "}\n"
+                    "[IO.File]::WriteAllText('%s', ($ck | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))\n"
+                ) % (str(app / 'jmeter_report.ps1').replace("'", "''"), str(res_json).replace("'", "''"))
+                rc_ui, out_ui = self._run_ps_harness(ps)
+                self.assertEqual(rc_ui, 0, out_ui)
+                ck = json.loads(res_json.read_text(encoding='utf-8'))
+                self.assertEqual(ck['InitMode'], 'Normal')
+                self.assertEqual(ck['MergeMode'], 'MergeZip')
+                self.assertTrue(ck['ZipPanelVisible'])
+                self.assertEqual(ck['ZipRows'], 2)
+                self.assertEqual(ck['ZipCheckedInit'], 2)
+                self.assertTrue(ck['OkEnabledTwo'])
+                self.assertFalse(ck['OkEnabledOne'])
+                self.assertEqual(ck['OkTextMerge'], 'マージして出力')
+                self.assertTrue(ck['DetailHasPreview'])
+                self.assertTrue(ck['OkInside'])
+                self.assertTrue(ck['CancelInside'])
+                self.assertEqual(ck['DialogResult'], 'OK')
+                self.assertTrue(ck['Confirmed'])
+                self.assertEqual(ck['SelectedZips'], 2)
+                rp = pathlib.Path(ck['OutPath']) if 'pathlib' in globals() else __import__('pathlib').Path(ck['OutPath'])
+                ip = __import__('pathlib').Path(ck['ItemsPath'])
+                self.assertEqual(rp.name, 'Custom_Merged_UI.xlsx')
+                self.assertTrue(rp.is_file())
+                self.assertTrue(ip.is_file())
+                self.check_package(rp)
+                self.check_consistency(Book(rp))
+                self.check_items(rp, ip)
+
+    def test_merge_zip_deduplication_and_atomic_save(self):
+        """同一 ZIP 重複除去（表記ゆれ・カンマ含むファイル名・同内容別ファイル）と、ロック時の原子保存保護（本体/_Items.xlsx）を検証する。"""
+        import ctypes
+        import shutil
+        with workdir() as td:
+            z1 = td / 'srv1.zip'
+            z2 = td / 'srv2.zip'
+            s1 = self._build_split_perf_zip(
+                z1, 'P3_D1', 'host1', 'API01',
+                [{'id': 'API01', 'label': 'API01_IN_計測_照会', 'cont': 'IN', 'cat': '計測', 'tps': 1.0, 'threads': 4, 'base_ms': 80}],
+            )
+            s2 = self._build_split_perf_zip(
+                z2, 'P3_D2', 'host2', 'API02',
+                [{'id': 'API02', 'label': 'API02_IN_計測_登録', 'cont': 'IN', 'cat': '計測', 'tps': 1.0, 'threads': 6, 'base_ms': 90}],
+            )
+
+            # 1) 同一 ZIP の重複指定・相対/大文字小文字違い → 1 件になり 2 つ以上エラー。既存の出力・_Items.xlsx は無傷
+            existing_out = td / 'keep.xlsx'
+            existing_items = td / 'keep_Items.xlsx'
+            keep_bytes = b'KEEP_MAIN_BYTES'
+            keep_items_bytes = b'KEEP_ITEMS_BYTES'
+            existing_out.write_bytes(keep_bytes)
+            existing_items.write_bytes(keep_items_bytes)
+            sub = td / 'sub'
+            sub.mkdir()
+            alt_z1 = str(sub / '..' / 'SRV1.ZIP')
+            for spec in ('%s,%s' % (z1, z1), '%s,%s' % (z1, alt_z1)):
+                with self.subTest(dup_only=spec):
+                    rc, out = run_report('-MergeZip', spec, '-o', existing_out)
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn('2 つ以上', out)
+                    self.assertEqual(existing_out.read_bytes(), keep_bytes)
+                    self.assertEqual(existing_items.read_bytes(), keep_items_bytes)
+
+            # 2) A, A, B → 重複除去されて A, B と同件数・同ソース数（2 件）になる
+            out_ab = td / 'ab.xlsx'
+            out_aab = td / 'aab.xlsx'
+            rc_ab, log_ab = run_report('-MergeZip', '%s,%s' % (z1, z2), '-o', out_ab)
+            self.assertEqual(rc_ab, 0, log_ab)
+            rc_aab, log_aab = run_report('-MergeZip', '%s,%s,%s' % (z1, alt_z1, z2), '-o', out_aab)
+            self.assertEqual(rc_aab, 0, log_aab)
+            self.assertIn('重複', log_aab)
+            b_ab, b_aab = Book(out_ab), Book(out_aab)
+            tot_ab = [r for r in b_ab.rows('API別統計').values() if r.get('C') == '全体（合計）'][0]['F']
+            tot_aab = [r for r in b_aab.rows('API別統計').values() if r.get('C') == '全体（合計）'][0]['F']
+            self.assertEqual(int(tot_aab), int(tot_ab))
+            self.assertEqual(int(tot_aab), len(s1) + len(s2))
+            self.assertIn('2 件', b_aab.text('試験情報'))
+
+            # 3) カンマを含むファイル名を ; 区切りで渡しても壊れない
+            zc1 = td / 'srv,1.zip'
+            zc2 = td / 'srv,2.zip'
+            shutil.copy2(str(z1), str(zc1))
+            shutil.copy2(str(z2), str(zc2))
+            out_comma = td / 'comma_names.xlsx'
+            rc_c, log_c = run_report('-MergeZip', '%s;%s' % (zc1, zc2), '-o', out_comma)
+            self.assertEqual(rc_c, 0, log_c)
+            self.assertTrue(out_comma.is_file())
+
+            # 4) 内容・RUN_ID が同一でも別ファイルなら両方合算する
+            z1_copy = td / 'srv1_copy.zip'
+            shutil.copy2(str(z1), str(z1_copy))
+            out_same_content = td / 'same_content.xlsx'
+            rc_sc, log_sc = run_report('-MergeZip', '%s,%s' % (z1, z1_copy), '-o', out_same_content)
+            self.assertEqual(rc_sc, 0, log_sc)
+            b_sc = Book(out_same_content)
+            tot_sc = [r for r in b_sc.rows('API別統計').values() if r.get('C') == '全体（合計）'][0]['F']
+            self.assertEqual(int(tot_sc), len(s1) * 2)
+
+            # 5) 原子保存（Windows 排他ロック時）: 本体ロック時は元ファイル無傷、_Items.xlsx ロック時は本体成功 + _Items 失敗を明示し旧 _Items 無傷
+            if os.name == 'nt':
+                folder = td / 'single_res'
+                write_standard(folder)
+                target = td / 'atomic_rep.xlsx'
+                target_items = td / 'atomic_rep_Items.xlsx'
+                rc_init, log_init = run_report('-i', folder, '-o', target)
+                self.assertEqual(rc_init, 0, log_init)
+                orig_main = target.read_bytes()
+                orig_items = target_items.read_bytes()
+
+                k32 = ctypes.windll.kernel32
+                k32.CreateFileW.restype = ctypes.c_void_p
+                k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+                k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+                # (a) 本体 .xlsx を排他ロック → 失敗・元バイト列保持・.tmp 残存なし
+                h1 = k32.CreateFileW(str(target), 0xC0000000, 0, None, 3, 0x80, None)
+                self.assertNotEqual(h1, ctypes.c_void_p(-1).value)
+                try:
+                    rc_l1, log_l1 = run_report('-i', folder, '-o', target)
+                    self.assertNotEqual(rc_l1, 0, log_l1)
+                finally:
+                    k32.CloseHandle(h1)
+                self.assertEqual(target.read_bytes(), orig_main)
+                self.assertEqual(list(td.glob('*.tmp')), [])
+
+                # (b) _Items.xlsx を排他ロック → 失敗・本体保存済かつ項目一覧失敗の旨を出力・旧 _Items バイト列保持・.tmp 残存なし
+                h2 = k32.CreateFileW(str(target_items), 0xC0000000, 0, None, 3, 0x80, None)
+                self.assertNotEqual(h2, ctypes.c_void_p(-1).value)
+                try:
+                    rc_l2, log_l2 = run_report('-i', folder, '-o', target)
+                    self.assertNotEqual(rc_l2, 0, log_l2)
+                    self.assertIn('レポート本体は保存済み', log_l2)
+                    self.assertIn('項目一覧', log_l2)
+                finally:
+                    k32.CloseHandle(h2)
+                self.assertEqual(target_items.read_bytes(), orig_items)
+                self.assertEqual(list(td.glob('*.tmp')), [])
+                self.check_package(target)
+
+
+if __name__ == '__main__':
+    unittest.main()

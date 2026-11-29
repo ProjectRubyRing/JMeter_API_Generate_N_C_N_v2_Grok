@@ -1,0 +1,22 @@
+@echo off
+rem ===========================================================================
+rem  jmeter_report.bat - launcher for jmeter_report.ps1 (Windows 11)
+rem  Creates an Excel report from JMeter results (JTL / CSV / logs / HTML report),
+rem  and <report name>_Items.xlsx: the list of tables / charts / items actually
+rem  written to that report, with their descriptions.
+rem  Runs the PowerShell script with "-ExecutionPolicy Bypass" for this process
+rem  only, so it works even when running .ps1 files is restricted.
+rem  Usage: jmeter_report.bat
+rem         jmeter_report.bat -i result\api_test_20261108_170251
+rem         jmeter_report.bat -MergeZip server1.zip,server2.zip,server3.zip -o output
+rem         jmeter_report.bat -Guide
+rem         jmeter_report.bat -Help
+rem ===========================================================================
+setlocal
+set "JR_PS1=%~dp0jmeter_report.ps1"
+if not exist "%JR_PS1%" (
+  echo [ERROR] jmeter_report.ps1 not found: "%JR_PS1%"
+  exit /b 1
+)
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File "%JR_PS1%" %*
+exit /b %ERRORLEVEL%

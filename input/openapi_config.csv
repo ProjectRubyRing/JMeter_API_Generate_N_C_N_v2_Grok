@@ -1,0 +1,21 @@
+﻿設定キー,設定項目,設定値,既定値,説明
+#■ 接続先,,,,
+PROTOCOL,プロトコル,,（空欄）,共通変数 PROTOCOL の既定値（http / https）。空欄 = OpenAPI 定義（servers[0].url）または設定 base_url の値。記入した値は operation / path の servers の接続先にも使います。実行時は -JPROTOCOL=値 で変更できます
+HOST,ホスト名,,（空欄）,共通変数 HOST の既定値（例: api.example.com）。空欄 = OpenAPI 定義（servers[0].url）または設定 base_url の値。記入した値は operation / path の servers の接続先にも使います。実行時は -JHOST=値 で変更できます
+PORT,ポート番号,,（空欄）,共通変数 PORT の既定値（1～65535）。空欄 = 未設定（ポート番号なし。http は 80 / https は 443 で接続）。PROTOCOL と HOST も空欄の場合は OpenAPI 定義（servers[0].url）または設定 base_url の値。記入した値は operation / path の servers の接続先にも使います。実行時は -JPORT=値 で変更できます
+#■ HTTPヘッダ,,,,
+HEADERS,HTTPヘッダ,,（空欄）,全 API に付ける HTTP ヘッダ（共通ヘッダの HTTP Header Manager に追加）。「名前: 値」を改行区切り（例: X-Api-Key: キーの値）。設定 common_headers と同じ名前のヘッダはこちらを使います
+API_HEADERS,各APIのHTTPヘッダ（初期値）,"Accept: application/json
+Transaction-ID: XXXXXXXXX
+Transaction-Class: 1
+User-ID: xxxxxxxx
+API-Key: XXXXXXX","Accept: application/json
+Transaction-ID: XXXXXXXXX
+Transaction-Class: 1
+User-ID: xxxxxxxx
+API-Key: XXXXXXX",OpenAPI 定義から生成する各 API のヘッダ（API ごとの HTTP Header Manager）の初期値（生成後に JMeter で API ごとに変更できます）。「名前: 値」を改行区切り。OpenAPI 定義から求めた同じ名前のヘッダ（Accept など）はこちらの値を使います。空欄 = 既定値。付けない場合は「なし」と記入
+#■ アクセストークン,,,,
+TOKEN_DIR,アクセストークンのフォルダ,,（空欄）,指定すると、共通ヘッダに Authorization: Bearer ${ACCESS_TOKEN} を追加し、JMeter の実行中に API を呼び出すたびに、このフォルダ直下の拡張子 .token のファイルのうち更新日時が最も新しいファイルの内容を ${ACCESS_TOKEN} に設定します（HEADERS に Authorization を書いた場合はその値を使用）。区切りは \ と / のどちらでも可、相対パスは JMX のフォルダ基準。Windows と Linux のフォルダを ; で区切って書くと、存在する方を使います（例: C:\work\tokens;/home/user/tokens）。実行時は -JACCESS_TOKEN_DIR=フォルダ で変更できます
+#■ OpenAPI定義の変数,,,,
+PUBLIC_BASE_URL,ベースURL（${public_base_url}）,,（空欄）,OpenAPI 定義（servers[0].url）のプレースホルダ ${public_base_url} に入れる値。URL（例: https://api.example.com/v1）は接続先とパスの先頭に、パス（例: /v1）はパスの先頭（コンテキストルート）に使います。空欄 = 未設定（${public_base_url} を取り除き、パスに付けません）
+NAME_PREFIX,名前の接頭辞（${name_prefix}）,,（空欄）,OpenAPI 定義（info.title）のプレースホルダ ${name_prefix} に入れる値（例: dev）。テストプラン名と出力する JMX のファイル名に使われます。空欄 = 未設定（${name_prefix} を隣の区切り文字（- _ . / 空白）ごと取り除きます。例: ${name_prefix}-api → api）
