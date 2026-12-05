@@ -14496,6 +14496,8 @@ namespace JmDataCheck
         public string LegacyFile = "";
         public long LegacySeq = 0;
         public string SourceKind = "trace";
+        public string PatSrc = "trace";
+        public string RowSrc = "trace";
     }
 
     public sealed class DcCsvRecord
@@ -14648,6 +14650,7 @@ namespace JmDataCheck
         public int PatIdx;
         public int PatWeight;
         public string SourceKind = "trace";
+        public string PatSrc = "trace";
         public string BodyDisp = "-";
         public long BodyRow;
         public string HdrDisp = "-";
@@ -14671,6 +14674,10 @@ namespace JmDataCheck
         public int CntCallsTotal;
         public int CntCallsOk;
         public int CntCallsNg;
+        public int CntSrcTrace;
+        public int CntSrcDebugRow;
+        public int CntSrcDebugPattern;
+        public int CntSrcUnknown;
         public int CntErrors;
         public int CntWarnings;
         public int CntNotices;
@@ -17480,13 +17487,180 @@ namespace JmDataCheck
             return null;
         }
 
-        static string SourceLabel(string sourceKind)
+        // 呼出の根拠（Python の dc_load_calls と C# の DcEngine.LoadCalls で同じ。各集計は、この表で許した値だけを使う）
+        //   区分（SourceKind）  PatSrc           RowSrc   パターン番号                                  行番号（BodySeq / HdrSeq / LegacySeq）
+        //   trace               trace            trace    data_check_trace.tsv の値                     トレースの値
+        //   debug-row           debug            debug    送信値がデータ行 1 行だけに一致したパターン   その行（別ファイルのヘッダは、送信値が 1 行だけに一致した場合だけ）
+        //   debug-pattern       debug            -        一致した行（2 行以上）がすべて同じパターン    0（行未特定）
+        //   unknown             single または -  -        単一パターンの設定（single）、または不明（-1）  0（行未特定）
+        //   参照してよい根拠:
+        //     送信量比率          PatSrc が trace / debug / single の呼出だけを観測度数に数える（ほかは不明件数）
+        //     行検査（ok / ng 行）  RowSrc が trace / debug の呼出の行番号だけを使う（行番号 0 は行未特定）
+        //     実送信結果一覧      対応根拠は SourceKind（unknown は PatSrc = single なら単一パターン）、行番号は RowSrc がある呼出だけ
+        //     コンソール要約      送信量比率の総呼出・特定・不明（比率と同じ数え方）と、区分ごとの件数
+        static string SourceLabel(string sourceKind, string patSrc)
         {
             if (sourceKind == "trace") return "トレース実測";
-            if (sourceKind == "debug") return "デバッグログ照合（行推定）";
-            if (sourceKind == "inferred") return "推定";
-            if (sourceKind == "unknown") return "特定不能";
+            if (sourceKind == "debug-row") return "デバッグログ照合（行一致）";
+            if (sourceKind == "debug-pattern") return "デバッグログ照合（パターンのみ・行未特定）";
+            if (sourceKind == "unknown") return (patSrc == "single") ? "単一パターン（行未特定）" : "特定不能";
             return "-";
+        }
+
+        // デバッグログの「項目名=値, …」（sep = "="）・「ヘッダ名: 値, …」（sep = ": "）→ [名前, 値] の一覧。
+        // 値の中の「, 」で切れた断片（名前の形でないもの）は、直前の項目の値の続きとしてつなぐ
+        static List<string[]> DebugItems(string text, string sep)
+        {
+            List<string[]> items = new List<string[]>();
+            if (string.IsNullOrEmpty(text) || text == "なし") return items;
+            string[] frags = text.Split(new string[] { ", " }, StringSplitOptions.None);
+            for (int i = 0; i < frags.Length; i++)
+            {
+                string f = frags[i];
+                int k = f.IndexOf(sep, StringComparison.Ordinal);
+                string name = (k > 0) ? f.Substring(0, k) : "";
+                if (k > 0 && name.IndexOfAny(new char[] { ' ', '\t', ',', '=', ':' }) < 0) items.Add(new string[] { name, f.Substring(k + sep.Length) });
+                else if (items.Count > 0) items[items.Count - 1][1] += ", " + f;
+            }
+            return items;
+        }
+
+        // デバッグログの値 → 照合に使う値（照合できない値は null: 省略された長い値・*** に伏せたヘッダ）
+        static string DebugValue(string v, bool isHdr)
+        {
+            if (v.EndsWith(" 文字）", StringComparison.Ordinal) && v.IndexOf("…（全 ", StringComparison.Ordinal) >= 0) return null;
+            if (isHdr)
+            {
+                v = v.Trim(' ', '\t');
+                return (v == "***") ? null : v;
+            }
+            return (v == "\"\"") ? "" : v;
+        }
+
+        // データファイルの値を、デバッグログと同じ 1 行の表記にする（改行 → \n・タブ → 空白。ヘッダは前後の空白を除く）
+        static string DebugNorm(string v, bool isHdr)
+        {
+            string t = v.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\\n").Replace("\t", " ");
+            return isHdr ? t.Trim(' ', '\t') : t;
+        }
+
+        static List<string[]> SentItems(string text, string sep, bool isHdr)
+        {
+            List<string[]> outL = new List<string[]>();
+            List<string[]> items = DebugItems(text, sep);
+            for (int i = 0; i < items.Count; i++)
+            {
+                string nv = DebugValue(items[i][1], isHdr);
+                if (nv != null) outL.Add(new string[] { items[i][0], nv });
+            }
+            return outL;
+        }
+
+        sealed class DbgWant
+        {
+            public string Name;
+            public string Val;
+            public bool IsHdr;
+            public DbgWant(string n, string v, bool h) { Name = n; Val = v; IsHdr = h; }
+        }
+
+        static List<DbgWant> HeaderWanted(List<string> hnames, List<string[]> hdrItems)
+        {
+            Dictionary<string, string> low = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (int i = 0; i < hnames.Count; i++)
+            {
+                string lk = hnames[i].ToLowerInvariant();
+                if (!low.ContainsKey(lk)) low[lk] = hnames[i];
+            }
+            List<DbgWant> outL = new List<DbgWant>();
+            for (int i = 0; i < hdrItems.Count; i++)
+            {
+                string hn;
+                if (low.TryGetValue(hdrItems[i][0].ToLowerInvariant(), out hn)) outL.Add(new DbgWant(hn, hdrItems[i][1], true));
+            }
+            return outL;
+        }
+
+        static List<DbgWant> BodyWanted(string aid, DcPatConf pat, List<string[]> bodyItems, List<string[]> hdrItems)
+        {
+            HashSet<string> names = new HashSet<string>(pat.Names, StringComparer.Ordinal);
+            List<DbgWant> outL = new List<DbgWant>();
+            for (int i = 0; i < bodyItems.Count; i++)
+            {
+                string col = aid + "_" + bodyItems[i][0];
+                if (names.Contains(col)) outL.Add(new DbgWant(col, bodyItems[i][1], false));
+            }
+            if (pat.HeaderMode == "embedded" && pat.Header != null) outL.AddRange(HeaderWanted(pat.Header.Names, hdrItems));
+            return outL;
+        }
+
+        // データ行の照合（送信値 → データ行）。データファイルは 1 ファイル 1 回だけ読み、照合に使う列の組ごとに「値の組 → データ行」の索引を作る
+        sealed class DebugRowMatcher
+        {
+            readonly Dictionary<string, DcCsvInfo> infos = new Dictionary<string, DcCsvInfo>(StringComparer.Ordinal);
+            readonly Dictionary<string, Dictionary<string, List<int>>> index = new Dictionary<string, Dictionary<string, List<int>>>(StringComparer.Ordinal);
+
+            DcCsvInfo InfoOf(string path)
+            {
+                string k = path.ToLowerInvariant();
+                DcCsvInfo ci;
+                if (!infos.TryGetValue(k, out ci)) { ci = ReadCsvDetailed(path, ',', true, false, null); infos[k] = ci; }
+                return ci;
+            }
+
+            // 値の組の索引のキー（長さを前に付けて連結し、区切りの文字を含む値でも組が一意になるようにする）
+            static string ValKey(List<string> vals)
+            {
+                StringBuilder b = new StringBuilder();
+                for (int i = 0; i < vals.Count; i++) b.Append(vals[i].Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(vals[i]);
+                return b.ToString();
+            }
+
+            // 照合できる列が無ければ null、あれば値がすべて一致するデータ行の一覧
+            public List<int> Rows(string path, List<DbgWant> wanted)
+            {
+                DcCsvInfo info = InfoOf(path);
+                Dictionary<string, int> hpos = new Dictionary<string, int>(StringComparer.Ordinal);
+                for (int i = 0; i < info.Headers.Count; i++) if (!hpos.ContainsKey(info.Headers[i])) hpos[info.Headers[i]] = i;
+                List<int> cols = new List<int>();
+                List<bool> hdrs = new List<bool>();
+                List<string> vals = new List<string>();
+                StringBuilder sig = new StringBuilder(path.ToLowerInvariant());
+                for (int i = 0; i < wanted.Count; i++)
+                {
+                    int ci;
+                    if (!hpos.TryGetValue(wanted[i].Name, out ci)) continue;
+                    cols.Add(ci); hdrs.Add(wanted[i].IsHdr); vals.Add(wanted[i].Val);
+                    sig.Append('|').Append(ci.ToString(CultureInfo.InvariantCulture)).Append(wanted[i].IsHdr ? 'h' : 'b');
+                }
+                if (cols.Count == 0) return null;
+                string skey = sig.ToString();
+                Dictionary<string, List<int>> idx;
+                if (!index.TryGetValue(skey, out idx))
+                {
+                    idx = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+                    for (int ri = 0; ri < info.Records.Count; ri++)
+                    {
+                        DcCsvRecord rec = info.Records[ri];
+                        if (rec.HasErr) continue;
+                        List<string> rv = new List<string>();
+                        for (int k = 0; k < cols.Count; k++) rv.Add(DebugNorm(cols[k] < rec.Fields.Length ? rec.Fields[cols[k]] : "", hdrs[k]));
+                        string vk = ValKey(rv);
+                        List<int> lst;
+                        if (!idx.TryGetValue(vk, out lst)) { lst = new List<int>(); idx[vk] = lst; }
+                        lst.Add(rec.DataRow);
+                    }
+                    index[skey] = idx;
+                }
+                List<int> hit;
+                return idx.TryGetValue(ValKey(vals), out hit) ? hit : new List<int>();
+            }
+
+            public long UniqueRow(string path, List<DbgWant> wanted)
+            {
+                List<int> rows = Rows(path, wanted);
+                return (rows != null && rows.Count == 1) ? rows[0] : 0;
+            }
         }
 
         // ---- 呼出実績読み込み（トレース / JTL + 同一実行デバッグログ）
@@ -17542,7 +17716,7 @@ namespace JmDataCheck
                     if (string.IsNullOrWhiteSpace(lines[i])) continue;
                     string[] cols = lines[i].Split('\t');
                     DcCallRec c = new DcCallRec();
-                    c.SourceKind = "trace";
+                    c.SourceKind = "trace"; c.PatSrc = "trace"; c.RowSrc = "trace";
                     long lv; int iv;
                     if (cols.Length > 0 && long.TryParse(cols[0], NumberStyles.None, Inv, out lv)) c.Ts = lv;
                     c.ApiId = cols.Length > 1 ? cols[1] : "";
@@ -17679,123 +17853,73 @@ namespace JmDataCheck
                 dbgAligned[kv.Key] = okAlign;
             }
 
-            Dictionary<string, List<HashSet<string>>> patValSets = new Dictionary<string, List<HashSet<string>>>(StringComparer.Ordinal);
-            if (dbgByApi.Count > 0)
-            {
-                for (int i = 0; i < plan.Apis.Count; i++)
-                {
-                    DcApiInfo a = plan.Apis[i];
-                    bool aligned = false;
-                    dbgAligned.TryGetValue(a.Id, out aligned);
-                    if (a.Patterns.Count >= 2 && aligned)
-                    {
-                        List<HashSet<string>> setsA = new List<HashSet<string>>();
-                        for (int pi = 0; pi < a.Patterns.Count; pi++)
-                        {
-                            DcPatConf pat = a.Patterns[pi];
-                            HashSet<string> vs = new HashSet<string>(StringComparer.Ordinal);
-                            DcCsvInfo ci = ReadCsvDetailed(pat.AbsPath, ',', true, false, null);
-                            for (int ri = 0; ri < ci.Records.Count; ri++)
-                            {
-                                if (ci.Records[ri].HasErr) continue;
-                                for (int fi = 0; fi < ci.Records[ri].Fields.Length; fi++)
-                                    if (!string.IsNullOrEmpty(ci.Records[ri].Fields[fi])) vs.Add(ci.Records[ri].Fields[fi]);
-                            }
-                            if (pat.HeaderMode == "own_file" && pat.Header != null)
-                            {
-                                DcCsvInfo hi = ReadCsvDetailed(pat.Header.AbsPath, ',', true, false, null);
-                                for (int ri = 0; ri < hi.Records.Count; ri++)
-                                {
-                                    if (hi.Records[ri].HasErr) continue;
-                                    for (int fi = 0; fi < hi.Records[ri].Fields.Length; fi++)
-                                        if (!string.IsNullOrEmpty(hi.Records[ri].Fields[fi])) vs.Add(hi.Records[ri].Fields[fi]);
-                                }
-                            }
-                            setsA.Add(vs);
-                        }
-                        patValSets[a.Id] = setsA;
-                    }
-                }
-            }
+            // データ行の照合（呼出ごとに、デバッグログの「項目名=値」「ヘッダ名: 値」を、そのパターンの対応する列だけと比べる）。
+            //   データファイルは 1 ファイル 1 回だけ読み、照合に使う列の組ごとに「値の組 → データ行」の索引を作る（全セルの集合は作らない）。
+            //   対応する列: 項目名 → 列「API ID_項目名」（JMX がそのパターンで読む列）、ヘッダ名 → ヘッダの列（名前の大文字・小文字は区別しない）
+            DebugRowMatcher matcher = new DebugRowMatcher();
 
-            // API ごとの行カウンタを初期化して JTL 行へ割り当て（パターン不明時は SWRR で捏造せず特定不能とする）
-            Dictionary<string, long[]> bSeqArr = new Dictionary<string, long[]>(StringComparer.Ordinal);
-            Dictionary<string, long[]> hSeqArr = new Dictionary<string, long[]>(StringComparer.Ordinal);
-            Dictionary<string, long> apiHSeq = new Dictionary<string, long>(StringComparer.Ordinal);
-            Dictionary<string, long> legSeq = new Dictionary<string, long>(StringComparer.Ordinal);
+            // 呼出ごとの根拠（パターン・行）を決める。トレースが無い場合、行番号は送信値が 1 行だけに一致したときだけ付ける（呼出の順から作らない）
             Dictionary<string, int> callOrd = new Dictionary<string, int>(StringComparer.Ordinal);
-            for (int i = 0; i < plan.Apis.Count; i++)
-            {
-                DcApiInfo a = plan.Apis[i];
-                bSeqArr[a.Id] = new long[a.Patterns.Count];
-                hSeqArr[a.Id] = new long[a.Patterns.Count];
-                apiHSeq[a.Id] = 0; legSeq[a.Id] = 0; callOrd[a.Id] = 0;
-            }
-            long commonLegSeq = 0;
-            string firstApi = plan.Apis.Count > 0 ? plan.Apis[0].Id : "";
-            int cntDebug = 0, cntUnknown = 0, cntInferred = 0;
+            for (int i = 0; i < plan.Apis.Count; i++) callOrd[plan.Apis[i].Id] = 0;
+            int cntRow = 0, cntPat = 0, cntUnk = 0;
 
             for (int ri = 0; ri < rawJtl.Count; ri++)
             {
                 JtlItem item = rawJtl[ri];
                 string aid = item.Aid;
                 DcApiInfo a = apiMap[aid];
-                DcCallRec c = new DcCallRec();
-                c.Ts = item.Ts; c.ApiId = aid; c.Label = item.Lbl;
-                c.Success = item.Ok; c.Code = item.Code; c.Message = item.Msg; c.Failure = item.Fail;
-                c.SourceKind = "inferred";
-
+                int ord = callOrd[aid]; callOrd[aid] = ord + 1;
+                DbgEntry dent = null;
+                bool aligned;
+                List<DbgEntry> dlist;
+                if (dbgAligned.TryGetValue(aid, out aligned) && aligned && dbgByApi.TryGetValue(aid, out dlist) && ord < dlist.Count) dent = dlist[ord];
+                List<string[]> bodyItems = (dent != null) ? SentItems(dent.Body, "=", false) : new List<string[]>();
+                List<string[]> hdrItems = (dent != null) ? SentItems(dent.Hdr, ": ", true) : new List<string[]>();
+                string kind = "unknown", patSrc = "", rowSrc = "";
+                int patPos = -1;
+                long bseq = 0, hseq = 0;
+                string bfile = "", hfile = "", lfile = "";
                 List<DcPatConf> allPats = a.Patterns;
                 if (allPats.Count > 0)
                 {
-                    int ord = callOrd[aid]; callOrd[aid] = ord + 1;
-                    int chosen = -1;
-                    List<HashSet<string>> pvSets;
-                    List<DbgEntry> dlist;
-                    if (allPats.Count == 1 && allPats[0].Weight > 0)
+                    if (dent != null)
                     {
-                        chosen = 0;
-                        c.SourceKind = "inferred";
-                    }
-                    else if (patValSets.TryGetValue(aid, out pvSets) && dbgByApi.TryGetValue(aid, out dlist) && ord < dlist.Count)
-                    {
-                        HashSet<string> sentVals = new HashSet<string>(StringComparer.Ordinal);
-                        string[] bp = dlist[ord].Body.Split(new string[] { ", " }, StringSplitOptions.None);
-                        for (int k = 0; k < bp.Length; k++) { int eq = bp[k].IndexOf('='); if (eq >= 0) sentVals.Add(bp[k].Substring(eq + 1).Trim()); }
-                        string[] hp = dlist[ord].Hdr.Split(new string[] { ", " }, StringSplitOptions.None);
-                        for (int k = 0; k < hp.Length; k++) { int co = hp[k].IndexOf(": ", StringComparison.Ordinal); if (co >= 0) sentVals.Add(hp[k].Substring(co + 2).Trim()); }
-                        int bestScore = 0, bestIdx = -1, ties = 0;
-                        for (int pi = 0; pi < pvSets.Count; pi++)
+                        List<KeyValuePair<int, List<int>>> hits = new List<KeyValuePair<int, List<int>>>();
+                        bool comparable = true;
+                        for (int pi = 0; pi < allPats.Count; pi++)
                         {
-                            int sc = 0;
-                            foreach (string sv in sentVals) if (pvSets[pi].Contains(sv)) sc++;
-                            if (sc > bestScore) { bestScore = sc; bestIdx = pi; ties = 1; }
-                            else if (sc == bestScore && sc > 0) ties++;
+                            List<int> rows = matcher.Rows(allPats[pi].AbsPath, BodyWanted(aid, allPats[pi], bodyItems, hdrItems));
+                            if (rows == null) { comparable = false; break; }
+                            if (rows.Count > 0) hits.Add(new KeyValuePair<int, List<int>>(pi, rows));
                         }
-                        if (bestScore > 0 && ties == 1) { chosen = bestIdx; c.SourceKind = "debug"; }
-                        else { c.SourceKind = "unknown"; }
+                        int nHit = 0;
+                        for (int k = 0; k < hits.Count; k++) nHit += hits[k].Value.Count;
+                        if (comparable && nHit == 1)
+                        {
+                            patPos = hits[0].Key; bseq = hits[0].Value[0];
+                            kind = "debug-row"; patSrc = "debug"; rowSrc = "debug";
+                        }
+                        else if (comparable && nHit >= 2 && hits.Count == 1)
+                        {
+                            patPos = hits[0].Key;
+                            kind = "debug-pattern"; patSrc = "debug";
+                        }
                     }
-                    else
+                    if (patPos < 0 && allPats.Count == 1 && allPats[0].Weight > 0) { patPos = 0; patSrc = "single"; }
+                    if (patPos >= 0)
                     {
-                        c.SourceKind = "unknown";
-                    }
-
-                    if (chosen >= 0)
-                    {
-                        DcPatConf pat = allPats[chosen];
-                        c.PatIdx = pat.Index; c.PatWeight = pat.Weight;
-                        bSeqArr[aid][chosen]++;
-                        c.BodyFile = pat.AbsPath; c.BodySeq = bSeqArr[aid][chosen];
-                        if (pat.HeaderMode == "embedded") { c.HdrFile = pat.AbsPath; c.HdrSeq = c.BodySeq; }
+                        DcPatConf pat = allPats[patPos];
+                        bfile = pat.AbsPath;
+                        if (pat.HeaderMode == "embedded") { hfile = pat.AbsPath; hseq = bseq; }
                         else if (pat.HeaderMode == "own_file" && pat.Header != null)
                         {
-                            hSeqArr[aid][chosen]++;
-                            c.HdrFile = pat.Header.AbsPath; c.HdrSeq = hSeqArr[aid][chosen];
+                            hfile = pat.Header.AbsPath;
+                            if (kind == "debug-row") hseq = matcher.UniqueRow(hfile, HeaderWanted(pat.Header.Names, hdrItems));
                         }
                         else if (pat.HeaderMode == "api_header" && a.Header != null)
                         {
-                            apiHSeq[aid]++;
-                            c.HdrFile = a.Header.AbsPath; c.HdrSeq = apiHSeq[aid];
+                            hfile = a.Header.AbsPath;
+                            if (kind == "debug-row") hseq = matcher.UniqueRow(hfile, HeaderWanted(a.Header.Names, hdrItems));
                         }
                     }
                     else if (a.Header != null)
@@ -17803,44 +17927,38 @@ namespace JmDataCheck
                         bool allApiHdr = true;
                         for (int pi = 0; pi < allPats.Count; pi++)
                             if (allPats[pi].HeaderMode != "api_header") { allApiHdr = false; break; }
-                        if (allApiHdr)
-                        {
-                            apiHSeq[aid]++;
-                            c.HdrFile = a.Header.AbsPath; c.HdrSeq = apiHSeq[aid];
-                        }
+                        if (allApiHdr) hfile = a.Header.AbsPath;
                     }
                 }
                 else if (a.Header != null)
                 {
-                    apiHSeq[aid]++;
-                    c.HdrFile = a.Header.AbsPath; c.HdrSeq = apiHSeq[aid];
+                    hfile = a.Header.AbsPath;
+                    if (dent != null)
+                    {
+                        hseq = matcher.UniqueRow(hfile, HeaderWanted(a.Header.Names, hdrItems));
+                        if (hseq > 0) { kind = "debug-row"; rowSrc = "debug"; }
+                    }
                 }
-                if (a.LegacyCsvs.Count > 0)
-                {
-                    legSeq[aid]++;
-                    c.LegacyFile = a.LegacyCsvs[0].AbsPath; c.LegacySeq = legSeq[aid];
-                }
-                else if (plan.LegacyCommonCsvs.Count > 0)
-                {
-                    if (aid == firstApi) commonLegSeq++;
-                    c.LegacyFile = plan.LegacyCommonCsvs[0].AbsPath; c.LegacySeq = Math.Max(1L, commonLegSeq);
-                }
+                if (a.LegacyCsvs.Count > 0) lfile = a.LegacyCsvs[0].AbsPath;
+                else if (plan.LegacyCommonCsvs.Count > 0) lfile = plan.LegacyCommonCsvs[0].AbsPath;
 
-                if (c.SourceKind == "debug") cntDebug++;
-                else if (c.SourceKind == "unknown") cntUnknown++;
-                else cntInferred++;
+                if (kind == "debug-row") cntRow++;
+                else if (kind == "debug-pattern") cntPat++;
+                else cntUnk++;
+                DcCallRec c = new DcCallRec();
+                c.Ts = item.Ts; c.ApiId = aid; c.Label = item.Lbl;
+                c.Success = item.Ok; c.Code = item.Code; c.Message = item.Msg; c.Failure = item.Fail;
+                if (patPos >= 0) { c.PatIdx = allPats[patPos].Index; c.PatWeight = allPats[patPos].Weight; }
+                c.BodyFile = bfile; c.BodySeq = bseq; c.HdrFile = hfile; c.HdrSeq = hseq; c.LegacyFile = lfile; c.LegacySeq = 0;
+                c.SourceKind = kind; c.PatSrc = patSrc; c.RowSrc = rowSrc;
                 calls.Add(c);
             }
             string jtlName = Path.GetFileName(jtlPath);
             string dbgName = (debugPath != null) ? Path.GetFileName(debugPath) : "";
-            if (cntDebug > 0 && cntUnknown == 0)
-                mappingSource = "デバッグログ照合 + JTL（" + jtlName + " / " + dbgName + "）";
-            else if (cntDebug > 0 && cntUnknown > 0)
-                mappingSource = string.Format(Inv, "デバッグログ一部照合 + JTL（{0} / {1}、特定 {2} 件・不明 {3} 件）", jtlName, dbgName, cntDebug, cntUnknown);
-            else if (cntUnknown > 0)
-                mappingSource = "JTL 実行結果（パターン特定不能: " + jtlName + "）";
+            if (cntRow + cntPat > 0)
+                mappingSource = string.Format(Inv, "デバッグログ照合 + JTL（{0} / {1}、行一致 {2} 件・パターンのみ {3} 件・根拠なし {4} 件）", jtlName, dbgName, cntRow, cntPat, cntUnk);
             else
-                mappingSource = "JTL 実行結果（順序推定: " + jtlName + "）";
+                mappingSource = "JTL 実行結果（使用したパターン・データ行の記録なし: " + jtlName + "）";
             return calls;
         }
 
@@ -17987,6 +18105,10 @@ namespace JmDataCheck
                 if (string.IsNullOrEmpty(p)) return "";
                 return ResolvePath(p, jmxDir).Replace('\\', '/').ToLowerInvariant();
             };
+            // 行番号は、行の根拠（トレース・行一致のデバッグログ）がある呼出だけ使う（0 = 行未特定）
+            Func<DcCallRec, long, long> rowSeq = delegate(DcCallRec rc, long seq) {
+                return ((rc.RowSrc == "trace" || rc.RowSrc == "debug") && seq > 0) ? seq : 0;
+            };
 
             for (int i = 0; i < calls.Count; i++)
             {
@@ -17995,14 +18117,16 @@ namespace JmDataCheck
                 rowsByPath.TryGetValue(normTracePath(c.BodyFile), out bTot);
                 rowsByPath.TryGetValue(normTracePath(c.HdrFile), out hTot);
                 rowsByPath.TryGetValue(normTracePath(c.LegacyFile), out lTot);
-                long bRow = (c.BodySeq > 0 && bTot > 0) ? (((c.BodySeq - 1) % bTot) + 1) : c.BodySeq;
-                long hRow = (c.HdrSeq > 0 && hTot > 0) ? (((c.HdrSeq - 1) % hTot) + 1) : c.HdrSeq;
-                long lRow = (c.LegacySeq > 0 && lTot > 0) ? (((c.LegacySeq - 1) % lTot) + 1) : c.LegacySeq;
+                long bSeq = rowSeq(c, c.BodySeq), hSeq = rowSeq(c, c.HdrSeq), lSeq = rowSeq(c, c.LegacySeq);
+                long bRow = (bSeq > 0 && bTot > 0) ? (((bSeq - 1) % bTot) + 1) : bSeq;
+                long hRow = (hSeq > 0 && hTot > 0) ? (((hSeq - 1) % hTot) + 1) : hSeq;
+                long lRow = (lSeq > 0 && lTot > 0) ? (((lSeq - 1) % lTot) + 1) : lSeq;
                 DcCallLogRow cl = new DcCallLogRow();
                 cl.No = i + 1; cl.Ts = c.Ts; cl.ApiId = c.ApiId; cl.Label = c.Label;
                 cl.Success = c.Success; cl.Code = c.Code; cl.Message = c.Message; cl.Failure = c.Failure;
                 cl.PatIdx = c.PatIdx; cl.PatWeight = c.PatWeight;
                 cl.SourceKind = string.IsNullOrEmpty(c.SourceKind) ? "trace" : c.SourceKind;
+                cl.PatSrc = c.PatSrc ?? "";
                 cl.BodyDisp = !string.IsNullOrEmpty(c.BodyFile) ? DisplayPath(ResolvePath(c.BodyFile, jmxDir), jmxDir) : (!string.IsNullOrEmpty(c.LegacyFile) ? DisplayPath(ResolvePath(c.LegacyFile, jmxDir), jmxDir) : "-");
                 cl.BodyRow = !string.IsNullOrEmpty(c.BodyFile) ? bRow : (!string.IsNullOrEmpty(c.LegacyFile) ? lRow : 0);
                 cl.HdrDisp = !string.IsNullOrEmpty(c.HdrFile) ? DisplayPath(ResolvePath(c.HdrFile, jmxDir), jmxDir) : "-";
@@ -18041,14 +18165,18 @@ namespace JmDataCheck
                 Dictionary<int, int> rowToPhys = new Dictionary<int, int>();
                 for (int ri = 0; ri < ci.Records.Count; ri++) rowToPhys[ci.Records[ri].DataRow] = ci.Records[ri].PhysLine;
                 int cntApiErr = 0;
+                int unkApiCnt = 0;   // このファイルを使った可能性があるが、行を特定できない呼出（トレースの無い JTL の呼出）
                 List<DcCallRec> tcalls = (ft.MatchMode == "legacy_common") ? calls : (callsByApi.ContainsKey(ft.ApiId) ? callsByApi[ft.ApiId] : new List<DcCallRec>());
                 for (int i = 0; i < tcalls.Count; i++)
                 {
                     DcCallRec c = tcalls[i];
-                    long mseq = 0;
-                    if (ft.MatchMode == "body" && normTracePath(c.BodyFile) == ftNorm) mseq = c.BodySeq;
-                    else if (ft.MatchMode == "hdr" && normTracePath(c.HdrFile) == ftNorm) mseq = c.HdrSeq;
-                    else if ((ft.MatchMode == "legacy" || ft.MatchMode == "legacy_common") && normTracePath(c.LegacyFile) == ftNorm) mseq = c.LegacySeq;
+                    string cFile;
+                    long cSeq;
+                    if (ft.MatchMode == "body") { cFile = c.BodyFile; cSeq = c.BodySeq; }
+                    else if (ft.MatchMode == "hdr") { cFile = c.HdrFile; cSeq = c.HdrSeq; }
+                    else { cFile = c.LegacyFile; cSeq = c.LegacySeq; }
+                    bool sameFile = (normTracePath(cFile) == ftNorm);
+                    long mseq = sameFile ? rowSeq(c, cSeq) : 0;
                     if (mseq <= 0)
                     {
                         if (!c.Success && c.Code == "CSV_ERROR" && normTracePath(c.BodyFile) == ftNorm)
@@ -18057,6 +18185,11 @@ namespace JmDataCheck
                             addIssue("エラー", "API実行エラー", ft.ApiId, ft.FileKind, ft.DispPath, 0, 0, "-", "正常読込", c.Code,
                                 "CSV 読み込みエラーにより API 実行が中断しました: " + c.Message,
                                 "CSV のヘッダ列名・列数・改行・引用符を確認してください");
+                        }
+                        else if (c.Code != "CSV_ERROR" && c.RowSrc != "trace" &&
+                            (sameFile || (string.IsNullOrEmpty(cFile) && (ft.MatchMode == "body" || ft.MatchMode == "hdr") && c.PatIdx < 0)))
+                        {
+                            unkApiCnt++;
                         }
                         continue;
                     }
@@ -18071,8 +18204,7 @@ namespace JmDataCheck
                             string ed = ("HTTP " + c.Code + " " + c.Message).Trim();
                             if (!string.IsNullOrEmpty(c.Failure)) ed += " / " + c.Failure;
                             int pl; if (!rowToPhys.TryGetValue(drow, out pl)) pl = drow + 1;
-                            string csrc = string.IsNullOrEmpty(c.SourceKind) ? "trace" : c.SourceKind;
-                            string rowLabel = (csrc == "trace") ? ("データ " + drow + " 行目") : ("推定: データ " + drow + " 行目");
+                            string rowLabel = (c.RowSrc == "trace") ? ("データ " + drow + " 行目") : ("データ " + drow + " 行目。デバッグログの送信値と一致");
                             addIssue("エラー", "API実行エラー", ft.ApiId, ft.FileKind, ft.DispPath, drow, pl, "-",
                                 "API 正常応答（2xx・検証成功）", ed,
                                 "サンプル実送信（" + rowLabel + "）で API 呼び出しが失敗しました",
@@ -18107,18 +18239,12 @@ namespace JmDataCheck
                     {
                         if (ngRows.Count == 0)
                         {
-                            int unkApiCnt = 0;
-                            if (ft.PatIdx >= 0)
-                            {
-                                for (int ci2 = 0; ci2 < tcalls.Count; ci2++)
-                                    if (tcalls[ci2].SourceKind == "unknown" && tcalls[ci2].Code != "CSV_ERROR") unkApiCnt++;
-                            }
                             if (unkApiCnt > 0)
                             {
                                 addIssue("警告", "API実行エラー", ft.ApiId, ft.FileKind, ft.DispPath, 0, 0, "-", "正常呼出行 1 件以上",
-                                    "特定 0 件（不明 " + unkApiCnt + " 件）",
-                                    "API 呼出は " + unkApiCnt + " 件ありますが、実測トレース・対応デバッグログが無いためこのファイルの使用行を特定できず、未呼出行との乖離チェックを実施できませんでした",
-                                    "check-data の実送信（トレース記録）または同一実行のデバッグログ付き結果で再解析してください");
+                                    "行の特定 0 件（行未特定 " + unkApiCnt + " 件）",
+                                    "API 呼出は " + unkApiCnt + " 件ありますが、このファイルのどの行を送ったかの記録（実測トレース、または送信値がデータ行 1 行だけに一致する同一実行のデバッグログ）が無いため、未呼出行との乖離チェックを実施できませんでした（呼出の順から行は決めません）",
+                                    "check-data の実送信（トレース記録）、または同一実行のデバッグログ付き結果で再解析してください");
                             }
                             else
                             {
@@ -18187,7 +18313,7 @@ namespace JmDataCheck
                 int totF = cntStruct + cntLen + cntChar + cntFmt + cntSeq + cntApiErr;
                 string fstat;
                 if (!ci.Exists || cntStruct > 0 || cntApiErr > 0) fstat = "問題あり";
-                else if (cleanOk.Count == 0) fstat = "基準行なし";
+                else if (cleanOk.Count == 0) fstat = (unkApiCnt > 0 && ngRows.Count == 0) ? "基準行なし（行未特定）" : "基準行なし";
                 else if (totF > 0) fstat = "乖離あり";
                 else if (uncalled.Count == 0) fstat = "全行実送信OK";
                 else fstat = "問題なし";
@@ -18199,6 +18325,28 @@ namespace JmDataCheck
                 fs.CntStruct = cntStruct; fs.CntLen = cntLen; fs.CntChar = cntChar; fs.CntFmt = cntFmt; fs.CntSeq = cntSeq; fs.CntApiErr = cntApiErr;
                 fs.TotalIssues = totF; fs.Status = fstat;
                 rep.FileSummaries.Add(fs);
+            }
+
+            // 行を特定できない呼出（トレースの無い JTL で、送信値がデータ行 1 行だけに一致しなかった呼出）の失敗は、行の代わりに API ごとに 1 件示す
+            HashSet<string> commonApis = new HashSet<string>(StringComparer.Ordinal);
+            for (int di = 0; di < plan.LegacyCommonCsvs.Count; di++)
+                for (int k = 0; k < plan.LegacyCommonCsvs[di].Apis.Count; k++) commonApis.Add(plan.LegacyCommonCsvs[di].Apis[k]);
+            for (int i = 0; i < plan.Apis.Count; i++)
+            {
+                DcApiInfo a = plan.Apis[i];
+                if (!a.Active && callsByApi[a.Id].Count == 0) continue;
+                if (!(a.Header != null || a.Patterns.Count > 0 || a.LegacyCsvs.Count > 0 || commonApis.Contains(a.Id))) continue;
+                List<DcCallRec> ngCalls = new List<DcCallRec>();
+                foreach (DcCallRec c in callsByApi[a.Id])
+                    if (!c.Success && c.Code != "CSV_ERROR" && c.RowSrc != "trace" && c.RowSrc != "debug") ngCalls.Add(c);
+                if (ngCalls.Count == 0) continue;
+                DcCallRec c0 = ngCalls[0];
+                string d0 = ("HTTP " + c0.Code + " " + c0.Message).Trim();
+                if (!string.IsNullOrEmpty(c0.Failure)) d0 += " / " + c0.Failure;
+                addIssue("エラー", "API実行エラー", a.Id, "実送信結果", "-", 0, 0, "-", "API 正常応答（2xx・検証成功）",
+                    "失敗 " + ngCalls.Count + " 件（例: " + d0 + "）",
+                    "サンプル実送信で API 呼び出しが " + ngCalls.Count + " 件失敗しました（使ったデータ行は、実測トレース・送信値が 1 行だけに一致するデバッグログが無いため特定できません）",
+                    "「実送信結果一覧」シートで失敗した呼出の応答を確認し、テストデータ値・認証情報・接続先・期待ステータスを確認してください");
             }
 
             // 送信量比率チェック
@@ -18214,13 +18362,13 @@ namespace JmDataCheck
                 for (int pi = 0; pi < a.Patterns.Count; pi++) { int ix = a.Patterns[pi].Index; obs[ix] = 0; obsOk[ix] = 0; obsNg[ix] = 0; }
                 int totalCalls = 0;
                 int unknownN = 0;
-                bool singlePatCfg = (a.Patterns.Count == 1);
                 for (int ci = 0; ci < acalls.Count; ci++)
                 {
                     if (acalls[ci].Code == "CSV_ERROR") continue;
                     totalCalls++;
-                    string csrc = string.IsNullOrEmpty(acalls[ci].SourceKind) ? "trace" : acalls[ci].SourceKind;
-                    bool patVerified = (csrc == "trace" || csrc == "debug") || (singlePatCfg && csrc == "inferred");
+                    // パターンの根拠: トレース・デバッグログ（行一致 / パターンのみ）・単一パターンの設定（行の根拠とは別）
+                    string psrc = acalls[ci].PatSrc;
+                    bool patVerified = (psrc == "trace" || psrc == "debug" || psrc == "single");
                     int pix = acalls[ci].PatIdx;
                     if (patVerified && obs.ContainsKey(pix)) { obs[pix]++; if (acalls[ci].Success) obsOk[pix]++; else obsNg[pix]++; }
                     else unknownN++;
@@ -18421,6 +18569,14 @@ namespace JmDataCheck
             rep.CntFiles = rep.FileSummaries.Count;
             rep.CntCallsTotal = calls.Count;
             for (int i = 0; i < calls.Count; i++) { if (calls[i].Success) rep.CntCallsOk++; else rep.CntCallsNg++; }
+            for (int i = 0; i < calls.Count; i++)
+            {
+                string k = string.IsNullOrEmpty(calls[i].SourceKind) ? "trace" : calls[i].SourceKind;
+                if (k == "trace") rep.CntSrcTrace++;
+                else if (k == "debug-row") rep.CntSrcDebugRow++;
+                else if (k == "debug-pattern") rep.CntSrcDebugPattern++;
+                else rep.CntSrcUnknown++;
+            }
             rep.CntIssuesTotal = rep.CntErrors + rep.CntWarnings + rep.CntNotices;
 
             if (rep.CntErrors > 0)
@@ -18966,7 +19122,7 @@ namespace JmDataCheck
             {
                 DcFileSummary fs = rep.FileSummaries[i];
                 string z = (i % 2 == 1) ? ".z" : "";
-                string stStat = (fs.Status == "問題なし" || fs.Status == "全行実送信OK") ? "td.c.nvb" : ((fs.Status == "問題あり" || fs.Status == "乖離あり" || fs.Status == "基準行なし") ? "td.c.wb" : "td.c");
+                string stStat = (fs.Status == "問題なし" || fs.Status == "全行実送信OK") ? "td.c.nvb" : ((fs.Status == "問題あり" || fs.Status == "乖離あり" || fs.Status == "基準行なし") ? "td.c.wb" : ((fs.Status == "基準行なし（行未特定）") ? "td.c.wrap.wb" : "td.c"));
                 s1.Put(r, 2, fs.ApiId, "td.c" + z);
                 s1.Put(r, 3, fs.ApiLabel, "td.l.wrap" + z);
                 s1.Put(r, 4, fs.FileKind, "td.c" + z);
@@ -19220,8 +19376,8 @@ namespace JmDataCheck
                 if (cl.PatIdx >= 0) { patTxt = string.Format(Inv, "パターン{0} ({1:0.0}%)", cl.PatIdx + 1, cl.PatWeight / 10.0); patSt = "td.c"; }
                 else if (csrc == "unknown") { patTxt = "特定不能"; patSt = "td.c.w"; }
                 else { patTxt = "-"; patSt = "td.c"; }
-                string srcTxt = SourceLabel(csrc);
-                string srcSt = (csrc == "unknown") ? "td.c.w" : "td.c";
+                string srcTxt = SourceLabel(csrc, cl.PatSrc);
+                string srcSt = (csrc == "trace") ? "td.c" : ((csrc == "unknown" || csrc == "debug-pattern") ? "td.c.wrap.w" : "td.c.wrap");
                 s5.Put(r, 2, cl.No, "td.r.int" + z);
                 s5.Put(r, 3, cl.ApiId, "td.c" + z);
                 s5.Put(r, 4, cl.Label, "td.l.wrap" + z);
@@ -19289,6 +19445,9 @@ function Show-DcSummary($rep, [string]$outXlsx, [string]$b64Path) {
     Write-Host ('  総合判定         : ' + $rep.OverallLevel)
     Write-Host ([string]::Format($script:Inv, '  対象ファイル     : {0} 件（総データ行数 {1} 行 ／ 未呼出検査 {2} 行）', $rep.CntFiles, $rep.CntTotalRows, $rep.CntUncalledChecked))
     Write-Host ([string]::Format($script:Inv, '  サンプル実送信   : {0} 件（成功 {1} 件 ／ 失敗 {2} 件）', $rep.CntCallsTotal, $rep.CntCallsOk, $rep.CntCallsNg))
+    if ($rep.CntSrcTrace -lt $rep.CntCallsTotal) {
+        Write-Host ([string]::Format($script:Inv, '  使用行の根拠     : トレース {0} 件 ／ デバッグログ行一致 {1} 件 ／ パターンのみ {2} 件 ／ 根拠なし {3} 件（行一致・トレース以外の呼出の行は基準にしません）', $rep.CntSrcTrace, $rep.CntSrcDebugRow, $rep.CntSrcDebugPattern, $rep.CntSrcUnknown))
+    }
     Write-Host ([string]::Format($script:Inv, '  検出問題数       : {0} 件（エラー {1} ／ 警告 {2} ／ 注意 {3}）', $rep.CntIssuesTotal, $rep.CntErrors, $rep.CntWarnings, $rep.CntNotices))
     foreach ($rs in $rep.RatioSummaries) {
         if ($rs.UnknownN -gt 0) {

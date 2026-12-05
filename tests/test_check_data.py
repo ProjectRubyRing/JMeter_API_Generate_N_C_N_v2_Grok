@@ -137,8 +137,8 @@ def _audit_xlsx(tc, xlsx_path):
                         seen.add((r, c))
 
 
-def _make_sample_project(td, rows_p1, rows_p2, rows_p2h, api_header_rows=None, w1='33.3', w2='66.7', extra_body_json=False):
-    """2パターン + ヘッダデータを持つ標準 JMX と入力 CSV 一式を生成するヘルパー。"""
+def _make_sample_project(td, rows_p1, rows_p2, rows_p2h, api_header_rows=None, w1='33.3', w2='66.7', extra_body_json=False, single=False):
+    """2パターン + ヘッダデータを持つ標準 JMX と入力 CSV 一式を生成するヘルパー（single=True はパターン 1 つ: p1.csv・100%）。"""
     body_tpl = '{"id":"${API01_id}","dt":"${API01_dt}","tag":"${API01_tag}","payload":${API01_payload}}' if extra_body_json else '{"id":"${API01_id}","dt":"${API01_dt}","tag":"${API01_tag}"}'
     write_csv(td / 'api.csv', [
         ['No', 'API名', 'メソッド', 'URL', 'ヘッダ', 'ボディ形式', 'リクエストボディ', '期待ステータス'],
@@ -155,16 +155,16 @@ def _make_sample_project(td, rows_p1, rows_p2, rows_p2h, api_header_rows=None, w
     ])
     write_csv(td / 'api_patterns.csv', [
         ['No', '送信量比率(%)', 'データファイル', 'ヘッダデータファイル'],
-        ['1', w1, 'data/p1.csv', 'data/p1.csv'],
-        ['1', w2, 'data/p2.csv', 'data/p2_h.csv'],
-    ])
+        ['1', '100.0' if single else w1, 'data/p1.csv', 'data/p1.csv'],
+    ] + ([] if single else [['1', w2, 'data/p2.csv', 'data/p2_h.csv']]))
     out = td / 'out'
     out.mkdir()
     rc, log = cli('python', 'generate', '-i', td / 'api.csv', '-s', td / 'api_settings.csv', '-o', out)
     assert rc == 0, log
     write_csv(out / 'data' / 'p1.csv', rows_p1, bom=False)
-    write_csv(out / 'data' / 'p2.csv', rows_p2, bom=False)
-    write_csv(out / 'data' / 'p2_h.csv', rows_p2h, bom=False)
+    if not single:
+        write_csv(out / 'data' / 'p2.csv', rows_p2, bom=False)
+        write_csv(out / 'data' / 'p2_h.csv', rows_p2h, bom=False)
     if api_header_rows is not None:
         write_csv(out / 'data' / 'API01_headers.csv', api_header_rows, bom=False)
     return out / 'api_test.jmx'
@@ -675,8 +675,10 @@ class RatioCheckTests(unittest.TestCase):
     def test_debug_log_pairing_isolation_by_run_id_and_alignment(self):
         """他 RUN_ID のデバッグログ・複数ログ・不整合ログを誤対応付けしないことを検証する。"""
         with workdir() as td:
+            # パターン 2 のデータ行は API01_id で区別できる（101～130）。対応付けたデバッグログの送信値が 1 行だけに一致し、
+            # その行が基準行になる（行を区別できないデータでは基準行が無く、警告になる: RowEvidenceTests）
             rows_p1 = [['User-ID', 'API01_id', 'API01_dt', 'API01_tag']] + [['A%04d' % i, '1', '2026-11-01', 'P1TAG'] for i in range(1, 31)]
-            rows_p2 = [['API01_id', 'API01_dt', 'API01_tag']] + [['2', '2026-11-01', 'P2TAG'] for i in range(1, 31)]
+            rows_p2 = [['API01_id', 'API01_dt', 'API01_tag']] + [['%d' % (100 + i), '2026-11-01', 'P2TAG'] for i in range(1, 31)]
             rows_p2h = [['User-ID']] + [['B%04d' % i] for i in range(1, 31)]
             jmx = _make_sample_project(td, rows_p1, rows_p2, rows_p2h, w1='50.0', w2='50.0')
 
@@ -689,7 +691,7 @@ class RatioCheckTests(unittest.TestCase):
             ]
             dbg_balanced = [
                 '2026-11-24 10:00:00 | OK | API01_注文登録 | POST http://x | ステータス: 200 | レスポンスメッセージ: OK | リクエストボディ: id=%d, tag=%s | リクエストヘッダ: User-ID: %s%04d'
-                % (1 if i <= 10 else 2, 'P1TAG' if i <= 10 else 'P2TAG', 'A' if i <= 10 else 'B', i)
+                % (1 if i <= 10 else 100 + i, 'P1TAG' if i <= 10 else 'P2TAG', 'A' if i <= 10 else 'B', i)
                 for i in range(1, 21)
             ]
 
@@ -746,6 +748,215 @@ class RatioCheckTests(unittest.TestCase):
                               '-o', td / ('o4_%s.xlsx' % rt), option(rt, 'fail-on-error'))
                 self.assertEqual(rc, 2, '%s: %s' % (rt, log))
                 self.assertIn('判定不能（パターン未特定）', log)
+
+
+_JTL_HEAD = ['timeStamp', 'elapsed', 'label', 'responseCode', 'responseMessage', 'threadName', 'dataType', 'success', 'failureMessage']
+
+
+def _jtl_row(k, ok=True):
+    return [str(1700000000000 + k), '5', 'API01_注文登録', '200' if ok else '500', 'OK' if ok else 'Internal Server Error', 't1', 'text',
+            'true' if ok else 'false', '' if ok else 'injected']
+
+
+def _dbg_line(body, hdr, ok=True):
+    # D01（デバッグログ）と同じ形式の 1 行
+    return ('2026-11-24 10:00:00.000 | %s | API01_注文登録 | POST http://x | ステータス: %s | レスポンスメッセージ: %s | リクエストボディ: %s | リクエストヘッダ: %s'
+            % ('OK' if ok else 'NG', '200' if ok else '500', 'OK' if ok else 'Internal Server Error', body, hdr))
+
+
+def _sheet_rows(sh, name, first_col):
+    """シートの表のうち、B 列（_xlsx_read_sheets の 0 列目）が first_col に合う行。"""
+    return [r for r in sh[name] if r and first_col(r[0])]
+
+
+class RowEvidenceTests(unittest.TestCase):
+    """トレースの無い JTL で、呼出の順から行番号を作らないこと（パターンの根拠と行の根拠を分ける）。
+    区分: trace（トレース）/ debug-row（送信値がデータ行 1 行だけに一致）/ debug-pattern（パターンだけ分かる）/ unknown。
+    Python・PowerShell（C#）・bash の Excel が一致し、区分ごとの件数・p 値の空欄・基準行の有無が同じであること。"""
+
+    def _run_all(self, td, jmx, src, tag, expect_rc):
+        """全ランタイムで check-data（オフライン）を実行し、{ランタイム: (ログ, シート)} を返す。Excel の XML は全ランタイムで一致すること。"""
+        out = {}
+        comp = {}
+        for rt in RUNTIMES:
+            out_dir = td / ('%s_%s' % (tag, rt))
+            out_dir.mkdir()
+            xlsx = out_dir / 'rep.xlsx'
+            rc, log = cli(rt, 'check-data', '-t', jmx, option(rt, 'result-dir'), src, '-o', xlsx, option(rt, 'fail-on-error'), cwd=out_dir)
+            if expect_rc is not None:
+                self.assertEqual(rc, expect_rc, '%s: %s' % (rt, log))
+            _audit_xlsx(self, xlsx)
+            out[rt] = (log, _xlsx_read_sheets(xlsx))
+            comp[rt] = comparable_files(out_dir)['rep.xlsx']
+        for rt in RUNTIMES[1:]:
+            self.assertEqual(comp[rt], comp[RUNTIMES[0]], '%s と %s の Excel が一致しません（%s）' % (RUNTIMES[0], rt, tag))
+        return out
+
+    @staticmethod
+    def _file_rows(sh):
+        # サマリーのファイル別の表: {対象ファイル: 行}（列: API, API名, 種別, パターン, ファイル, 総行数, OK, NG, 未呼出, 構造, 文字数, 文字種, 形式, 連番, 判定）
+        return dict((r[4], r) for r in sh['サマリー'] if len(r) >= 15 and r[0] == 'API01' and r[4].startswith('data/'))
+
+    @staticmethod
+    def _call_log(sh):
+        # 実送信結果一覧: [(選択パターン, 対応根拠, データ行, ヘッダ行)]
+        return [(r[6], r[7], r[9], r[11]) for r in sh['実送信結果一覧'] if len(r) >= 12 and r[1] == 'API01']
+
+    @staticmethod
+    def _issues(sh):
+        # 問題行・変更推奨一覧の行（No, 重要度, 区分, API, 種別, ファイル, データ行, CSV行, 列, 基準, 値, 内容, 推奨）
+        return [r for r in sh['問題行・変更推奨一覧'] if len(r) >= 13 and r[0].isdigit()]
+
+    def test_two_patterns_plain_jtl_fabricates_neither_ratio_nor_rows(self):
+        """パターン 2 つ・トレースもデバッグログも無い成功 JTL: 比率は判定不能、行は特定しない（未呼出行の乖離 0 件）、合格にしない。"""
+        with workdir() as td:
+            rows_p1 = [['User-ID', 'API01_id', 'API01_dt', 'API01_tag']] + [['A%04d' % i, 'ID%04d' % i, '2026-11-01', 'OK'] for i in range(1, 21)]
+            rows_p2 = [['API01_id', 'API01_dt', 'API01_tag']] + [['ID%04d' % i, '2026-11-01', 'OK'] for i in range(1, 21)]
+            rows_p2h = [['User-ID']] + [['B%04d' % i] for i in range(1, 21)]
+            jmx = _make_sample_project(td, rows_p1, rows_p2, rows_p2h, w1='50.0', w2='50.0')
+            rdir = td / 'res'
+            rdir.mkdir()
+            write_csv(rdir / 'result.jtl', [_JTL_HEAD] + [_jtl_row(k) for k in range(1, 21)], bom=False)
+            for rt, (log, sh) in self._run_all(td, jmx, rdir, 'two', 2).items():
+                with self.subTest(rt=rt):
+                    self.assertIn('判定不能（パターン未特定）', log)
+                    self.assertIn('使用行の根拠     : トレース 0 件 ／ デバッグログ行一致 0 件 ／ パターンのみ 0 件 ／ 根拠なし 20 件', log)
+                    self.assertIn('要確認（警告・注意あり）', '\n'.join(' '.join(r) for r in sh['サマリー']))
+                    files = self._file_rows(sh)
+                    self.assertEqual(sorted(files), ['data/p1.csv', 'data/p2.csv', 'data/p2_h.csv'])
+                    for f, r in files.items():
+                        self.assertEqual((r[6], r[7], r[14]), ('0', '0', '基準行なし（行未特定）'), f)
+                        self.assertEqual(r[10:14], ['0', '0', '0', '0'], f)
+                    issues = self._issues(sh)
+                    self.assertFalse([r for r in issues if len(r) > 2 and r[2] in ('文字数', '文字種', 'データフォーマット', '連番状態')])
+                    self.assertTrue(all(x[1] == '特定不能' and x[2] == '-' for x in self._call_log(sh)), self._call_log(sh))
+                    api_row = [r for r in sh['送信量比率チェック'] if len(r) >= 14 and r[0] == 'API01'][0]
+                    self.assertEqual((api_row[4], api_row[5], api_row[10]), ('0', '20', '-'))
+
+    def test_single_pattern_plain_jtl_does_not_take_rows_from_call_order(self):
+        """パターン 1 つ・データ 10 行・JTL 3 件（トレース・デバッグログなし）: 比率は単一パターン（100%）でよいが、行 1～3 を基準にしない。
+        行 1～3 だけ形式が違うデータで、呼出の順から行 1～3 を基準にすると行 4～10 がすべて「乖離」になる。"""
+        with workdir() as td:
+            rows = [['User-ID', 'API01_id', 'API01_dt', 'API01_tag']]
+            for i in range(1, 11):
+                rows.append(['U%03d' % i if i <= 3 else 'USER-%05d' % i, 'ID%04d' % i, '2026-11-%02d' % i, 'OK'])
+            jmx = _make_sample_project(td, rows, None, None, single=True)
+            rdir = td / 'res'
+            rdir.mkdir()
+            write_csv(rdir / 'result.jtl', [_JTL_HEAD] + [_jtl_row(k) for k in range(1, 4)], bom=False)
+            for rt, (log, sh) in self._run_all(td, jmx, rdir, 'single', 2).items():
+                with self.subTest(rt=rt):
+                    self.assertIn('単一パターン（100.0%・問題なし）', log)
+                    self.assertIn('根拠なし 3 件', log)
+                    files = self._file_rows(sh)
+                    self.assertEqual(list(files), ['data/p1.csv'])
+                    r = files['data/p1.csv']
+                    self.assertEqual((r[5], r[6], r[7], r[14]), ('10', '0', '0', '基準行なし（行未特定）'))
+                    issues = self._issues(sh)
+                    self.assertFalse([x for x in issues if len(x) > 2 and x[2] in ('文字数', '文字種', 'データフォーマット', '連番状態')], issues)
+                    warn = [x for x in issues if len(x) > 10 and x[1] == '警告' and x[2] == 'API実行エラー']
+                    self.assertEqual([x[10] for x in warn], ['行の特定 0 件（行未特定 3 件）'])
+                    self.assertEqual(self._call_log(sh), [('パターン1 (100.0%)', '単一パターン（行未特定）', '-', '-')] * 3)
+                    self.assertIn('使用したパターン・データ行の記録なし', '\n'.join(' '.join(x) for x in sh['サマリー']))
+
+    def test_debug_log_rows_only_when_sent_values_match_one_row(self):
+        """同一実行のデバッグログ: 送信値が 1 行だけに一致した呼出だけ、その行が基準行になる（debug-row）。2 行以上に一致した呼出は
+        比率に数えるが行にはしない（debug-pattern）。一致しない呼出・デバッグログの無い呼出は不明（unknown）。行を特定できない失敗は API ごとに示す。
+        トレースの実測（trace）は従来どおり、行がそのまま基準行になる。"""
+        with workdir() as td:
+            rows_p1 = [['User-ID', 'API01_id', 'API01_dt', 'API01_tag']] + [['A%04d' % i, 'ID%04d' % i, '2026-11-01', 'OK'] for i in range(1, 21)]
+            # パターン 2: 行 1・2 は同じ値（送信値が 2 行に一致する）、行 3 以降は値で区別できる
+            rows_p2 = [['API01_id', 'API01_dt', 'API01_tag']] + [['P2-%04d' % max(i, 2), '2026-11-01', 'OK'] for i in range(1, 21)]
+            rows_p2h = [['User-ID']] + [['B%04d' % i] for i in range(1, 21)]
+            jmx = _make_sample_project(td, rows_p1, rows_p2, rows_p2h, w1='50.0', w2='50.0')
+            rdir = td / 'res'
+            rdir.mkdir()
+            write_csv(rdir / 'result_R1.jtl', [_JTL_HEAD] + [_jtl_row(k, ok=(k != 5)) for k in range(1, 6)], bom=False)
+            (rdir / 'debug_requests_R1.txt').write_text('\n'.join([
+                '# デバッグログ（1 リクエスト 1 行）',
+                _dbg_line('id=ID0002, dt=2026-11-01, tag=OK', 'User-ID: A0002, X-Trace-Id: T0001'),     # パターン 1 の行 2 だけ → debug-row
+                _dbg_line('id=P2-0002, dt=2026-11-01, tag=OK', 'User-ID: B0001, X-Trace-Id: T0001'),    # パターン 2 の行 1・2 → debug-pattern
+                _dbg_line('id=ID0007, dt=2026-11-01, tag=OK', 'User-ID: A0007, X-Trace-Id: T0001'),     # パターン 1 の行 7 だけ → debug-row
+                _dbg_line('id=NOPE, dt=2026-11-01, tag=OK', 'User-ID: A0003, X-Trace-Id: T0001'),       # どの行にも一致しない → unknown
+            ]) + '\n', encoding='utf-8')                                                                      # 5 件目（失敗）はログなし → unknown
+            for rt, (log, sh) in self._run_all(td, jmx, rdir, 'dbg', 2).items():
+                with self.subTest(rt=rt):
+                    self.assertIn('使用行の根拠     : トレース 0 件 ／ デバッグログ行一致 2 件 ／ パターンのみ 1 件 ／ 根拠なし 2 件', log)
+                    self.assertIn('判定不能（一部パターン未特定）（総呼出 5 件 / 特定 3 件 / 不明 2 件）', log)
+                    self.assertEqual(self._call_log(sh), [
+                        ('パターン1 (50.0%)', 'デバッグログ照合（行一致）', '2', '2'),
+                        ('パターン2 (50.0%)', 'デバッグログ照合（パターンのみ・行未特定）', '-', '-'),
+                        ('パターン1 (50.0%)', 'デバッグログ照合（行一致）', '7', '7'),
+                        ('特定不能', '特定不能', '-', '-'),
+                        ('特定不能', '特定不能', '-', '-'),
+                    ])
+                    files = self._file_rows(sh)
+                    self.assertEqual((files['data/p1.csv'][6], files['data/p1.csv'][7]), ('2', '0'))
+                    for f in ('data/p2.csv', 'data/p2_h.csv'):
+                        self.assertEqual((files[f][6], files[f][14]), ('0', '基準行なし（行未特定）'), f)
+                    # 比率: 行一致 2 件（パターン 1）とパターンのみ 1 件（パターン 2）を観測度数に数え、p 値は空欄
+                    ratio = sh['送信量比率チェック']
+                    api_row = [r for r in ratio if len(r) >= 14 and r[0] == 'API01'][0]
+                    self.assertEqual((api_row[3], api_row[4], api_row[5], api_row[10]), ('5', '3', '2', '-'))
+                    pat_rows = [r for r in ratio if len(r) >= 9 and r[0] == 'API01' and r[1].startswith('パターン')]
+                    self.assertEqual([(r[1], r[8]) for r in pat_rows], [('パターン1', '2'), ('パターン2', '1')])
+                    # 行を特定できない失敗（5 件目）は、API ごとの 1 件のエラー
+                    err = [x for x in self._issues(sh) if len(x) > 10 and x[1] == 'エラー' and x[2] == 'API実行エラー']
+                    self.assertEqual([(x[4], x[6], x[10]) for x in err], [('実送信結果', '-', '失敗 1 件（例: HTTP 500 Internal Server Error / injected）')])
+                    self.assertIn('デバッグログ照合 + JTL（result_R1.jtl / debug_requests_R1.txt、行一致 2 件・パターンのみ 1 件・根拠なし 2 件）',
+                                  '\n'.join(' '.join(x) for x in sh['サマリー']))
+
+            # トレース（trace）: 記録された行がそのまま基準行（コンソールに区分の行を出さない）
+            trace = td / 'data_check_trace.tsv'
+            _write_trace(trace, [
+                [1700000000000 + k, 'API01', 'API01_注文登録', 'true', '200', 'OK', '', '0', '500', 'data/p1.csv', k, 'data/p1.csv', k, '', 0] for k in (1, 2)
+            ] + [[1700000000100, 'API01', 'API01_注文登録', 'true', '200', 'OK', '', '1', '500', 'data/p2.csv', 3, 'data/p2_h.csv', 3, '', 0]])
+            for rt, (log, sh) in self._run_all(td, jmx, trace, 'trace', None).items():
+                with self.subTest(rt=rt, src='trace'):
+                    self.assertNotIn('使用行の根拠', log)
+                    self.assertEqual(self._call_log(sh), [('パターン1 (50.0%)', 'トレース実測', '1', '1'), ('パターン1 (50.0%)', 'トレース実測', '2', '2'),
+                                                          ('パターン2 (50.0%)', 'トレース実測', '3', '3')])
+                    files = self._file_rows(sh)
+                    self.assertEqual([files[f][6] for f in ('data/p1.csv', 'data/p2.csv', 'data/p2_h.csv')], ['2', '1', '1'])
+
+    def test_debug_items_parsing_is_the_same_in_python_and_csharp(self):
+        """デバッグログの項目の分解（値の中の「, 」・*** に伏せたヘッダ・省略された長い値・""）と、データの値の 1 行表記。"""
+        cases = [('id=1, note=a, b, c, tag=X', '='), ('User-ID: A1, Accept: text/html, application/json, Authorization: ***', ': '),
+                 ('BODY={"x":1}', '='), ('なし', '='), ('v=""', '='), ('long=' + 'x' * 300 + '…（全 400 文字）', '=')]
+        py = [[n, core.dc_debug_value(v, sep == ': ')] for text, sep in cases for n, v in core.dc_debug_items(text, sep)]
+        self.assertEqual(py, [['id', '1'], ['note', 'a, b, c'], ['tag', 'X'], ['User-ID', 'A1'], ['Accept', 'text/html, application/json'],
+                              ['Authorization', None], ['BODY', '{"x":1}'], ['v', ''], ['long', None]])
+        self.assertEqual(core.dc_debug_norm('a\r\nb\tc', False), 'a\\nb c')
+        self.assertEqual(core.dc_debug_norm(' A1 \t', True), 'A1')
+        if not POWERSHELL:
+            self.skipTest('PowerShell が利用できません')
+        ps_lines = [
+            "$t = [IO.File]::ReadAllText('" + str(PS1).replace("'", "''") + "', [Text.Encoding]::UTF8)",
+            "$m = [regex]::Match($t, '(?ms)\\$script:DcCSharpSource = @''\\r?\\n(.*?)\\r?\\n''@')",
+            "$src = $m.Groups[1].Value.Replace('static List<string[]> DebugItems(', 'public static List<string[]> DebugItems(')"
+            ".Replace('static string DebugValue(', 'public static string DebugValue(').Replace('static string DebugNorm(', 'public static string DebugNorm(')",
+            "if ($PSVersionTable.ContainsKey('PSEdition') -and $PSVersionTable.PSEdition -eq 'Core') { Add-Type -TypeDefinition $src -ErrorAction Stop } else {",
+            "  Add-Type -AssemblyName System.Xml,System.IO.Compression,System.IO.Compression.FileSystem",
+            "  $refs = [string[]]@(([System.Xml.XmlDocument].Assembly.Location,[System.Xml.XmlReader].Assembly.Location,"
+            "[System.IO.Compression.ZipArchive].Assembly.Location,[System.Text.RegularExpressions.Regex].Assembly.Location)|Select-Object -Unique)",
+            "  Add-Type -TypeDefinition $src -ReferencedAssemblies $refs -ErrorAction Stop }",
+            "$cases = @(" + ','.join("@('%s','%s')" % (t.replace("'", "''"), s) for t, s in cases) + ")",
+            "$out = New-Object System.Collections.Generic.List[object]",
+            "foreach ($c in $cases) { foreach ($it in [JmDataCheck.DcEngine]::DebugItems($c[0], $c[1])) { $out.Add(@($it[0], [JmDataCheck.DcEngine]::DebugValue($it[1], ($c[1] -eq ': ')))) } }",
+            '$out.Add(@([JmDataCheck.DcEngine]::DebugNorm("a`r`nb`tc", $false), [JmDataCheck.DcEngine]::DebugNorm(" A1 `t", $true)))',
+        ]
+        with workdir() as td:
+            res_path = td / 'items.json'
+            script = td / 'parse.ps1'
+            ps_lines.append("[IO.File]::WriteAllText('" + str(res_path).replace("'", "''") + "', (ConvertTo-Json -InputObject $out.ToArray() -Depth 3 -Compress), "
+                            "(New-Object Text.UTF8Encoding($false)))")
+            script.write_bytes(b'\xef\xbb\xbf' + '\r\n'.join(ps_lines).encode('utf-8'))
+            res = subprocess.run([POWERSHELL, '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+            self.assertEqual(res.returncode, 0, res.stdout.decode('utf-8', 'replace'))
+            got = json.loads(res_path.read_text(encoding='utf-8'))
+            self.assertEqual(got[:-1], py)
+            self.assertEqual(got[-1], ['a\\nb c', 'A1'])
 
 
 class ParityAndExcelAuditTests(unittest.TestCase):

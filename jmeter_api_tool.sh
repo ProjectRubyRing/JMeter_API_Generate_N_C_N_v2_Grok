@@ -14561,16 +14561,60 @@ def dc_find_matching_debug_log(jtl_path):
     return None
 
 
-def dc_source_label(source_kind):
+# 呼出の根拠（Python の dc_load_calls と C# の DcEngine.LoadCalls で同じ。各集計は、この表で許した値だけを使う）
+#   区分（source_kind）  pat_src          row_src  パターン番号                                  行番号（body_seq / hdr_seq / legacy_seq）
+#   trace                trace            trace    data_check_trace.tsv の値                     トレースの値
+#   debug-row            debug            debug    送信値がデータ行 1 行だけに一致したパターン   その行（別ファイルのヘッダは、送信値が 1 行だけに一致した場合だけ）
+#   debug-pattern        debug            -        一致した行（2 行以上）がすべて同じパターン    0（行未特定）
+#   unknown              single または -  -        単一パターンの設定（single）、または不明（-1）  0（行未特定）
+#   参照してよい根拠:
+#     送信量比率          pat_src が trace / debug / single の呼出だけを観測度数に数える（ほかは不明件数）
+#     行検査（ok / ng 行）  row_src が trace / debug の呼出の行番号だけを使う（行番号 0 は行未特定）
+#     実送信結果一覧      対応根拠は source_kind（unknown は pat_src = single なら単一パターン）、行番号は row_src がある呼出だけ
+#     コンソール要約      送信量比率の総呼出・特定・不明（比率と同じ数え方）と、区分ごとの件数
+def dc_source_label(source_kind, pat_src=''):
+    # 実送信結果一覧の「対応根拠」
     if source_kind == 'trace':
         return 'トレース実測'
-    if source_kind == 'debug':
-        return 'デバッグログ照合（行推定）'
-    if source_kind == 'inferred':
-        return '推定'
+    if source_kind == 'debug-row':
+        return 'デバッグログ照合（行一致）'
+    if source_kind == 'debug-pattern':
+        return 'デバッグログ照合（パターンのみ・行未特定）'
     if source_kind == 'unknown':
-        return '特定不能'
+        return '単一パターン（行未特定）' if pat_src == 'single' else '特定不能'
     return '-'
+
+
+def dc_debug_items(text, sep):
+    # デバッグログの「項目名=値, …」（sep = '='）・「ヘッダ名: 値, …」（sep = ': '）→ [[名前, 値], …]。
+    # 値の中の「, 」で切れた断片（名前の形でないもの）は、直前の項目の値の続きとしてつなぐ
+    items = []
+    if not text or text == 'なし':
+        return items
+    for frag in text.split(', '):
+        k = frag.find(sep)
+        name = frag[:k] if k > 0 else ''
+        if k > 0 and not any(ch in name for ch in ' \t,=:'):
+            items.append([name, frag[k + len(sep):]])
+        elif items:
+            items[-1][1] += ', ' + frag
+    return items
+
+
+def dc_debug_value(v, is_hdr):
+    # デバッグログの値 → 照合に使う値（照合できない値は None: 省略された長い値・*** に伏せたヘッダ）
+    if v.endswith(' 文字）') and '…（全 ' in v:
+        return None
+    if is_hdr:
+        v = v.strip(' \t')
+        return None if v == '***' else v
+    return '' if v == '""' else v
+
+
+def dc_debug_norm(v, is_hdr):
+    # データファイルの値を、デバッグログと同じ 1 行の表記にする（改行 → \n・タブ → 空白。ヘッダは前後の空白を除く）
+    t = v.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '\\n').replace('\t', ' ')
+    return t.strip(' \t') if is_hdr else t
 
 
 def dc_load_calls(plan, result_dir_or_file):
@@ -14631,6 +14675,8 @@ def dc_load_calls(plan, result_dir_or_file):
                 'legacy_file': cols[13],
                 'legacy_seq': int(cols[14]) if cols[14].isdigit() else 0,
                 'source_kind': 'trace',
+                'pat_src': 'trace',
+                'row_src': 'trace',
             })
         # API ID が空の行をラベルから補完
         label_to_id = OrderedDict((a['label'], a['id']) for a in plan['apis'])
@@ -14736,152 +14782,161 @@ def dc_load_calls(plan, result_dir_or_file):
                     break
         dbg_aligned[aid] = ok_align
 
-    # パターン照合用の値セット（同一実行の整合デバッグログが存在する複数パターン API 用）
-    pat_val_sets = {}
-    if dbg_by_api:
-        for a in plan['apis']:
-            all_pats = a['patterns']
-            if len(all_pats) >= 2 and dbg_aligned.get(a['id'], False):
-                sets_a = []
-                for pat in all_pats:
-                    vset = set()
-                    cinfo = dc_read_csv_detailed(pat['abs_path'])
-                    for _, _, fields, herr in cinfo['records']:
-                        if herr:
-                            continue
-                        for ci in range(len(fields)):
-                            if fields[ci]:
-                                vset.add(fields[ci])
-                    if pat['header_mode'] == 'own_file' and pat['header']:
-                        hinfo = dc_read_csv_detailed(pat['header']['abs_path'])
-                        for _, _, fields, herr in hinfo['records']:
-                            if herr:
-                                continue
-                            for ci in range(len(fields)):
-                                if fields[ci]:
-                                    vset.add(fields[ci])
-                    sets_a.append(vset)
-                pat_val_sets[a['id']] = sets_a
+    # データ行の照合（呼出ごとに、デバッグログの「項目名=値」「ヘッダ名: 値」を、そのパターンの対応する列だけと比べる）。
+    #   データファイルは 1 ファイル 1 回だけ読み、照合に使う列の組ごとに「値の組 → データ行」の索引を作る（全セルの集合は作らない）。
+    #   対応する列: 項目名 → 列「API ID_項目名」（JMX がそのパターンで読む列）、ヘッダ名 → ヘッダの列（名前の大文字・小文字は区別しない）
+    csv_infos = {}
+    row_index = {}
 
-    # API ごとの行カウンタを初期化して JTL 行へ割り当て（パターン不明時は SWRR で捏造せず特定不能とする）
-    api_state = {}
-    for a in plan['apis']:
-        all_pats = a['patterns']
-        api_state[a['id']] = {
-            'pats': all_pats,
-            'body_seq': [0] * len(all_pats),
-            'hdr_seq': [0] * len(all_pats),
-            'api_hdr_seq': 0,
-            'leg_seq': 0,
-            'call_idx': 0,
-        }
-    common_leg_seq = 0
-    common_first_api = plan['apis'][0]['id'] if plan['apis'] else ''
-    cnt_debug = 0
-    cnt_unknown = 0
-    cnt_inferred = 0
+    def csv_info_of(path):
+        k = path.lower()
+        if k not in csv_infos:
+            csv_infos[k] = dc_read_csv_detailed(path)
+        return csv_infos[k]
+
+    def rows_matching(path, wanted):
+        # wanted: [(列名, 値, ヘッダか)]。照合できる列が無ければ None、あれば値がすべて一致するデータ行の一覧
+        info = csv_info_of(path)
+        hpos = {}
+        for i, h in enumerate(info['headers']):
+            hpos.setdefault(h, i)
+        cols = []
+        vals = []
+        for name, val, is_hdr in wanted:
+            if name in hpos:
+                cols.append((hpos[name], is_hdr))
+                vals.append(val)
+        if not cols:
+            return None
+        key = (path.lower(), tuple(cols))
+        idx = row_index.get(key)
+        if idx is None:
+            idx = {}
+            for data_row, _, fields, has_err in info['records']:
+                if has_err:
+                    continue
+                vkey = tuple(dc_debug_norm(fields[ci] if ci < len(fields) else '', is_hdr) for ci, is_hdr in cols)
+                idx.setdefault(vkey, []).append(data_row)
+            row_index[key] = idx
+        return idx.get(tuple(vals), [])
+
+    def header_wanted(hnames, hdr_items):
+        low = {}
+        for hn in hnames:
+            low.setdefault(hn.lower(), hn)
+        out = []
+        for n, v in hdr_items:
+            hn = low.get(n.lower())
+            if hn is not None:
+                out.append((hn, v, True))
+        return out
+
+    def body_wanted(aid, pat, body_items, hdr_items):
+        names = set(pat['names'])
+        out = [(aid + '_' + n, v, False) for n, v in body_items if (aid + '_' + n) in names]
+        if pat['header_mode'] == 'embedded' and pat['header']:
+            out += header_wanted(pat['header']['names'], hdr_items)
+        return out
+
+    def unique_row(path, wanted):
+        rows = rows_matching(path, wanted)
+        return rows[0] if rows and len(rows) == 1 else 0
+
+    def sent_items(text, sep, is_hdr):
+        out = []
+        for n, v in dc_debug_items(text, sep):
+            nv = dc_debug_value(v, is_hdr)
+            if nv is not None:
+                out.append((n, nv))
+        return out
+
+    # 呼出ごとの根拠（パターン・行）を決める。トレースが無い場合、行番号は送信値が 1 行だけに一致したときだけ付ける（呼出の順から作らない）
+    call_ord = dict((a['id'], 0) for a in plan['apis'])
+    kind_counts = OrderedDict((k, 0) for k in ('debug-row', 'debug-pattern', 'unknown'))
 
     for item in raw_jtl:
         aid = item['aid']
         a = api_map[aid]
-        st = api_state[aid]
-        pat_idx = -1
-        pat_w = 0
+        c_ord = call_ord[aid]
+        call_ord[aid] += 1
+        dent = None
+        if dbg_aligned.get(aid, False) and c_ord < len(dbg_by_api.get(aid, [])):
+            dent = dbg_by_api[aid][c_ord]
+        body_items = sent_items(dent[2], '=', False) if dent is not None else []
+        hdr_items = sent_items(dent[3], ': ', True) if dent is not None else []
+        all_pats = a['patterns']
+        kind = 'unknown'
+        pat_src = ''
+        row_src = ''
+        pat_pos = -1
         bfile = ''
         bseq = 0
         hfile = ''
         hseq = 0
         lfile = ''
-        lseq = 0
-        source_kind = 'inferred'
-        all_pats = st['pats']
         if all_pats:
-            c_ord = st['call_idx']
-            st['call_idx'] += 1
-            chosen = -1
-            if len(all_pats) == 1 and all_pats[0]['weight'] > 0:
-                chosen = 0
-                source_kind = 'inferred'
-            elif aid in pat_val_sets and c_ord < len(dbg_by_api.get(aid, [])):
-                _, _, btxt, htxt = dbg_by_api[aid][c_ord]
-                sent_vals = set()
-                for kv in btxt.split(', '):
-                    if '=' in kv:
-                        sent_vals.add(kv.split('=', 1)[1].strip())
-                for kv in htxt.split(', '):
-                    if ': ' in kv:
-                        sent_vals.add(kv.split(': ', 1)[1].strip())
-                scores = [len(sent_vals & vs) for vs in pat_val_sets[aid]]
-                mx = max(scores) if scores else 0
-                if mx > 0 and scores.count(mx) == 1:
-                    chosen = scores.index(mx)
-                    source_kind = 'debug'
-                else:
-                    source_kind = 'unknown'
-            else:
-                source_kind = 'unknown'
-
-            if chosen >= 0:
-                pat = all_pats[chosen]
-                pat_idx = pat['index']
-                pat_w = pat['weight']
-                st['body_seq'][chosen] += 1
+            if dent is not None:
+                hits = []
+                comparable = True
+                for pi, pat in enumerate(all_pats):
+                    rows = rows_matching(pat['abs_path'], body_wanted(aid, pat, body_items, hdr_items))
+                    if rows is None:
+                        comparable = False
+                        break
+                    if rows:
+                        hits.append((pi, rows))
+                n_hit = sum(len(r) for _, r in hits)
+                if comparable and n_hit == 1:
+                    pat_pos, bseq = hits[0][0], hits[0][1][0]
+                    kind, pat_src, row_src = 'debug-row', 'debug', 'debug'
+                elif comparable and n_hit >= 2 and len(hits) == 1:
+                    pat_pos = hits[0][0]
+                    kind, pat_src = 'debug-pattern', 'debug'
+            if pat_pos < 0 and len(all_pats) == 1 and all_pats[0]['weight'] > 0:
+                pat_pos, pat_src = 0, 'single'
+            if pat_pos >= 0:
+                pat = all_pats[pat_pos]
                 bfile = pat['abs_path']
-                bseq = st['body_seq'][chosen]
                 if pat['header_mode'] == 'embedded':
                     hfile = pat['abs_path']
                     hseq = bseq
                 elif pat['header_mode'] == 'own_file' and pat['header']:
-                    st['hdr_seq'][chosen] += 1
                     hfile = pat['header']['abs_path']
-                    hseq = st['hdr_seq'][chosen]
+                    if kind == 'debug-row':
+                        hseq = unique_row(hfile, header_wanted(pat['header']['names'], hdr_items))
                 elif pat['header_mode'] == 'api_header' and a['header']:
-                    st['api_hdr_seq'] += 1
                     hfile = a['header']['abs_path']
-                    hseq = st['api_hdr_seq']
+                    if kind == 'debug-row':
+                        hseq = unique_row(hfile, header_wanted(a['header']['names'], hdr_items))
             elif a['header'] and all(p['header_mode'] == 'api_header' for p in all_pats):
-                st['api_hdr_seq'] += 1
                 hfile = a['header']['abs_path']
-                hseq = st['api_hdr_seq']
         elif a['header']:
-            st['api_hdr_seq'] += 1
             hfile = a['header']['abs_path']
-            hseq = st['api_hdr_seq']
+            if dent is not None:
+                hseq = unique_row(hfile, header_wanted(a['header']['names'], hdr_items))
+                if hseq > 0:
+                    kind, row_src = 'debug-row', 'debug'
         if a['legacy_csvs']:
-            st['leg_seq'] += 1
             lfile = a['legacy_csvs'][0]['abs_path']
-            lseq = st['leg_seq']
         elif plan['legacy_common_csvs']:
-            if aid == common_first_api:
-                common_leg_seq += 1
             lfile = plan['legacy_common_csvs'][0]['abs_path']
-            lseq = max(1, common_leg_seq)
-
-        if source_kind == 'debug':
-            cnt_debug += 1
-        elif source_kind == 'unknown':
-            cnt_unknown += 1
-        else:
-            cnt_inferred += 1
-
+        kind_counts[kind] += 1
+        pat = all_pats[pat_pos] if pat_pos >= 0 else None
         calls.append({
             'ts': item['ts'], 'api_id': aid, 'label': item['lbl'], 'success': item['ok'],
             'code': item['code'], 'message': item['msg'], 'failure': item['fail'],
-            'pat_idx': pat_idx, 'pat_weight': pat_w, 'body_file': bfile, 'body_seq': bseq,
-            'hdr_file': hfile, 'hdr_seq': hseq, 'legacy_file': lfile, 'legacy_seq': lseq,
-            'source_kind': source_kind,
+            'pat_idx': pat['index'] if pat else -1, 'pat_weight': pat['weight'] if pat else 0,
+            'body_file': bfile, 'body_seq': bseq, 'hdr_file': hfile, 'hdr_seq': hseq, 'legacy_file': lfile, 'legacy_seq': 0,
+            'source_kind': kind, 'pat_src': pat_src, 'row_src': row_src,
         })
 
     jtl_name = os.path.basename(jtl_path)
     dbg_name = os.path.basename(debug_path) if debug_path else ''
-    if cnt_debug > 0 and cnt_unknown == 0:
-        src_desc = 'デバッグログ照合 + JTL（%s / %s）' % (jtl_name, dbg_name)
-    elif cnt_debug > 0 and cnt_unknown > 0:
-        src_desc = 'デバッグログ一部照合 + JTL（%s / %s、特定 %d 件・不明 %d 件）' % (jtl_name, dbg_name, cnt_debug, cnt_unknown)
-    elif cnt_unknown > 0:
-        src_desc = 'JTL 実行結果（パターン特定不能: %s）' % jtl_name
+    if kind_counts['debug-row'] + kind_counts['debug-pattern'] > 0:
+        src_desc = 'デバッグログ照合 + JTL（%s / %s、行一致 %d 件・パターンのみ %d 件・根拠なし %d 件）' % (
+            jtl_name, dbg_name, kind_counts['debug-row'], kind_counts['debug-pattern'], kind_counts['unknown'])
     else:
-        src_desc = 'JTL 実行結果（順序推定: %s）' % jtl_name
+        src_desc = 'JTL 実行結果（使用したパターン・データ行の記録なし: %s）' % jtl_name
     return calls, src_desc
 
 
@@ -15018,6 +15073,10 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
             return ''
         return dc_resolve_path(p, jmx_dir).replace('\\', '/').lower()
 
+    def row_seq(c, seq):
+        # 行番号は、行の根拠（トレース・行一致のデバッグログ）がある呼出だけ使う（0 = 行未特定）
+        return seq if (c.get('row_src', 'trace') in ('trace', 'debug') and seq > 0) else 0
+
     for idx_c, c in enumerate(calls, 1):
         bf_n = norm_trace_path(c['body_file'])
         hf_n = norm_trace_path(c['hdr_file'])
@@ -15025,14 +15084,17 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
         b_tot = rows_count_by_path.get(bf_n, 0)
         h_tot = rows_count_by_path.get(hf_n, 0)
         l_tot = rows_count_by_path.get(lf_n, 0)
-        b_row = (((c['body_seq'] - 1) % b_tot) + 1) if (c['body_seq'] > 0 and b_tot > 0) else c['body_seq']
-        h_row = (((c['hdr_seq'] - 1) % h_tot) + 1) if (c['hdr_seq'] > 0 and h_tot > 0) else c['hdr_seq']
-        l_row = (((c['legacy_seq'] - 1) % l_tot) + 1) if (c['legacy_seq'] > 0 and l_tot > 0) else c['legacy_seq']
+        b_seq = row_seq(c, c['body_seq'])
+        h_seq = row_seq(c, c['hdr_seq'])
+        l_seq = row_seq(c, c['legacy_seq'])
+        b_row = (((b_seq - 1) % b_tot) + 1) if (b_seq > 0 and b_tot > 0) else b_seq
+        h_row = (((h_seq - 1) % h_tot) + 1) if (h_seq > 0 and h_tot > 0) else h_seq
+        l_row = (((l_seq - 1) % l_tot) + 1) if (l_seq > 0 and l_tot > 0) else l_seq
         call_row_map.append({
             'no': idx_c, 'ts': c['ts'], 'api_id': c['api_id'], 'label': c['label'],
             'success': c['success'], 'code': c['code'], 'message': c['message'], 'failure': c['failure'],
             'pat_idx': c['pat_idx'], 'pat_weight': c['pat_weight'],
-            'source_kind': c.get('source_kind', 'trace'),
+            'source_kind': c.get('source_kind', 'trace'), 'pat_src': c.get('pat_src', 'trace'),
             'body_disp': dc_display_path(dc_resolve_path(c['body_file'], jmx_dir), jmx_dir) if c['body_file'] else (dc_display_path(dc_resolve_path(c['legacy_file'], jmx_dir), jmx_dir) if c['legacy_file'] else '-'),
             'body_row': b_row if c['body_file'] else (l_row if c['legacy_file'] else 0),
             'hdr_disp': dc_display_path(dc_resolve_path(c['hdr_file'], jmx_dir), jmx_dir) if c['hdr_file'] else '-',
@@ -15072,24 +15134,26 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
         target_calls = calls if ft['match_mode'] == 'legacy_common' else calls_by_api.get(ft['api_id'], [])
         row_to_phys = {r: pl for r, pl, _, _ in records}
         reported_ng_rows = set()
+        unk_api_cnt = 0   # このファイルを使った可能性があるが、行を特定できない呼出（トレースの無い JTL の呼出）
 
         for c in target_calls:
-            matched_seq = 0
             if ft['match_mode'] == 'body':
-                if norm_trace_path(c['body_file']) == ft_norm:
-                    matched_seq = c['body_seq']
+                c_file, c_seq = c['body_file'], c['body_seq']
             elif ft['match_mode'] == 'hdr':
-                if norm_trace_path(c['hdr_file']) == ft_norm:
-                    matched_seq = c['hdr_seq']
-            elif ft['match_mode'] in ('legacy', 'legacy_common'):
-                if norm_trace_path(c['legacy_file']) == ft_norm:
-                    matched_seq = c['legacy_seq']
+                c_file, c_seq = c['hdr_file'], c['hdr_seq']
+            else:
+                c_file, c_seq = c['legacy_file'], c['legacy_seq']
+            same_file = (norm_trace_path(c_file) == ft_norm)
+            matched_seq = row_seq(c, c_seq) if same_file else 0
             if matched_seq <= 0:
                 if not c['success'] and c['code'] == 'CSV_ERROR' and norm_trace_path(c['body_file']) == ft_norm:
                     cnt_api_err += 1
                     add_issue('エラー', 'API実行エラー', ctx_info, 0, 0, '-', '正常読込', c['code'],
                               'CSV 読み込みエラーにより API 実行が中断しました: ' + c['message'],
                               'CSV のヘッダ列名・列数・改行・引用符を確認してください')
+                elif c['code'] != 'CSV_ERROR' and c.get('row_src', 'trace') != 'trace' and (
+                        same_file or (not c_file and ft['match_mode'] in ('body', 'hdr') and c['pat_idx'] < 0)):
+                    unk_api_cnt += 1
                 continue
             drow = (((matched_seq - 1) % total_rows) + 1) if total_rows > 0 else matched_seq
             if c['success']:
@@ -15102,8 +15166,7 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
                     err_detail = ('HTTP %s %s' % (c['code'], c['message'])).strip()
                     if c['failure']:
                         err_detail += ' / ' + c['failure']
-                    csrc = c.get('source_kind', 'trace')
-                    row_label = ('データ %d 行目' % drow) if csrc == 'trace' else ('推定: データ %d 行目' % drow)
+                    row_label = ('データ %d 行目' % drow) if c.get('row_src', 'trace') == 'trace' else ('データ %d 行目。デバッグログの送信値と一致' % drow)
                     add_issue('エラー', 'API実行エラー', ctx_info, drow, row_to_phys.get(drow, drow + 1), '-',
                               'API 正常応答（2xx・検証成功）', err_detail,
                               'サンプル実送信（%s）で API 呼び出しが失敗しました' % row_label,
@@ -15126,14 +15189,13 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
                 add_issue('エラー', 'CSV構造', ctx_info, 0, 0, '-', '1行以上のデータ行', '0行',
                           'データ行が 1 行も存在しません', '2 行目以降にテストデータを 1 行以上追加してください')
         else:
-            # 基準行が 0 件の場合（未呼出・全件失敗・またはパターン特定不能）は明示的に警告
+            # 基準行が 0 件の場合（未呼出・全件失敗・または行未特定）は明示的に警告
             if not clean_ok_rows:
                 if not ng_rows:
-                    unk_api_cnt = sum(1 for c in target_calls if c.get('source_kind') == 'unknown' and c['code'] != 'CSV_ERROR') if ft['pat_idx'] >= 0 else 0
                     if unk_api_cnt > 0:
-                        add_issue('警告', 'API実行エラー', ctx_info, 0, 0, '-', '正常呼出行 1 件以上', '特定 0 件（不明 %d 件）' % unk_api_cnt,
-                                  'API 呼出は %d 件ありますが、実測トレース・対応デバッグログが無いためこのファイルの使用行を特定できず、未呼出行との乖離チェックを実施できませんでした' % unk_api_cnt,
-                                  'check-data の実送信（トレース記録）または同一実行のデバッグログ付き結果で再解析してください')
+                        add_issue('警告', 'API実行エラー', ctx_info, 0, 0, '-', '正常呼出行 1 件以上', '行の特定 0 件（行未特定 %d 件）' % unk_api_cnt,
+                                  'API 呼出は %d 件ありますが、このファイルのどの行を送ったかの記録（実測トレース、または送信値がデータ行 1 行だけに一致する同一実行のデバッグログ）が無いため、未呼出行との乖離チェックを実施できませんでした（呼出の順から行は決めません）' % unk_api_cnt,
+                                  'check-data の実送信（トレース記録）、または同一実行のデバッグログ付き結果で再解析してください')
                     else:
                         extra_hint = ''
                         if ft['weight'] > 0 and ft['weight'] < 1000:
@@ -15178,7 +15240,7 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
         if not csv_info['exists'] or cnt_struct > 0 or cnt_api_err > 0:
             fstatus = '問題あり'
         elif not clean_ok_rows:
-            fstatus = '基準行なし'
+            fstatus = '基準行なし（行未特定）' if (unk_api_cnt > 0 and not ng_rows) else '基準行なし'
         elif tot_file_issues > 0:
             fstatus = '乖離あり'
         elif len(uncalled_rows) == 0:
@@ -15196,6 +15258,27 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
             'total_issues': tot_file_issues, 'status': fstatus,
         })
 
+    # 行を特定できない呼出（トレースの無い JTL で、送信値がデータ行 1 行だけに一致しなかった呼出）の失敗は、行の代わりに API ごとに 1 件示す
+    common_apis = set(x for ds in plan['legacy_common_csvs'] for x in ds['apis'])
+    for a in plan['apis']:
+        aid = a['id']
+        if not a['active'] and not calls_by_api[aid]:
+            continue
+        if not (a['header'] or a['patterns'] or a['legacy_csvs'] or aid in common_apis):
+            continue
+        ng_calls = [c for c in calls_by_api[aid]
+                    if not c['success'] and c['code'] != 'CSV_ERROR' and c.get('row_src', 'trace') not in ('trace', 'debug')]
+        if not ng_calls:
+            continue
+        c0 = ng_calls[0]
+        d0 = ('HTTP %s %s' % (c0['code'], c0['message'])).strip()
+        if c0['failure']:
+            d0 += ' / ' + c0['failure']
+        add_issue('エラー', 'API実行エラー', {'api_id': aid, 'file_kind': '実送信結果', 'disp_path': '-'}, 0, 0, '-',
+                  'API 正常応答（2xx・検証成功）', '失敗 %d 件（例: %s）' % (len(ng_calls), d0),
+                  'サンプル実送信で API 呼び出しが %d 件失敗しました（使ったデータ行は、実測トレース・送信値が 1 行だけに一致するデバッグログが無いため特定できません）' % len(ng_calls),
+                  '「実送信結果一覧」シートで失敗した呼出の応答を確認し、テストデータ値・認証情報・接続先・期待ステータスを確認してください')
+
     # 送信量比率チェック（入力パターンを持つ API ごと）
     ratio_summaries = []
     ratio_details = []
@@ -15212,13 +15295,12 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
         obs_ng = OrderedDict((p['index'], 0) for p in a['patterns'])
         total_calls = 0
         unknown_n = 0
-        single_pat_cfg = (len(a['patterns']) == 1)
         for c in acalls:
             if c['code'] == 'CSV_ERROR':
                 continue
             total_calls += 1
-            csrc = c.get('source_kind', 'trace')
-            pat_verified = (csrc in ('trace', 'debug')) or (single_pat_cfg and csrc == 'inferred')
+            # パターンの根拠: トレース・デバッグログ（行一致 / パターンのみ）・単一パターンの設定（行の根拠とは別）
+            pat_verified = c.get('pat_src', 'trace') in ('trace', 'debug', 'single')
             if pat_verified and c['pat_idx'] in obs:
                 obs[c['pat_idx']] += 1
                 if c['success']:
@@ -15409,6 +15491,10 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
 
     total_calls_ok = sum(1 for c in calls if c['success'])
     total_calls_ng = sum(1 for c in calls if not c['success'])
+    src_counts = OrderedDict((k, 0) for k in ('trace', 'debug-row', 'debug-pattern', 'unknown'))
+    for c in calls:
+        k = c.get('source_kind', 'trace')
+        src_counts[k if k in src_counts else 'unknown'] += 1
     return {
         'plan': plan,
         'mapping_source': mapping_source,
@@ -15426,6 +15512,10 @@ def dc_analyze_all(plan, calls, mapping_source, alpha=0.05, min_expected=5, max_
             'calls_total': len(calls),
             'calls_ok': total_calls_ok,
             'calls_ng': total_calls_ng,
+            'src_trace': src_counts['trace'],
+            'src_debug_row': src_counts['debug-row'],
+            'src_debug_pattern': src_counts['debug-pattern'],
+            'src_unknown': src_counts['unknown'],
             'errors': n_err,
             'warnings': n_warn,
             'notices': n_note,
@@ -16002,7 +16092,8 @@ def dc_build_excel(report, out_xlsx_path):
     r += 1
     for idx_f, fs in enumerate(report['file_summaries']):
         z = '.z' if (idx_f % 2 == 1) else ''
-        st_stat = 'td.c.nvb' if fs['status'] in ('問題なし', '全行実送信OK') else ('td.c.wb' if fs['status'] in ('問題あり', '乖離あり', '基準行なし') else 'td.c')
+        st_stat = 'td.c.nvb' if fs['status'] in ('問題なし', '全行実送信OK') else (
+            'td.c.wb' if fs['status'] in ('問題あり', '乖離あり', '基準行なし') else ('td.c.wrap.wb' if fs['status'] == '基準行なし（行未特定）' else 'td.c'))
         s1.put(r, 2, fs['api_id'], 'td.c' + z)
         s1.put(r, 3, fs['api_label'], 'td.l.wrap' + z)
         s1.put(r, 4, fs['file_kind'], 'td.c' + z)
@@ -16257,8 +16348,8 @@ def dc_build_excel(report, out_xlsx_path):
         else:
             pat_txt = '-'
             pat_st = 'td.c'
-        src_txt = dc_source_label(csrc)
-        src_st = 'td.c.w' if csrc == 'unknown' else 'td.c'
+        src_txt = dc_source_label(csrc, cl.get('pat_src', ''))
+        src_st = 'td.c' if csrc == 'trace' else ('td.c.wrap.w' if csrc in ('unknown', 'debug-pattern') else 'td.c.wrap')
         s5.put(r, 2, cl['no'], 'td.r.int' + z)
         s5.put(r, 3, cl['api_id'], 'td.c' + z)
         s5.put(r, 4, cl['label'], 'td.l.wrap' + z)
@@ -16298,6 +16389,9 @@ def dc_print_summary(report, out_xlsx, base64_path=None):
     print('  総合判定         : %s' % report['overall_level'])
     print('  対象ファイル     : %d 件（総データ行数 %d 行 ／ 未呼出検査 %d 行）' % (cnt['files'], cnt['total_rows'], cnt['uncalled_checked']))
     print('  サンプル実送信   : %d 件（成功 %d 件 ／ 失敗 %d 件）' % (cnt['calls_total'], cnt['calls_ok'], cnt['calls_ng']))
+    if cnt['src_trace'] < cnt['calls_total']:
+        print('  使用行の根拠     : トレース %d 件 ／ デバッグログ行一致 %d 件 ／ パターンのみ %d 件 ／ 根拠なし %d 件（行一致・トレース以外の呼出の行は基準にしません）' % (
+            cnt['src_trace'], cnt['src_debug_row'], cnt['src_debug_pattern'], cnt['src_unknown']))
     print('  検出問題数       : %d 件（エラー %d ／ 警告 %d ／ 注意 %d）' % (cnt['issues_total'], cnt['errors'], cnt['warnings'], cnt['notices']))
     if report['ratio_summaries']:
         for rs in report['ratio_summaries']:

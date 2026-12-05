@@ -346,26 +346,28 @@ def write_perf_manual(folder, run_id, steady):
     (folder / ('result_%s.jtl' % run_id)).write_text('\n'.join(rows) + '\n', encoding='utf-8', newline='')
 
 
-def write_spike(folder, mode, minutes=8):
+def write_spike(folder, mode, minutes=8, sf_threads=10, sf_interval=2.0):
     """周期・スパイク分析の合成データ（JTL に Latency・Connect・threadName・CONTAINER の列。集計グループ IN・SF・約 20 件/秒）。
     応答時間は約 220 ms。スレッドは Ramp-Up 40 秒の間にばらばらに開始し、2 秒ごとに送信する。接続は 60 秒で作り直す
     （props の httpclient4.time_to_live=60000。jmeter.log の Loading additional properties from で読む）。
       server: 毎分 17.0～17.8 秒に IN の API のサーバの処理が止まる（処理中・到着した要求は停止の終わりまで待つ）
       ttl   : 接続の作り直し（新規接続）のたびに、接続の確立に 700 ms かかる（スレッドごとに約 60 秒ごと。時刻はスレッドごとに異なる）
-      client: 毎分 17.0～17.8 秒に JMeter が止まる（すべてのスレッドが開始できず、処理中のリクエストの応答時間が 800 ms 伸びる）"""
+      client: 毎分 17.0～17.8 秒に JMeter が止まる（すべてのスレッドが開始できず、処理中のリクエストの応答時間が 800 ms 伸びる）
+    sf_threads・sf_interval: SF の API のスレッド数・送信の間隔（秒）。少なくすると、スパイク中の SF の件数が少なく判定できない"""
     folder.mkdir(parents=True)
     rnd = random.Random(11)
     t0 = T0 - (T0 % 60000) + 3000
-    apis = [('API01', 'API01_IN_計測_照会', 'IN', '計測', 20), ('API02', 'API02_IN_計測_更新', 'IN', '計測', 10), ('API03', 'API03_SF_背景_試算', 'SF', '背景', 10)]
+    apis = [('API01', 'API01_IN_計測_照会', 'IN', '計測', 20), ('API02', 'API02_IN_計測_更新', 'IN', '計測', 10), ('API03', 'API03_SF_背景_試算', 'SF', '背景', sf_threads)]
     dur = minutes * 60.0
     out = []
     for api, lab, cont, cat, th in apis:
+        iv = sf_interval if cont == 'SF' else 2.0
         for t in range(th):
             start = rnd.uniform(0, 40)
             born = None
             k = 0
             while True:
-                ts = start + k * 2.0 + rnd.uniform(-0.05, 0.05)
+                ts = start + k * iv + rnd.uniform(-0.05, 0.05)
                 k += 1
                 if ts >= dur:
                     break
@@ -980,16 +982,72 @@ class ReportTests(unittest.TestCase):
             self.check_items(td / 'client.xlsx', td / 'client_Items.xlsx')
 
     def test_short_rows_are_not_counted_as_a_nameless_thread_group(self):
-        """見出しで threadName を後ろの列にした JTL の短い行（threadName が無い）を、名前の無いスレッドグループとして数えない。"""
+        """見出しで threadName を後ろの列にした JTL の短い行（threadName が無い）を、名前の無いスレッドグループとして数えない。
+        短い失敗行も読み込みを止めずにエラーとして数える（スレッド名は 1 か所で、行の長さを確かめて読む）。"""
         with workdir() as td:
             (td / 'r').mkdir()
             (td / 'r' / 'result.jtl').write_text('timeStamp,elapsed,label,success,threadName\n1700000000001,10,GET /a,true,TG 1-1\n'
-                                                 '1700000000002,12,GET /b,true\n', encoding='utf-8', newline='')
+                                                 '1700000000002,12,GET /b,true\n'
+                                                 '1700000000003,13,GET /c,false\n'
+                                                 '1700000000004,14,GET /c,false,TG 1-2\n', encoding='utf-8', newline='')
             rc, out = run_report('-i', td / 'r', '-o', td / 'short.xlsx')
             self.assertEqual(rc, 0, out)
-            rows = Book(td / 'short.xlsx').rows('API別統計')
+            book = Book(td / 'short.xlsx')
+            rows = book.rows('API別統計')
             head = [r for r, c in rows.items() if c.get('B') == 'スレッドグループ'][0]
             self.assertEqual([c.get('B') for r, c in sorted(rows.items()) if r > head], ['TG'])
+            total = [c for c in rows.values() if c.get('C') == '全体（合計）'][0]
+            self.assertEqual((total['F'], total['G']), (4, 2))
+            errs = book.rows('エラー分析')
+            head = [r for r, c in errs.items() if str(c.get('B', '')).startswith('エラーの例（JTL')][0]
+            self.assertEqual(sorted(c.get('D') for r, c in errs.items() if r > head + 1 and c.get('D') in ('GET /c',)), ['GET /c', 'GET /c'])
+
+    def test_distribution_bucket_names_do_not_share_a_bound(self):
+        """度数分布の区間の名前: 100 ms ちょうどは「0 ～ 100 ms」だけに数え、次の区間の名前は 101 ms から（同じ境界を隣の区間の始点に書かない）。"""
+        with workdir() as td:
+            (td / 'r').mkdir()
+            (td / 'r' / 'result.jtl').write_text('timeStamp,elapsed,label,success\n1700000000001,100,GET /a,true\n', encoding='utf-8', newline='')
+            rc, out = run_report('-i', td / 'r', '-o', td / 'dist.xlsx')
+            self.assertEqual(rc, 0, out)
+            book = Book(td / 'dist.xlsx')
+            names = ['0 ～ 100 ms', '101 ～ 200 ms', '201 ～ 300 ms', '301 ～ 500 ms', '501 ～ 1,000 ms', '1,001 ～ 2,000 ms', '2,001 ～ 3,000 ms',
+                     '3,001 ～ 5,000 ms', '5,001 ～ 10,000 ms', '10,000 ms 超']
+            rows = book.rows('応答時間分布')
+            overall = dict((c['B'], c.get('D')) for c in rows.values() if c.get('B') in names)
+            self.assertEqual(list(overall), names)
+            self.assertEqual(overall['0 ～ 100 ms'], 1)
+            self.assertEqual([overall[n] for n in names[1:]], [0] * 9)
+            # API 別の表の列名も同じ名前（境界の値が、2 つの区間の名前に出ない）
+            api_head = [c for c in rows.values() if c.get('B') == 'API（ラベル）' and '0 ～ 100 ms' in c.values()][0]
+            cols = [v for k, v in sorted(api_head.items(), key=lambda kv: (len(kv[0]), kv[0])) if v in names]
+            self.assertEqual(cols, names)
+            starts = [n.split(' ～ ')[0] for n in names if ' ～ ' in n]
+            ends = [n.split(' ～ ')[1].replace(' ms', '') for n in names if ' ～ ' in n]
+            self.assertFalse(set(starts) & set(ends), (starts, ends))
+            items = self.check_items(td / 'dist.xlsx', td / 'dist_Items.xlsx')
+            desc = [x[3] for x in items['応答時間分布'] if x[1] == '応答時間の範囲'][0]
+            self.assertIn('101～200', desc)
+            self.assertIn('100 ms は「0 ～ 100 ms」', desc)
+
+    def test_spike_groups_not_judged_are_not_called_all(self):
+        """集計グループ IN だけがスパイクで遅延し、SF はスパイク中の件数が少なく判定していない場合: 所見に「すべての集計グループ」「同時」と
+        書かず、SF を判定していないこと（件数）を書く。両方を判定できた場合の「同時」の文は test_spike_analysis_slow_reconnects_and_jmeter_pause。"""
+        with workdir() as td:
+            folder = td / 'result' / 'spike_sparse_sf'
+            write_spike(folder, 'server', sf_threads=1, sf_interval=29.0)
+            rc, out = run_report('-i', folder, '-o', td / 'sparse.xlsx')
+            self.assertEqual(rc, 0, out)
+            book = Book(td / 'sparse.xlsx')
+            rows = book.rows('周期・スパイク分析')
+            grp = dict((c.get('B'), c) for c in rows.values() if c.get('B') in ('IN', 'SF') and 'I' in c)
+            self.assertEqual(grp['IN']['I'], 'あり')
+            self.assertEqual(grp['SF']['I'], '－（件数不足）')
+            self.assertLess(grp['SF']['F'], 5)
+            text = book.text('周期・スパイク分析')
+            self.assertNotIn('すべての集計グループ', text)
+            self.assertIn('スパイクは集計グループ IN の API で起きています。集計グループ SF（スパイク中 %d 件）は、スパイク中の件数が少ない（5 件未満）ため、'
+                          'スパイクで遅延したかを判定していません。' % int(grp['SF']['F']), text)
+            self.assertIn('すべてのグループで同時に起きたか（JMeter・ネットワーク・共通の基盤の問題か）は、この結果からは判断できません。', text)
 
     def test_guide_and_base64_are_current(self):
         with workdir() as td:
