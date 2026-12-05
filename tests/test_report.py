@@ -90,7 +90,7 @@ class Book:
         return '\n'.join(str(v) for v in self.cells(name).values())
 
 
-ALL_SHEETS = ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', '1分値推移', 'ログ分析', '試験情報']
+ALL_SHEETS = ['サマリー', 'API別統計', '時系列', '周期・スパイク分析', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', '1分値推移', 'ログ分析', '試験情報']
 # (シート, サマリーの「シートの構成」の項目, そのシートの見出し): 見出しを出力した場合だけ、目次に項目が載る
 TOC_ITEMS = [('API別統計', '応答時間の内訳', '応答時間の内訳（平均）'),
              ('API別統計', 'スレッドグループ別', 'スレッドグループ（JTL のスレッド名から集計）'),
@@ -346,6 +346,62 @@ def write_perf_manual(folder, run_id, steady):
     (folder / ('result_%s.jtl' % run_id)).write_text('\n'.join(rows) + '\n', encoding='utf-8', newline='')
 
 
+def write_spike(folder, mode, minutes=8):
+    """周期・スパイク分析の合成データ（JTL に Latency・Connect・threadName・CONTAINER の列。集計グループ IN・SF・約 20 件/秒）。
+    応答時間は約 220 ms。スレッドは Ramp-Up 40 秒の間にばらばらに開始し、2 秒ごとに送信する。接続は 60 秒で作り直す
+    （props の httpclient4.time_to_live=60000。jmeter.log の Loading additional properties from で読む）。
+      server: 毎分 17.0～17.8 秒に IN の API のサーバの処理が止まる（処理中・到着した要求は停止の終わりまで待つ）
+      ttl   : 接続の作り直し（新規接続）のたびに、接続の確立に 700 ms かかる（スレッドごとに約 60 秒ごと。時刻はスレッドごとに異なる）
+      client: 毎分 17.0～17.8 秒に JMeter が止まる（すべてのスレッドが開始できず、処理中のリクエストの応答時間が 800 ms 伸びる）"""
+    folder.mkdir(parents=True)
+    rnd = random.Random(11)
+    t0 = T0 - (T0 % 60000) + 3000
+    apis = [('API01', 'API01_IN_計測_照会', 'IN', '計測', 20), ('API02', 'API02_IN_計測_更新', 'IN', '計測', 10), ('API03', 'API03_SF_背景_試算', 'SF', '背景', 10)]
+    dur = minutes * 60.0
+    out = []
+    for api, lab, cont, cat, th in apis:
+        for t in range(th):
+            start = rnd.uniform(0, 40)
+            born = None
+            k = 0
+            while True:
+                ts = start + k * 2.0 + rnd.uniform(-0.05, 0.05)
+                k += 1
+                if ts >= dur:
+                    break
+                el = rnd.lognormvariate(math.log(220), 0.08)
+                con = 0
+                if born is None or ts - born >= 60.0:
+                    born = ts
+                    con = 700 if mode == 'ttl' else rnd.randint(8, 14)
+                    el += con
+                lat = el - 3
+                abs_s = t0 / 1000.0 + ts
+                st = abs_s - (abs_s % 60) + 17.0
+                if mode == 'server' and cont == 'IN' and st - el / 1000.0 <= abs_s < st + 0.8:
+                    add = (st + 0.8 - max(abs_s, st)) * 1000
+                    el += add
+                    lat += add
+                if mode == 'client':
+                    if st <= abs_s < st + 0.8:
+                        ts += (st + 0.8 - abs_s) + rnd.uniform(0, 0.03)
+                    elif abs_s < st < abs_s + el / 1000.0:
+                        el += 800
+                        lat += 800
+                out.append((int(t0 + ts * 1000), int(el), lab, 'TG_%s 1-%d' % (api, t + 1), th, int(lat), int(con), api, cont, cat))
+    out.sort(key=lambda s: s[0] + s[1])
+    rows = [JTL_HEAD.replace(',URL', '') + ',"API_ID","CONTAINER","CATEGORY"']
+    for ts, el, lab, tn, th, lat, con, api, cont, cat in out:
+        rows.append(','.join(str(x) for x in [ts, el, lab, 200, 'OK', tn, 'text', 'true', '', 196, 300, th, 40, lat, 0, con, api, cont, cat]))
+    (folder / 'result.jtl').write_text('\n'.join(rows) + '\n', encoding='utf-8', newline='')
+    props = folder / 'env.properties'
+    props.write_text('httpclient4.time_to_live=60000\nsummariser.interval=30\n', encoding='utf-8')
+    log = ['2026-11-08 10:00:00,001 INFO o.a.j.JMeter: Version 5.6.3',
+           '2026-11-08 10:00:00,002 INFO o.a.j.JMeter: Loading additional properties from: %s' % props]
+    (folder / 'jmeter.log').write_text('\r\n'.join(log) + '\r\n', encoding='utf-8')
+    return out
+
+
 @unittest.skipUnless(POWERSHELL, 'PowerShell がありません')
 # jmeter_report.ps1 が作る Excel レポート・説明書の構造と数値を確かめる（PowerShell が無い場合は skip）
 class ReportTests(unittest.TestCase):
@@ -489,7 +545,7 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn(b'\n', b64)
             self.assertEqual(base64.b64decode(b64), path.read_bytes())
             book = Book(path)
-            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
+            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '周期・スパイク分析', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
             # API 別の統計値（件数・エラー・平均・90%tile）が JTL から求めた値と一致すること
             found = 0
             seen = set()
@@ -627,7 +683,7 @@ class ReportTests(unittest.TestCase):
             self.assertTrue(path.is_file(), out)
             self.check_package(path)
             book = Book(path)
-            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
+            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '周期・スパイク分析', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
             toc = self.check_consistency(book)
             summary = book.text('サマリー')
             self.assertIn('RUN ID: only_jtl_20261108_100000', summary)
@@ -674,7 +730,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.check_package(td / 'perf.xlsx')
             book = Book(td / 'perf.xlsx')
-            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', 'ログ分析', '試験情報'])
+            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '周期・スパイク分析', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', 'ログ分析', '試験情報'])
             judge = book.rows('送信量判定')
             ng = [r for r in judge.values() if r.get('K') == 'NG']
             self.assertEqual([(r['C'], round(r['I'], 4), round(r['H'], 4)) for r in ng], [('API02', 1.0, 1.5)])
@@ -816,6 +872,124 @@ class ReportTests(unittest.TestCase):
                         self.assertEqual(sorted(f[:3] for f in found), [('警告', 'データ', '集計 CSV'), ('警告', '実行', '全体')], found)
                         self.assertEqual(verdict, '要確認', found)
                         self.assertFalse([r for r in book.rows('送信量判定').values() if r.get('K') in ('OK', 'NG')])
+
+    # 周期・スパイク分析シートの「判定のまとめ」（項目名 → 値）と、サマリーの問題点（重要度・観点・対象 → 内容・推奨される対応）
+    def spike_kv(self, book):
+        rows = book.rows('周期・スパイク分析')
+        head = min(r for r, c in rows.items() if c.get('B') == '判定のまとめ')
+        out = {}
+        for r in sorted(rows):
+            if r <= head:
+                continue
+            c = rows[r]
+            if 'B' not in c or str(c['B']).startswith('所見'):
+                break
+            out[str(c['B'])] = str(c.get('F', ''))
+        return out
+
+    def findings(self, book):
+        return dict(((r.get('B'), r.get('C'), r.get('D')), (r.get('F'), r.get('J'))) for r in book.rows('サマリー').values()
+                    if r.get('B') in ('重大', '警告', '注意'))
+
+    def test_spike_analysis_server_side_periodic_stall(self):
+        """毎分 17 秒に IN の API だけが 0.8 秒止まる（サーバ側）: 約 60 秒の周期・毎分 17 秒・処理待ち・IN だけ・JMeter 側の停止なし・
+        新規接続と無関係（time_to_live と同じ約 60 秒でも、再接続が原因ではないと示す）。-SlowThreshold で基準を変えられる。"""
+        with workdir() as td:
+            folder = td / 'result' / 'spike_server'
+            write_spike(folder, 'server')
+            rc, out = run_report('-i', folder, '-o', td / 'server.xlsx')
+            self.assertEqual(rc, 0, out)
+            self.check_package(td / 'server.xlsx')
+            book = Book(td / 'server.xlsx')
+            self.assertEqual(book.names[3], '周期・スパイク分析')
+            self.check_consistency(book)
+            kv = self.spike_kv(book)
+            self.assertTrue(kv['遅延サンプルの基準'].startswith('API ごとに、応答時間が中央値の 2 倍以上'), kv)
+            self.assertTrue(kv['スパイクの周期'].startswith('約 60.0 秒'), kv)
+            self.assertIn('毎分 17 秒前後', kv['スパイクの時刻（毎分の何秒目か）'])
+            self.assertTrue(kv['遅延の主な内訳（増分）'].startswith('サーバの処理待ち'), kv)
+            self.assertIn('新規接続と遅延の関係はありません', kv['新規接続と遅延'])
+            self.assertIn('httpclient4.time_to_live = 60,000 ms（プロパティの値） と一致', kv['スレッドごとの再接続の間隔'])
+            self.assertTrue(kv['JMeter 側の一時停止の兆候'].startswith('なし'), kv)
+            text = book.text('周期・スパイク分析')
+            self.assertIn('JMeter の再接続はスパイクの原因ではありません', text)
+            self.assertIn('スパイクは集計グループ IN の API で起きており、SF の API では起きていません', text)
+            self.assertIn('summariser', text)
+            rows = book.rows('周期・スパイク分析')
+            grp = dict((c.get('B'), c.get('I')) for c in rows.values() if c.get('B') in ('IN', 'SF'))
+            self.assertEqual(grp, {'IN': 'あり', 'SF': 'なし'})
+            # 毎分の秒の表: 17 秒の行に、すべてのスパイクの山がある
+            som = dict((c.get('B'), c) for c in rows.values() if str(c.get('B', '')).endswith(' 秒') and 'F' in c)
+            self.assertEqual(som['17 秒']['F'], max(c['F'] for c in som.values()))
+            found = self.findings(book)
+            self.assertIn(('注意', 'スパイク・周期', '全体'), found)
+            self.assertIn('約 60.0 秒の周期', found[('注意', 'スパイク・周期', '全体')][0])
+            self.assertIn('サーバ側の定期処理', found[('注意', 'スパイク・周期', '全体')][1])
+            self.assertNotIn(('注意', '接続', '全体'), found)
+            self.assertNotIn(('注意', '実行環境', 'JMeter'), found)
+            self.assertIn('周期・スパイク分析シート', book.text('サマリー'))
+            self.assertIn('周期・スパイク分析', str(book.rows('時系列')[3]['B']))
+            self.assertIn('-SlowThreshold', book.text('試験情報'))
+            items = self.check_items(td / 'server.xlsx', td / 'server_Items.xlsx')
+            names = [x[1] for x in items['周期・スパイク分析']]
+            for name in ('スパイクの周期', '時刻の秒ごとの遅延の割合', '応答時間（1 秒ごと・ms）', '主な API（遅延件数）', 'スパイクでの遅延', '再接続の間隔（スレッドごと）'):
+                self.assertIn(name, names)
+            self.assertIn('時刻の秒ごとの遅延の割合', chart_titles(book))
+            # -SlowThreshold: すべての API に同じ基準
+            rc, out = run_report('-i', folder, '-o', td / 'fixed.xlsx', '-SlowThreshold', '600')
+            self.assertEqual(rc, 0, out)
+            fixed = Book(td / 'fixed.xlsx')
+            self.assertEqual(self.spike_kv(fixed)['遅延サンプルの基準'], '応答時間が 600 ms 以上（-SlowThreshold で指定）')
+            api = [c for c in fixed.rows('周期・スパイク分析').values() if str(c.get('C', '')).startswith('API0') and isinstance(c.get('E'), float)]
+            self.assertEqual(sorted(set(c['E'] for c in api)), [600.0])
+
+    def test_spike_analysis_slow_reconnects_and_jmeter_pause(self):
+        """ttl: 新規接続（time_to_live による作り直し）だけが遅い → 接続の確立が原因（R29）。全体のスパイクにはならない。
+        client: JMeter が止まる → すべてのグループで遅延・リクエストの開始の空白（R30）。"""
+        with workdir() as td:
+            folder = td / 'result' / 'spike_ttl'
+            write_spike(folder, 'ttl')
+            rc, out = run_report('-i', folder, '-o', td / 'ttl.xlsx')
+            self.assertEqual(rc, 0, out)
+            book = Book(td / 'ttl.xlsx')
+            self.check_consistency(book)
+            kv = self.spike_kv(book)
+            self.assertTrue(kv['遅延の主な内訳（増分）'].startswith('接続の確立（Connect）'), kv)
+            self.assertIn('新規接続のリクエストが遅延しやすい状態です', kv['新規接続と遅延'])
+            self.assertIn('と一致', kv['スレッドごとの再接続の間隔'])
+            found = self.findings(book)
+            self.assertIn(('注意', '接続', '全体'), found)
+            self.assertIn('httpclient4.time_to_live', found[('注意', '接続', '全体')][1])
+            self.assertNotIn(('注意', 'スパイク・周期', '全体'), found, 'スレッドごとに時刻の異なる再接続は、全体のスパイクにしない')
+            self.check_items(td / 'ttl.xlsx', td / 'ttl_Items.xlsx')
+
+            folder = td / 'result' / 'spike_client'
+            write_spike(folder, 'client')
+            rc, out = run_report('-i', folder, '-o', td / 'client.xlsx')
+            self.assertEqual(rc, 0, out)
+            book = Book(td / 'client.xlsx')
+            self.check_consistency(book)
+            kv = self.spike_kv(book)
+            self.assertTrue(kv['JMeter 側の一時停止の兆候'].startswith('あり'), kv)
+            self.assertTrue(kv['スパイクの周期'].startswith('約 60.0 秒'), kv)
+            found = self.findings(book)
+            self.assertIn(('注意', '実行環境', 'JMeter'), found)
+            self.assertIn('JVM_ARGS', found[('注意', '実行環境', 'JMeter')][1])
+            self.assertIn('JMeter（負荷をかける側）の一時停止', found[('注意', 'スパイク・周期', '全体')][1])
+            self.assertIn('すべての集計グループ（IN・SF）の API で同時に起きています', book.text('周期・スパイク分析'))
+            self.check_items(td / 'client.xlsx', td / 'client_Items.xlsx')
+
+    def test_short_rows_are_not_counted_as_a_nameless_thread_group(self):
+        """見出しで threadName を後ろの列にした JTL の短い行（threadName が無い）を、名前の無いスレッドグループとして数えない。"""
+        with workdir() as td:
+            (td / 'r').mkdir()
+            (td / 'r' / 'result.jtl').write_text('timeStamp,elapsed,label,success,threadName\n1700000000001,10,GET /a,true,TG 1-1\n'
+                                                 '1700000000002,12,GET /b,true\n', encoding='utf-8', newline='')
+            rc, out = run_report('-i', td / 'r', '-o', td / 'short.xlsx')
+            self.assertEqual(rc, 0, out)
+            rows = Book(td / 'short.xlsx').rows('API別統計')
+            head = [r for r, c in rows.items() if c.get('B') == 'スレッドグループ'][0]
+            self.assertEqual([c.get('B') for r, c in sorted(rows.items()) if r > head], ['TG'])
 
     def test_guide_and_base64_are_current(self):
         with workdir() as td:
@@ -1485,7 +1659,7 @@ class ReportTests(unittest.TestCase):
 
             self.check_package(rep_path)
             book = Book(rep_path)
-            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', '1分値推移', 'ログ分析', '試験情報'])
+            self.assertEqual(book.names, ['サマリー', 'API別統計', '時系列', '周期・スパイク分析', '応答時間分布', 'エラー分析', '送信量判定', 'ステージ別', '1分値推移', 'ログ分析', '試験情報'])
             self.check_consistency(book)
             self.check_view(book)
             self.check_items(rep_path, items_path)
@@ -1598,7 +1772,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(rc4, 0, out4)
             self.check_package(std_out)
             b_std = Book(std_out)
-            self.assertEqual(b_std.names, ['サマリー', 'API別統計', '時系列', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
+            self.assertEqual(b_std.names, ['サマリー', 'API別統計', '時系列', '周期・スパイク分析', '応答時間分布', 'エラー分析', 'ログ分析', '試験情報'])
             self.check_consistency(b_std)
             self.check_items(std_out, td / 'std_merged_Items.xlsx')
             self.assertIn('50 件', b_std.text('サマリー'))

@@ -8,6 +8,7 @@ rem  Runs the PowerShell script with "-ExecutionPolicy Bypass" for this process
 rem  only, so it works even when running .ps1 files is restricted.
 rem  Usage: jmeter_report.bat
 rem         jmeter_report.bat -i result\api_test_20261108_170251
+rem         jmeter_report.bat -i results\P1_20261108_170305 -SlowThreshold 800
 rem         jmeter_report.bat -MergeZip server1.zip,server2.zip,server3.zip -o output
 rem         jmeter_report.bat -Guide
 rem         jmeter_report.bat -Help

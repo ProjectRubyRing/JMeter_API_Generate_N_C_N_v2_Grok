@@ -24,6 +24,39 @@ PowerShell や端末でのコマンド手入力による誤入力（オプショ
   - エクスプローラからダブルクリックで起動した場合は、`KEEP_CONSOLE=auto`（既定）によりテスト終了後（正常・エラー・中止を問わず）も **PowerShell コンソールを自動で閉じずに開いたまま** 残します（既存の PowerShell / コマンドプロンプトや自動実行から呼んだ場合は通常どおり終了コードを返して戻ります）。
   - 標準入力をリダイレクトしない対話実行のため、`perf_manual` 構成で定常稼働指示待ちになった際の **`steady` 用別コンソール自動起動もそのまま正常に動作** します。また、`PATTERN` に `steady` / `status` / `stop` を指定した起動にも対応しています。
 
+## 追加: Excel レポートの「周期・スパイク分析」シート（約 1 分ごとの悪化など、短い遅延の繰り返しの原因の切り分け）
+
+「通常は 220 ms 程度で安定しているのに、約 1 分ごとに 1,000 ms 程度へ悪化するように見える」といった現象は、(1) 集計・表示の見え方（summariser の 30 秒の区切り、JMeter の HTML レポートや監視の 1 分ごとの集計）、(2) JMeter（負荷をかける側）の接続の作り直し（`httpclient4.time_to_live=60000`）・GC の停止、(3) サーバ側の定期処理（AP サーバの GC・コネクションプールの検査や取得待ち・DB のイベントやロック待ち・オートスケール・監視の収集など）のどれでも起こり得ます。これまでの Excel レポートは時系列を 300 区間以内（1 時間を超える試験では 30～60 秒以上の間隔）で集計するため、1 分程度の周期で起きる 1 秒前後の遅延は平均に埋もれ、ばらつき・突出の判定（99%tile ÷ 中央値 ≧ 5 倍など）にも届かず、問題点として現れませんでした（合成した 70 分・54 万件の JTL で、毎分 0.78 秒の停止が何も検出されないことを確認）。
+
+`jmeter_report.ps1` に、時系列シートの次に **「周期・スパイク分析」シート** を追加しました（standard / perf / 複数 ZIP マージのすべてのレポート）。JTL の各リクエストを **1 秒単位** で集計し、JMeter の結果だけで分かる範囲で、原因の切り分けの手掛かりを示します。
+
+| 内容 | 算出方法・見方 |
+|---|---|
+| 遅延サンプル | API ごとに、応答時間が「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」のリクエスト（`-SlowThreshold <ms>` で全 API 共通の基準を指定可）。判定（合格 / 不合格）には使いません |
+| スパイク | 遅延サンプルが 3 件以上・その秒の件数の 10% 以上で、偶然では起きにくい件数（スパイク以外の時間の遅延の割合から見込む件数 λ に対して λ + 4√λ + 1 件以上）の秒の連なり。スパイクごとの時刻・継続・間隔・遅延件数・遅延の平均・最大・主な API を一覧にします |
+| 周期・時刻 | スパイクの山の間隔から周期（候補の周期の 1～4 倍 ± 5% に間隔の 6 割以上が一致）と、毎分の何秒目に集中するか（時刻の秒ごとの遅延の割合のグラフ）を求めます。時刻に同期した定期処理や、正確に 60 秒ごとに動く処理の手掛かりです |
+| 遅延の内訳 | 遅延サンプルと同じ API の通常のリクエストの平均の差（増分）を、接続（Connect）・処理待ち（Latency − Connect）・受信（elapsed − Latency）に分けます。処理待ちが大半ならサーバ側、接続が大半なら接続の確立が原因です |
+| 新規接続と JMeter の再接続 | 遅延サンプルの新規接続（Connect > 0）の割合と全体の割合、スレッドごとの再接続の間隔と `httpclient4.time_to_live`（-q / -J のプロパティ。無ければ既定 60,000 ms）を比べます。スパイクの周期が time_to_live に近くても、遅延が新規接続に偏っていなければ「JMeter の再接続はスパイクの原因ではない」と示します |
+| JMeter 側の一時停止の兆候 | スパイクの前後で、すべてのスレッドのリクエストの開始が止まった時間（開始の空白）を通常の秒と比べます（送信元・ZIP ごと）。JMeter の GC の停止・CPU 不足の手掛かりです（スレッドの使用率 50% 超の場合は判断しません） |
+| 遅延した API・集計グループ | スパイク中とスパイク外の遅延の割合を API・集計グループ（perf 構成の IN / SF など）ごとに比べます。一部のグループだけ遅いなら接続先のサーバ・DB、全グループが同時なら JMeter・ネットワーク・共通の基盤を疑います |
+| 1 秒ごとの推移 | スパイクの山が最も多い 10 分間の、1 秒ごとの件数・平均・最大・遅延件数・新規接続（グラフと表） |
+
+- **問題点（サマリー）**: スパイクが 3 回以上（R28 スパイク・周期）、遅延サンプルが新規接続に偏る（R29 接続）、スパイク中にリクエストの開始が止まる（R30 JMeter 側の一時停止）を「注意」として、根拠の数値と推奨される対応（確認の順: JMeter 側の一時停止 → 接続の確立 → サーバ側の処理）を表示します。総合判定（合格 / 要確認 / 不合格）の基準は変わりません。サマリーの「ポイント」にもスパイクの回数・周期・時刻・主な内訳を表示します。
+- **集計の粒度の説明**: 時系列シートの説明に「この間隔では短いスパイクは平均に埋もれる」ことを、ログ分析シートの summariser の表に「summariser は時刻の 30 秒の区切りで出力するため、毎分同じ秒の遅延は 1 行おきの最大・平均の悪化として現れる（summariser が遅延の原因ではない）」ことを表示します。HTML レポートの時系列の粒度（`jmeter.reportgenerator.overall_granularity`、既定 60,000 ms）も、周期・スパイク分析シートの所見に示します。
+- **説明書・出力項目一覧**: `docs/JMeter_Report_Metrics_Guide.xlsx`（と Base64 文字列）に、シートの内容・基本指標 No.25～29・判定ロジック R28～R30・よくある問題と対策 No.21・用語を追加しました。出力項目一覧（`_Items.xlsx`）にもシートのすべての項目の説明が載ります。
+- **JMeter 側（`jmeter_api_tool` が生成する JMX・props・実行スクリプト）は変更していません**: 生成する JTL には、原因の切り分けに必要な `timeStamp`・`elapsed`・`Latency`・`Connect`・`threadName`・`allThreads` が既に記録されています。`httpclient4.time_to_live=60000`・`summariser.interval=30`・`jmeter.reportgenerator.overall_granularity=60000` は JMeter 5.6.3 の既定どおりで、レポートで影響を確かめられます。仮説を検証する場合は、生成物を変えずに次の方法で試せます。
+  - JMeter の接続の作り直しを疑う場合: `run\run_JMX名.bat p1 "-Jhttpclient4.time_to_live=300000"`（遅延の間隔が変わるかを周期・スパイク分析で確認）
+  - JMeter の GC を疑う場合: 環境変数 `JVM_ARGS=-Xlog:gc*:file=gc.log:time,uptime` を設定してから実行し、スパイクの時刻と GC ログの停止の時刻を比べる
+  - HTML レポートを細かい粒度で作り直す場合: `perf_report_cmds_<RUN_ID>.txt` の `jmeter -g` のコマンドに `-Jjmeter.reportgenerator.overall_granularity=1000` を付ける
+- **処理速度（PowerShell 7 の大幅な改善）**: この PC の PowerShell 7.7.0 では、.NET のメソッドの呼び出しが 1 回あたり数～数十マイクロ秒かかり（Windows PowerShell 5.1 の 3～15 倍。添字・プロパティの参照は速い）、JTL の読み込みが 5.1 の 10 倍以上遅くなっていました。JTL の読み込みと 1 秒単位の集計で、1 件ごとのメソッドの呼び出し（`List.Add`・`Dictionary.TryGetValue`・`IndexOf`・`[Math]::Floor` など）をやめ（列の値は 65,536 件ずつ配列にためて追加、ラベル・スレッド・応答コードは Hashtable の添字で数える）、Excel の書き出し（行の高さ・折り返しの計算・セルの XML）も高速化しました。集計の結果と Excel の内容は変わりません（変更前後のシートを比べて確認）。54 万件（77.6 MB）の perf 構成の JTL での作成時間は、Windows PowerShell 5.1 が 27.8 秒 → 27.7 秒（シートを 1 つ追加しても同じ）、PowerShell 7.7 が 166.8 秒 → 21.2 秒です（この PC で実測）。
+- **修正**: 見出しで threadName を後ろの列に指定した JTL の短い行（threadName の値が無い行）が、名前の無いスレッドグループとして API別統計シートに数えられていた点を修正しました。
+- 変更したファイル: `jmeter_report.ps1`（`Get-Analysis` の 1 秒単位の集計、`Get-SpikeAnalysis`・`Get-SpikeSummary`・`Build-SpikeSheet`、問題点 R28～R30、ポイント、時系列・ログ分析・試験情報の説明、説明書・出力項目一覧の説明、`-SlowThreshold`、高速化の `Read-JtlCsv`・`Add-JtlChunk`・`Get-RowHeights`・`Get-SheetXml`・`Get-WrapLines`）、`jmeter_report.bat`（使い方の例）、`docs/JMeter_Report_Metrics_Guide.xlsx` / `_base64.txt`（`-Guide` で再出力）、`docs/JMeter_Perf_Usage_Guide.md` / `.xlsx` / `_base64.txt`（14.11 のシートの表）、`tests/test_report.py`（シートの一覧・新しいテスト 3 件）。`jmeter_api_tool.*`・生成済みの `output/` は変更していません。
+
+```powershell
+.\jmeter_report.bat -i output\stb4\results\P1_20261124_100000                      # 周期・スパイク分析シートを含むレポート
+.\jmeter_report.bat -i output\stb4\results\P1_20261124_100000 -SlowThreshold 800   # 遅延サンプルの基準を 800 ms に固定
+```
+
 ## 追加: サーバ分割実行（`SEND_ONLY` の API 単位指定・非対象 API 完全隔離）と複数 ZIP 結果マージレポート（`jmeter_report.bat` / `jmeter_report.ps1`）
 
 `perf` 構成および `perf_manual` 構成において、計測対象 API（販売条件チェック・例表シミュレーション算出）と背景負荷 API（全体／Salesforce API のみ／イントラ API のみ）を別々の負荷実行サーバへ分割して実行できるよう、**全サーバに同一資材（JMX・`props/`・`run/`・`data/` 一式）を配置したまま実行時パラメータ `SEND_ONLY` で制御・完全隔離出力する機能**と、**分散実行サーバごとの結果 ZIP ファイルを統合して単一レポートを作成する機能**を追加しました（既存の `standard` / `perf` / `perf_manual` および `SEND_ONLY` 未指定時の動作は変わりません）。
@@ -797,6 +830,7 @@ Windows 11 の Windows PowerShell 5.1 / PowerShell 7 で動作し、Excel・追�
 .\jmeter_report.bat -i result                                 # 結果ファイルの無いフォルダ → その中の最も新しい結果フォルダ
 .\jmeter_report.bat -MergeZip "srv1_api01.zip,srv2_api02.zip,srv3_bg.zip" -o C:\work\reports  # 分散実行した複数 ZIP をマージして統合レポート出力
 .\jmeter_report.bat -i <結果フォルダ> -Percentile 95 -ResponseTimeLimit 2000 -ErrorRateLimit 0.5   # 判定の基準を変更
+.\jmeter_report.bat -i <結果フォルダ> -SlowThreshold 800                                          # 周期・スパイク分析の遅延サンプルの基準を指定（既定: API ごとに自動）
 .\jmeter_report.bat -i <結果フォルダ> -o C:\work\report.xlsx -Base64                              # 出力先を指定（出力項目一覧は C:\work\report_Items.xlsx）・Base64 も出力
 .\jmeter_report.bat -Guide                                    # 各数値項目の説明書（docs\JMeter_Report_Metrics_Guide.xlsx と _base64.txt）を再出力
 ```
@@ -806,6 +840,7 @@ Windows 11 の Windows PowerShell 5.1 / PowerShell 7 で動作し、Excel・追�
 | サマリー | 総合判定（合格 / 要確認 / 不合格）と理由、試験の概要、主要指標、判定基準と結果、ポイント（数値から読み取れること）、問題点・リスクと推奨対応、API 別の結果 |
 | API別統計 | API ごとの件数・エラー率・応答時間（平均・中央値・90/95/99%tile・最大）・スループット・通信量・Latency・Connect・Apdex・判定、応答時間の内訳（接続・処理待ち・受信）のグラフ、スレッドグループ |
 | 時系列 | 一定間隔（自動）ごとのスループット・応答時間・エラー・スレッド数の表とグラフ、API 別の平均応答時間の推移 |
+| 周期・スパイク分析 | 1 秒単位の遅延の集中（スパイク）の検出、周期・毎分の何秒目か、遅延の内訳（接続・処理待ち・受信）、新規接続と JMeter の再接続（`httpclient4.time_to_live`）、JMeter 側の一時停止の兆候（リクエストの開始の空白）、遅延した API・集計グループ、スパイクの多い 10 分間の 1 秒ごとの推移（上記「追加: Excel レポートの「周期・スパイク分析」シート」） |
 | 応答時間分布 | API 別のパーセンタイル・ばらつき・基準以内の割合、度数分布（グラフ）、Apdex の内訳 |
 | エラー分析 | エラーの種類別・API 別の件数、応答コードの内訳、エラーの例、error_detail.xml / api_result.log のリクエスト・レスポンスの内容 |
 | 送信量判定・ステージ別・1分値推移 | perf 構成のみ: 評価区間の API 別の送信量の判定（perf_summary。無い場合は JTL・perf_plan・perf_windows から再計算）、負荷倍率ごとの応答時間・スループット、1 分値の安定性 |

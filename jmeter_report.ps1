@@ -7,6 +7,7 @@
     jmeter_api_tool で生成した JMX（standard 構成 / perf 構成）の実行結果フォルダを読み込み、次のシートを持つ
     Excel ブック（.xlsx）を出力します。Excel・追加モジュールは不要です（Meiryo UI・モノトーン）。
       サマリー（総合判定・主要指標・判定基準と結果・ポイント・問題点と推奨対応）／API別統計／時系列（グラフ）／
+      周期・スパイク分析（1 秒単位の遅延の集中・周期・時刻・遅延の内訳・新規接続と JMeter の再接続・JMeter 側の一時停止の兆候）／
       応答時間分布／エラー分析／ログ分析／（perf 構成）送信量判定・ステージ別・1分値推移／試験情報
     レポートと同じフォルダに、そのレポートに実際に出力した表・グラフ・項目の一覧と説明（出力項目一覧: <レポート名>_Items.xlsx）も出力します。
     -Guide を指定すると、レポートの各数値項目の説明書（xlsx）と、その Base64 文字列（ファイル名_base64.txt）を出力します。
@@ -31,6 +32,8 @@
 .EXAMPLE
     .\jmeter_report.bat -i results\P3_20261108_170305 -Percentile 95 -ResponseTimeLimit 2000
 .EXAMPLE
+    .\jmeter_report.bat -i results\P1_20261108_170305 -SlowThreshold 800
+.EXAMPLE
     .\jmeter_report.bat -MergeZip srv1.zip,srv2.zip,srv3.zip -o output
 .EXAMPLE
     .\jmeter_report.bat -Guide
@@ -47,6 +50,7 @@ param(
     [int]$ApdexSatisfied = 0,
     [int]$ApdexTolerated = 0,
     [int]$Interval = 0,
+    [ValidateRange(0, 3600000)][int]$SlowThreshold = 0,
     [switch]$Base64,
     [switch]$Select,
     [switch]$Guide,
@@ -322,13 +326,31 @@ function Get-TextWidth([string]$s, [double]$sz = 10) {
     foreach ($ch in $s.ToCharArray()) { $w += Get-CharWidth ([int]$ch) }
     return $w * $sz / 10.0
 }
+# すべての文字（UTF-16 の 1 単位）の幅の表（Get-CharWidth と同じ値）。折り返しの計算で 1 文字ごとに関数を呼ぶと遅いため、最初に使うときに作る
+$script:CharW = $null
+function Initialize-CharWidths {
+    $t = New-Object double[] 65536
+    for ($i = 0; $i -lt 65536; $i++) { $t[$i] = 1.64 }
+    for ($i = 0; $i -lt 128; $i++) { $t[$i] = $script:AsciiW[$i] }
+    for ($i = 0xFF61; $i -le 0xFF9F; $i++) { $t[$i] = 0.86 }
+    for ($i = 0x3040; $i -le 0x30FF; $i++) { $t[$i] = 1.3 }
+    $t[0x30FB] = 0.86
+    $t[0x3001] = 1.1; $t[0x3002] = 1.1
+    for ($i = 0x300C; $i -le 0x300F; $i++) { $t[$i] = 0.86 }
+    $t[0x2266] = 1.35; $t[0x2267] = 1.35
+    for ($i = 0xDC00; $i -le 0xDFFF; $i++) { $t[$i] = 0.0 }
+    $script:CharW = $t
+    return , $t
+}
 function Get-WrapLines([string]$text, [double]$width, [double]$sz = 10) {
     # Excel の折り返しを再現して行数を求める: 英数字の語はまとめて次の行へ送り（行より長い語は途中で分割）、
     # 全角の文字は 1 文字ずつ折り返す。幅には 4% の余裕を見込む。
     if ([string]::IsNullOrEmpty($text)) { return 1 }
     $usable = [Math]::Max(1.0, $width - 0.35)
     $k = 1.04 * $sz / 10.0
-    $aw = $script:AsciiW
+    $cw = $script:CharW
+    if ($null -eq $cw) { $cw = Initialize-CharWidths }
+    $spW = $cw[32] * $k
     $n = 0
     foreach ($para in $text.Replace("`r", '').Split([char]10)) {
         $lines = 1
@@ -336,15 +358,15 @@ function Get-WrapLines([string]$text, [double]$width, [double]$sz = 10) {
         $word = 0.0
         foreach ($ch in $para.ToCharArray()) {
             $c = [int]$ch
-            if ($c -lt 0x80 -and $c -ne 0x20) { $word += $aw[$c] * $k; continue }
+            if ($c -lt 0x80 -and $c -ne 0x20) { $word += $cw[$c] * $k; continue }
             if ($word -gt 0) {
                 if ($cur + $word -le $usable) { $cur += $word }
                 elseif ($word -le $usable) { $lines++; $cur = $word }
                 else { $tot = $cur + $word; $lines += [int][Math]::Floor($tot / $usable); $cur = $tot % $usable }
                 $word = 0.0
             }
-            if ($c -eq 0x20) { $cur += $aw[32] * $k; continue }
-            $w = (Get-CharWidth $c) * $k
+            if ($c -eq 0x20) { $cur += $spW; continue }
+            $w = $cw[$c] * $k
             if ($cur + $w -le $usable) { $cur += $w } else { $lines++; $cur = $w }
         }
         if ($word -gt 0) {
@@ -633,23 +655,30 @@ function Get-CellText($v, [string]$st) {
 }
 function Get-RowHeights($sh) {
     # 折り返し・大きい文字のセルがある行の高さを計算する（明示した行はそのまま）
+    # スタイルごとの（折り返し・文字の大きさ・1 行の高さ）は表にして、セルごとに関数を呼ばない。折り返さない 10.5pt 以下のセルは
+    # 行の高さに影響しないため、先に読み飛ばす（結果は 1 セルずつ計算する場合と同じ）
     $need = @{}
-    foreach ($key in $sh.Cells.Keys) {
+    $stc = @{}
+    $cells = $sh.Cells
+    foreach ($key in $cells.Keys) {
+        $e = $cells[$key]
+        $stn = [string]$e[1]
+        $si = $stc[$stn]
+        if ($null -eq $si) { $s = Resolve-Style $stn; $si = @([bool]$s.wrap, [double]$s.sz, (Get-LineH $s.sz)); $stc[$stn] = $si }
+        $isWrap = ($si[0] -and $null -ne $e[0])
+        if (-not $isWrap -and $si[1] -le 10.5) { continue }
         $r = [int][Math]::Floor($key / 16384)
         if ($sh.RowH.ContainsKey($r)) { continue }
         if ($sh.MergeSkip.Contains($key)) { continue }
-        $c = [int]($key % 16384)
-        $e = $sh.Cells[$key]
-        $s = Resolve-Style ([string]$e[1])
-        $h = 0.0
-        $lh = Get-LineH $s.sz
-        if ($s.wrap -and $null -ne $e[0]) {
+        $lh = $si[2]
+        if ($isWrap) {
+            $c = [int]($key % 16384)
             $w = Get-ColWidth $sh $c
             if ($sh.MergeW.ContainsKey($key)) { $w = 0.0; for ($k = $c; $k -le $sh.MergeW[$key]; $k++) { $w += Get-ColWidth $sh $k } }
-            $lines = Get-WrapLines (Get-CellText $e[0] ([string]$e[1])) $w $s.sz
+            $lines = Get-WrapLines (Get-CellText $e[0] $stn) $w $si[1]
             $h = $lines * $lh
             if ($lines -gt 1) { $h += 2.4 }
-        } elseif ($s.sz -gt 10.5) {
+        } else {
             $h = $lh
         }
         if ($h -gt 14.41) {
@@ -720,6 +749,12 @@ function Get-SheetXml($sh, $sst, $styles, [int]$sheetNo, [bool]$selected, [bool]
     $hrows.Sort()
     $hi = 0
     $curRow = -1
+    # セルごとに関数を呼ばないよう、スタイルの番号・列の文字・共有文字列の番号は表から引く（無いときだけ関数で登録する）
+    $xfMap = $styles.XfIx
+    $colNames = @{}
+    $sstMap = $sst.Map
+    $sstItems = $sst.Items
+    $cells = $sh.Cells
     foreach ($k in $keys) {
         $r = [int][Math]::Floor($k / 16384)
         if ($r -ne $curRow) {
@@ -738,16 +773,24 @@ function Get-SheetXml($sh, $sst, $styles, [int]$sheetNo, [bool]$selected, [bool]
             $curRow = $r
         }
         $c = [int]($k % 16384)
-        $e = $sh.Cells[$k]
+        $e = $cells[$k]
         $v = $e[0]
-        $s = Get-XfIndex $styles ([string]$e[1])
-        $ref = (ColName $c) + $r
+        $stn = [string]$e[1]
+        $s = $xfMap[$stn]
+        if ($null -eq $s) { $s = Get-XfIndex $styles $stn }
+        $cn = $colNames[$c]
+        if ($null -eq $cn) { $cn = ColName $c; $colNames[$c] = $cn }
+        $ref = $cn + $r
         if ($null -eq $v -or ($v -is [string] -and $v.Length -eq 0)) {
             [void]$o.Append('<c r="' + $ref + '" s="' + $s + '"/>')
         } elseif ($v -is [string]) {
             $txt = $v
             if ($txt.Length -gt 32000) { $txt = $txt.Substring(0, 32000) + '…' }
-            [void]$o.Append('<c r="' + $ref + '" s="' + $s + '" t="s"><v>' + (Get-SstIndex $sst $txt) + '</v></c>')
+            # Get-SstIndex と同じ処理（参照の数を数え、初めての文字列は登録する）
+            $sst.Refs++
+            $si0 = 0
+            if (-not $sstMap.TryGetValue($txt, [ref]$si0)) { $si0 = $sstItems.Count; $sstMap[$txt] = $si0; $sstItems.Add($txt) }
+            [void]$o.Append('<c r="' + $ref + '" s="' + $s + '" t="s"><v>' + $si0 + '</v></c>')
         } elseif ($v -is [bool]) {
             $b = 0
             if ($v) { $b = 1 }
@@ -1439,6 +1482,10 @@ function New-Data {
         TgIx = New-Object 'System.Collections.Generic.Dictionary[string,int]'; TgNames = New-Object System.Collections.Generic.List[string]
         TgMax = New-Object 'System.Collections.Generic.List[int]'; TgN = New-Object 'System.Collections.Generic.List[long]'
         TnIx = New-Object 'System.Collections.Generic.Dictionary[string,int]'
+        # スレッド（1 件ごとのスレッドの番号・スレッドの番号 → スレッドグループの番号・送信元（ZIP）ごとのスレッド名 → 番号）。
+        # スレッドごとの再接続・遅延の間隔（周期・スパイク分析）に使う。複数 ZIP のマージでは、同じスレッド名でもサーバごとに別のスレッド
+        Th = New-Object 'System.Collections.Generic.List[int]'; ThTg = New-Object 'System.Collections.Generic.List[int]'
+        ThMaps = New-Object 'System.Collections.Generic.Dictionary[int,object]'
         ApdexT = 500; ApdexF = 1500; MaxErrSamples = 200
     }
     return $D
@@ -1474,6 +1521,37 @@ function Get-TgIndex($D, [string]$tn) {
     }
     $D.TnIx[$tn] = $gi
     return $gi
+}
+# 送信元（複数 ZIP のマージでは ZIP ごと。通常は 0）のスレッド名 → スレッドの番号の表（大文字・小文字を区別する Hashtable。
+# 添字で引くため、PowerShell 7 で遅いメソッドの呼び出し（TryGetValue）を 1 件ごとに行わない）
+function Get-ThreadMap($D, [int]$srcId) {
+    $m = $null
+    if (-not $D.ThMaps.TryGetValue($srcId, [ref]$m)) {
+        $m = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $D.ThMaps[$srcId] = $m
+    }
+    return , $m
+}
+# 配列にためた JTL の列の値（先頭の $n 件）を、集計データの列（List）にまとめて追加する。
+# $bufs の順: Ts, El, Ok, Li, At, By, Sb, Lt, Cn, Src, St, Ph, Th
+function Add-JtlChunk($D, $bufs, [int]$n) {
+    $lists = @($D.Ts, $D.El, $D.Ok, $D.Li, $D.At, $D.By, $D.Sb, $D.Lt, $D.Cn, $D.Src, $D.St, $D.Ph, $D.Th)
+    for ($k = 0; $k -lt $lists.Count; $k++) {
+        $a = $bufs[$k]
+        if ($n -lt $a.Length) {
+            $t = [System.Array]::CreateInstance($a.GetType().GetElementType(), $n)
+            [System.Array]::Copy($a, $t, $n)
+            $a = $t
+        }
+        $lists[$k].AddRange($a)
+    }
+}
+# 初めてのスレッド名を登録し、スレッドの番号を返す（スレッドグループの番号も登録する）
+function Add-Thread($D, $map, [string]$tn) {
+    $ti = $D.ThTg.Count
+    $map[$tn] = $ti
+    $D.ThTg.Add((Get-TgIndex $D $tn))
+    return $ti
 }
 # エラーの分類（エラー分析シートの「分類」）
 $script:ErrClasses = [ordered]@{
@@ -1553,12 +1631,16 @@ function Add-Sample($D, [long]$ts, [int]$el, [string]$lb, [bool]$ok, [string]$co
     $c = 0
     if ($cd.TryGetValue($code, [ref]$c)) { $cd[$code] = $c + 1 } else { $cd[$code] = 1 }
     if ($D.Codes.TryGetValue($code, [ref]$c)) { $D.Codes[$code] = $c + 1 } else { $D.Codes[$code] = 1 }
+    $ti = -1
     if ($tn) {
-        $gi = 0
-        if (-not $D.TnIx.TryGetValue($tn, [ref]$gi)) { $gi = Get-TgIndex $D $tn }
+        $thMap = Get-ThreadMap $D $srcId
+        $ti0 = $thMap[$tn]
+        if ($null -eq $ti0) { $ti = Add-Thread $D $thMap $tn } else { $ti = [int]$ti0 }
+        $gi = $D.ThTg[$ti]
         $D.TgN[$gi] += 1
         if ($gt -gt $D.TgMax[$gi]) { $D.TgMax[$gi] = $gt }
     }
+    $D.Th.Add($ti)
     $D.N++
 }
 # JTL の日時（timeStamp が数値でない形式）→ エポックミリ秒
@@ -1617,27 +1699,44 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
         $minCols = 1
         foreach ($ix0 in @($iTs, $iEl, $iLb, $iOk, $iRc, $iBy, $iSb, $iAt, $iGt, $iLt, $iCn)) { if ($ix0 + 1 -gt $minCols) { $minCols = $ix0 + 1 } }
         $phMap = @{ 'RAMP' = 1; 'SETTLE' = 2; 'EVAL' = 3; 'TRANS' = 4; 'END' = 5 }
-        $colTs = $D.Ts; $colEl = $D.El; $colOk = $D.Ok; $colLi = $D.Li; $colAt = $D.At; $colBy = $D.By; $colSb = $D.Sb; $colLt = $D.Lt; $colCn = $D.Cn
-        $colSt = $D.St; $colPh = $D.Ph; $colSrc = $D.Src
+        $stgMap = @{}
         $LN = $D.LN; $LErr = $D.LErr; $LSum = $D.LSum; $LSq = $D.LSq; $LMin = $D.LMin; $LMax = $D.LMax; $LBy = $D.LBy; $LSb = $D.LSb
         $LLt = $D.LLt; $LCn = $D.LCn; $LCnPos = $D.LCnPos; $LFirst = $D.LFirst; $LLast = $D.LLast; $LApS = $D.LApS; $LApT = $D.LApT
-        $LCodes = $D.LCodes; $Codes = $D.Codes; $labelIx = $D.LabelIx; $tnIx = $D.TnIx; $TgN = $D.TgN; $TgMax = $D.TgMax
+        $LCodes = $D.LCodes; $Codes = $D.Codes; $TgN = $D.TgN; $TgMax = $D.TgMax
+        $ThTg = $D.ThTg
+        $thMap = Get-ThreadMap $D $srcId
+        $ti = -1
+        # 1 件ごとの .NET のメソッドの呼び出し（List.Add・Dictionary.TryGetValue・IndexOf など）は、PowerShell 7 では 1 回に数～数十マイクロ秒
+        # かかる（5.1 の 5～15 倍）。行ごとの処理は配列・ハッシュテーブルの添字だけで行う（結果は 1 件ずつ追加する場合と同じ）:
+        #   列の値 → 65,536 件ずつ配列にためて List に AddRange ／ ラベル・スレッド → 名前の表（Hashtable・大文字小文字を区別）
+        #   応答コードの件数 → ラベルごとの表に数え、最後に Dictionary へ（初めて出た順に）まとめる
+        $chunkN = 65536
+        $bTs = New-Object long[] $chunkN; $bEl = New-Object int[] $chunkN; $bOk = New-Object bool[] $chunkN; $bLi = New-Object int[] $chunkN; $bAt = New-Object int[] $chunkN
+        $bBy = New-Object long[] $chunkN; $bSb = New-Object long[] $chunkN; $bLt = New-Object int[] $chunkN; $bCn = New-Object int[] $chunkN; $bSrc = New-Object int[] $chunkN
+        $bSt = New-Object int[] $chunkN; $bPh = New-Object int[] $chunkN; $bTh = New-Object int[] $chunkN
+        $bn = 0
+        $lbH = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $cdH = New-Object System.Collections.Generic.List[object]
+        $cdOrd = New-Object System.Collections.Generic.List[object]
+        for ($k = 0; $k -lt $D.Labels.Count; $k++) {
+            $lbH[$D.Labels[$k]] = $k
+            $cdH.Add([System.Collections.Hashtable]::new([System.StringComparer]::Ordinal))
+            $cdOrd.Add((New-Object System.Collections.Generic.List[string]))
+        }
         $apT = [int]$D.ApdexT; $apF = [int]$D.ApdexF
-        $quote = [char]'"'
         $tsNum = $true
         $first = $true
         $lastLb = $null
         $li = -1
         $rows = 0
         $bad = 0
-        $cnt = 0L
         $gi = 0
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             if ($null -ne $pending) { $line = $pending; $pending = $null } else { $line = $sr.ReadLine() }
             if ($null -eq $line) { break }
             if ($line.Length -eq 0) { continue }
-            if ($line.IndexOf($quote) -ge 0) {
+            if ($line -clike '*"*') {
                 $f = Split-CsvQuoted $line $dlm
                 $guard = 0
                 while ($null -eq $f -and $guard -lt 5000) {
@@ -1669,10 +1768,14 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
             }
             $lb = $f[$iLb]
             if ($iRc -ge 0) { $rc = $f[$iRc] } else { $rc = '' }
-            if ($iOk -ge 0) { $ok = ($f[$iOk] -eq 'true') } else { $ok = [regex]::IsMatch($rc, '^[23][0-9][0-9]$') }
+            if ($iOk -ge 0) { $ok = ($f[$iOk] -eq 'true') } else { $ok = ($rc -cmatch '^[23][0-9][0-9]$') }
             if ($lb -cne $lastLb) {
-                if (-not $labelIx.TryGetValue($lb, [ref]$li)) {
+                $li0 = $lbH[$lb]
+                if ($null -eq $li0) {
                     $li = Add-Label $D $lb
+                    $lbH[$lb] = $li
+                    $cdH.Add([System.Collections.Hashtable]::new([System.StringComparer]::Ordinal))
+                    $cdOrd.Add((New-Object System.Collections.Generic.List[string]))
                     $info = $D.LInfo[$li]
                     if ($iUrl -ge 0 -and $f.Length -gt $iUrl) { $info.Url = $f[$iUrl] }
                     if ($iTn -ge 0 -and $f.Length -gt $iTn) { $info.Thread = $f[$iTn] }
@@ -1680,21 +1783,43 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
                     if ($iCont -ge 0 -and $f.Length -gt $iCont) { $info.Cont = $f[$iCont] }
                     if ($iCat -ge 0 -and $f.Length -gt $iCat) { $info.Cat = $f[$iCat] }
                     if ($iUrl -ge 0) { $info.NonHttp = (-not $info.Url -or $info.Url -eq 'null') }
+                } else {
+                    $li = [int]$li0
                 }
                 $lastLb = $lb
             }
-            $colTs.Add($ts); $colEl.Add($el); $colOk.Add($ok); $colLi.Add($li); $colAt.Add($at); $colBy.Add($by); $colSb.Add($sb); $colLt.Add($lt); $colCn.Add($cn); $colSrc.Add($srcId)
-            if ($iStg -ge 0 -and $iPh -ge 0) {
-                $sv = 0
-                if ($f.Length -gt $iStg -and $f.Length -gt $iPh) {
-                    [void][int]::TryParse($f[$iStg], [ref]$sv)
-                    if ($sv -lt 0) { $sv = 0 }
-                    $pv = $phMap[$f[$iPh]]
-                    if ($null -eq $pv) { $pv = 6 }
-                } else { $pv = 0 }
-                $colSt.Add($sv); $colPh.Add($pv)
-            } else {
-                $colSt.Add(0); $colPh.Add(0)
+            # ステージ・区間（perf 構成の列）。ステージの番号の文字列は種類が少ないため、変換した値を表で覚える
+            $sv = 0; $pv = 0
+            if ($iStg -ge 0 -and $iPh -ge 0 -and $f.Length -gt $iStg -and $f.Length -gt $iPh) {
+                $sk0 = $f[$iStg]
+                $sv0 = $stgMap[$sk0]
+                if ($null -eq $sv0) {
+                    $sv0 = 0
+                    [void][int]::TryParse($sk0, [ref]$sv0)
+                    if ($sv0 -lt 0) { $sv0 = 0 }
+                    $stgMap[$sk0] = $sv0
+                }
+                $sv = [int]$sv0
+                $pv = $phMap[$f[$iPh]]
+                if ($null -eq $pv) { $pv = 6 }
+            }
+            # スレッド（スレッド名の列が無い・行が短い場合は -1）。行の長さを確かめずに読むと、見出しで threadName を後ろの列に
+            # 指定した JTL の短い行が、名前の無いスレッドグループ（空の行）として数えられる（.NET の string の引数に $null は '' で渡るため）
+            $ti = -1
+            if ($iTn -ge 0 -and $f.Length -gt $iTn) {
+                $tn = $f[$iTn]
+                $ti0 = $thMap[$tn]
+                if ($null -eq $ti0) { $ti = Add-Thread $D $thMap $tn } else { $ti = [int]$ti0 }
+                $gi = $ThTg[$ti]
+                $TgN[$gi] += 1
+                if ($gt -gt $TgMax[$gi]) { $TgMax[$gi] = $gt }
+            }
+            $bTs[$bn] = $ts; $bEl[$bn] = $el; $bOk[$bn] = $ok; $bLi[$bn] = $li; $bAt[$bn] = $at; $bBy[$bn] = $by; $bSb[$bn] = $sb; $bLt[$bn] = $lt; $bCn[$bn] = $cn
+            $bSrc[$bn] = $srcId; $bSt[$bn] = $sv; $bPh[$bn] = $pv; $bTh[$bn] = $ti
+            $bn++
+            if ($bn -eq $chunkN) {
+                Add-JtlChunk $D @($bTs, $bEl, $bOk, $bLi, $bAt, $bBy, $bSb, $bLt, $bCn, $bSrc, $bSt, $bPh, $bTh) $bn
+                $bn = 0
             }
             $LN[$li] += 1
             $LSum[$li] += $el
@@ -1724,16 +1849,21 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
             } elseif ($el -le $apF) {
                 $LApT[$li] += 1
             }
-            $cd = $LCodes[$li]
-            if ($cd.TryGetValue($rc, [ref]$cnt)) { $cd[$rc] = $cnt + 1 } else { $cd[$rc] = 1 }
-            if ($iTn -ge 0) {
-                $tn = $f[$iTn]
-                if (-not $tnIx.TryGetValue($tn, [ref]$gi)) { $gi = Get-TgIndex $D $tn }
-                $TgN[$gi] += 1
-                if ($gt -gt $TgMax[$gi]) { $TgMax[$gi] = $gt }
-            }
+            # 応答コードの件数（ラベルごと。初めて出た応答コードは順番を覚える）
+            $ch = $cdH[$li]
+            $cv = $ch[$rc]
+            if ($null -eq $cv) { $ch[$rc] = 1L; $cdOrd[$li].Add($rc) } else { $ch[$rc] = $cv + 1L }
             $rows++
             if (($rows % 250000) -eq 0) { Write-Info ([string]::Format($script:Inv, 'JTL 読み込み中: {0:N0} 件（{1:N0} 秒）', $rows, $sw.Elapsed.TotalSeconds)) }
+        }
+        if ($bn -gt 0) { Add-JtlChunk $D @($bTs, $bEl, $bOk, $bLi, $bAt, $bBy, $bSb, $bLt, $bCn, $bSrc, $bSt, $bPh, $bTh) $bn }
+        # この JTL の応答コードの件数を、ラベルごとの Dictionary に（初めて出た順に）加える
+        for ($k = 0; $k -lt $cdOrd.Count; $k++) {
+            $ord = $cdOrd[$k]
+            if ($ord.Count -eq 0) { continue }
+            $cd = $LCodes[$k]
+            $ch = $cdH[$k]
+            foreach ($c in $ord) { $v = 0L; if ($cd.TryGetValue($c, [ref]$v)) { $cd[$c] = $v + [long]$ch[$c] } else { $cd[$c] = [long]$ch[$c] } }
         }
         $Codes.Clear()
         foreach ($k in $LCodes) { foreach ($c in $k.Keys) { $v = 0L; if ($Codes.TryGetValue($c, [ref]$v)) { $Codes[$c] = $v + $k[$c] } else { $Codes[$c] = $k[$c] } } }
@@ -2141,9 +2271,38 @@ function Get-Analysis($D, $opt) {
     if ($multiSrc) { $srcA = $D.Src.ToArray(); $srcThr = New-Object int[] ($nb * $nSrc) }
     $perLabel = ([long]$nb * $L -le 3000000)
     if ($perLabel) { $lbN = New-Object long[] ($nb * $L); $lbSum = New-Object double[] ($nb * $L) }
+    # ---- 1 秒単位の集計（周期・スパイク分析）。秒の区切りは時刻（壁時計）に合わせる。時系列の間隔（$bs）とは別に、同じ 1 回の走査で集める
+    # ※ 変数名は大文字・小文字を区別しないため（$T = 全体の統計値・$sx・$s など）、ここで使う変数は z で始まる名前にする
+    $zBase = [long][Math]::Floor($minTs / 1000) * 1000
+    $zNSec = [long][Math]::Floor(($A.MaxStart - $zBase) / 1000) + 1
+    # 7 日を超える範囲（別々の実行をつないだ JTL など）は、1 秒ごとの配列が大きくなるため分析しない
+    $zDo = ($zNSec -le 604800)
+    $zThr = Get-SlowThresholds $A $opt
+    $zHasTh = ($D.Th.Count -eq $n -and $D.ThTg.Count -gt 0)
+    $zSecLab = $false
+    if ($zDo) {
+        $zNSec = [int]$zNSec
+        $zsecN = New-Object int[] $zNSec; $zsecSum = New-Object double[] $zNSec; $zsecMax = New-Object int[] $zNSec; $zsecNew = New-Object int[] $zNSec
+        $zsecSlow = New-Object int[] $zNSec; $zsecSlowNew = New-Object int[] $zNSec; $zsecSlowMax = New-Object int[] $zNSec
+        $zsecSlowEl = New-Object double[] $zNSec; $zsecSlowCn = New-Object double[] $zNSec; $zsecSlowLt = New-Object double[] $zNSec
+        $zlabSlow = New-Object long[] ([Math]::Max(1, $L)); $zlabSlowNew = New-Object long[] ([Math]::Max(1, $L))
+        $zlabSlowEl = New-Object double[] ([Math]::Max(1, $L)); $zlabSlowCn = New-Object double[] ([Math]::Max(1, $L)); $zlabSlowLt = New-Object double[] ([Math]::Max(1, $L))
+        # 秒 × API の件数・遅延の件数（スパイク中の API 別の割合に使う。大きすぎる場合は省く）
+        $zSecLab = ([long]$zNSec * $L -le 4000000)
+        if ($zSecLab) { $zsecLabN = New-Object int[] ($zNSec * $L); $zsecLabSlow = New-Object int[] ($zNSec * $L) }
+        # スレッドごとの直前の新規接続・遅延の時刻 → 間隔（ミリ秒）
+        $zivNew = New-Object 'System.Collections.Generic.List[long]'
+        $zivSlow = New-Object 'System.Collections.Generic.List[long]'
+        if ($zHasTh) { $zthA = $D.Th.ToArray(); $zthNew = New-Object long[] $D.ThTg.Count; $zthSlow = New-Object long[] $D.ThTg.Count }
+    }
     $bk = New-Object int[] $n
+    # 区間の番号 = Floor((時刻 − 区切りの時刻) ÷ 間隔)。1 件ごとの [Math]::Floor（メソッドの呼び出し）は PowerShell 7 で遅いため、
+    # 間隔の半分（から 0.5 ms 引いた値）をずらして四捨五入で求める（端数は ±0.5 未満になるため、Floor と同じ値）
+    $bOff = $base + ($bms - 1) / 2.0
+    $zOff = $zBase + 499.5
     for ($i = 0; $i -lt $n; $i++) {
-        $b = [int][Math]::Floor(($tsA[$i] - $base) / $bms)
+        $zt = $tsA[$i]
+        $b = [int](($zt - $bOff) / $bms)
         $bk[$i] = $b
         $e = $elA[$i]
         $bCnt[$b]++
@@ -2158,9 +2317,42 @@ function Get-Analysis($D, $opt) {
         }
         $bBy[$b] += $byA[$i]
         $bSb[$b] += $sbA[$i]
-        $bCn[$b] += $cnA[$i]
-        $bLt[$b] += $ltA[$i]
-        if ($perLabel) { $x = $b * $L + $liA[$i]; $lbN[$x]++; $lbSum[$x] += $e }
+        $zc = $cnA[$i]
+        $bCn[$b] += $zc
+        $zl = $ltA[$i]
+        $bLt[$b] += $zl
+        $zli = $liA[$i]
+        if ($perLabel) { $x = $b * $L + $zli; $lbN[$x]++; $lbSum[$x] += $e }
+        if ($zDo) {
+            $zs = [int](($zt - $zOff) / 1000)
+            $zsecN[$zs]++
+            $zsecSum[$zs] += $e
+            if ($e -gt $zsecMax[$zs]) { $zsecMax[$zs] = $e }
+            if ($zSecLab) { $zsecLabN[$zs * $L + $zli]++ }
+            if ($zc -gt 0) {
+                $zsecNew[$zs]++
+                if ($zHasTh) { $zi = $zthA[$i]; if ($zi -ge 0) { $zp = $zthNew[$zi]; if ($zp -gt 0 -and $zt -gt $zp) { $zivNew.Add($zt - $zp) }; $zthNew[$zi] = $zt } }
+            }
+            if ($e -ge $zThr[$zli]) {
+                $zsecSlow[$zs]++
+                if ($e -gt $zsecSlowMax[$zs]) { $zsecSlowMax[$zs] = $e }
+                $zsecSlowEl[$zs] += $e; $zsecSlowCn[$zs] += $zc; $zsecSlowLt[$zs] += $zl
+                $zlabSlow[$zli]++; $zlabSlowEl[$zli] += $e; $zlabSlowCn[$zli] += $zc; $zlabSlowLt[$zli] += $zl
+                if ($zc -gt 0) { $zsecSlowNew[$zs]++; $zlabSlowNew[$zli]++ }
+                if ($zSecLab) { $zsecLabSlow[$zs * $L + $zli]++ }
+                if ($zHasTh) { $zi = $zthA[$i]; if ($zi -ge 0) { $zp = $zthSlow[$zi]; if ($zp -gt 0 -and $zt -gt $zp) { $zivSlow.Add($zt - $zp) }; $zthSlow[$zi] = $zt } }
+            }
+        }
+    }
+    if ($zDo) {
+        $A.Sec = @{ Base = $zBase; NSec = $zNSec; Thr = $zThr; HasTh = $zHasTh; SecLab = $zSecLab
+            SecN = $zsecN; SecSum = $zsecSum; SecMax = $zsecMax; SecNew = $zsecNew; SecSlow = $zsecSlow; SecSlowNew = $zsecSlowNew; SecSlowMax = $zsecSlowMax
+            SecSlowEl = $zsecSlowEl; SecSlowCn = $zsecSlowCn; SecSlowLt = $zsecSlowLt
+            LabSlow = $zlabSlow; LabSlowNew = $zlabSlowNew; LabSlowEl = $zlabSlowEl; LabSlowCn = $zlabSlowCn; LabSlowLt = $zlabSlowLt
+            SecLabN = $(if ($zSecLab) { $zsecLabN } else { $null }); SecLabSlow = $(if ($zSecLab) { $zsecLabSlow } else { $null })
+            IvNew = $zivNew; IvSlow = $zivSlow; Ts = $tsA; Src = $srcA; MultiSrc = $multiSrc }
+    } else {
+        $A.Sec = $null
     }
     if ($multiSrc) {
         $maxThrSum = 0
@@ -2241,6 +2433,14 @@ function Get-Analysis($D, $opt) {
     }
     # ---- perf 構成: ステージ × 区間（JTL の STAGE_NO / PHASE 列）
     if ($D.Has.Perf) { $A.Stage = Get-StageStats $D $A $tsA $elA $okA $liA $opt }
+    # ---- 周期・スパイク（1 秒単位の遅延の集中・周期・原因の切り分け）
+    if ($A.Sec) {
+        $A.Spike = Get-SpikeAnalysis $A $D $opt $A.Sec
+        # 開始時刻・送信元の配列（JTL の件数分）は分析だけに使うため、参照を外してメモリを解放できるようにする
+        $A.Sec.Ts = $null; $A.Sec.Src = $null
+    } else {
+        $A.Spike = @{ Available = $false; Reason = '最初と最後のリクエストの間が 7 日を超えるため、1 秒単位の分析は行っていません' }
+    }
     return $A
 }
 # 区間（定常状態・評価区間）の最初の 1/3 と最後の 1/3 で、平均応答時間とスループットを比べる（劣化の検出）
@@ -2369,6 +2569,413 @@ function Get-StageStats($D, $A, $tsA, $elA, $okA, $liA, $opt) {
     $r3 = & $mk $KA3 $c3 $e3 $s3 $x3 $Z3
     foreach ($k in @($r1.Keys)) { $r1[$k].FirstTs = $f1[$k]; $r1[$k].LastTs = $l1[$k] }
     return @{ MaxStage = $maxS; Phase = $r1; Label = $r2; Cat = $r3; L = $L }
+}
+
+# ============================================================================= 分析: 周期・スパイク（1 秒単位の遅延の集中・周期・原因の切り分け）
+# 遅延サンプルの基準（API ごとの ms）: -SlowThreshold の指定、または「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」
+function Get-SlowThresholds($A, $opt) {
+    $thr = New-Object int[] ([Math]::Max(1, $A.L))
+    $fixed = [int]$opt.SlowMs
+    for ($k = 0; $k -lt $A.L; $k++) {
+        $s = $A.Labels[$k]
+        if ($fixed -gt 0) { $thr[$k] = $fixed }
+        elseif ($s.N -gt 0 -and $null -ne $s.Med) { $thr[$k] = [int][Math]::Ceiling([Math]::Max(2.0 * [double]$s.Med, [double]$s.Med + 200.0)) }
+        else { $thr[$k] = [int]::MaxValue }
+    }
+    return , $thr
+}
+# 値の一覧（List[long]）→ 件数・10%・中央値・90% と、並べ替えた配列
+function Get-Quantiles($list) {
+    $r = @{ N = 0; P10 = $null; P50 = $null; P90 = $null; Arr = $null }
+    if ($null -eq $list -or $list.Count -eq 0) { return $r }
+    $a = $list.ToArray()
+    [Array]::Sort($a)
+    $n = $a.Length
+    $r.N = $n
+    $r.P10 = [double]$a[[int][Math]::Floor(($n - 1) * 0.1)]
+    $r.P50 = ([double]$a[[int][Math]::Floor(($n - 1) / 2.0)] + [double]$a[[int][Math]::Floor($n / 2.0)]) / 2.0
+    $r.P90 = [double]$a[[int][Math]::Floor(($n - 1) * 0.9)]
+    $r.Arr = $a
+    return $r
+}
+# 昇順に並べた開始時刻（ミリ秒）で、[from, to] に重なるリクエストの開始の空白（連続する 2 つの開始の差）の最大（ミリ秒）
+function Get-StartGapMs([long[]]$arr, [long]$from, [long]$to) {
+    $n = $arr.Length
+    if ($n -lt 2) { return $null }
+    $ix = [Array]::BinarySearch($arr, $from)
+    if ($ix -lt 0) { $ix = -bnot $ix }
+    if ($ix -gt 0) { $ix-- }
+    $mx = 0L
+    $prev = $arr[$ix]
+    for ($j = $ix + 1; $j -lt $n; $j++) {
+        $cur = $arr[$j]
+        $g = $cur - $prev
+        if ($g -gt $mx) { $mx = $g }
+        if ($cur -gt $to) { break }
+        $prev = $cur
+    }
+    return $mx
+}
+# 1 秒ごとの集計（Get-Analysis の $A.Sec）から、遅延の集中（スパイク）・周期・原因の手掛かりを求める
+#   遅延サンプル = 応答時間が API ごとの基準（Get-SlowThresholds）以上のリクエスト
+#   スパイクの秒 = 遅延サンプルが 3 件以上・その秒に開始したリクエストの 10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。
+#                  λ = スパイク以外の時間の遅延の割合 × その秒の件数）の秒
+#   スパイク     = スパイクの秒の連なり（間の 1 秒の空きまでは同じスパイク）。山 = スパイクの中で遅延サンプルが最も多い秒
+#   周期         = 山の間隔が、候補の周期の 1～4 倍 ± 5%（最小 1 秒）に入る数が最も多い候補（間隔の 6 割以上が当てはまる場合だけ）
+#   開始の空白   = 開始時刻の連続する 2 件の差の最大。スパイク中だけ大きい場合は、JMeter（負荷をかける側）の一時停止の兆候
+function Get-SpikeAnalysis($A, $D, $opt, $z) {
+    $L = $A.L
+    $nSec = [int]$z.NSec
+    $baseSec = [long][Math]::Floor($z.Base / 1000)
+    $R = @{ Available = $true; Reason = ''; Fixed = ([int]$opt.SlowMs -gt 0); SlowMs = [int]$opt.SlowMs; NSec = $nSec; Base = [long]$z.Base
+        Events = (New-Object System.Collections.Generic.List[object]); HasLatency = [bool]$D.Has.Latency; HasConnect = [bool]$D.Has.Connect; HasTh = [bool]$z.HasTh
+        Period = $null; PeriodShare = $null; PeriodMatched = 0; IntervalMedian = $null; IntervalTop = (New-Object System.Collections.Generic.List[object])
+        PhaseSec = $null; PhaseShare = $null; PhaseCount = 0; SummSlot = $null; SummSlotShare = $null; StallEvents = 0; GapBase = $null; GapSpike = $null; Util = $null; Window = $null
+        Ttl = [double]$opt.Ttl; TtlSrc = [string]$opt.TtlSrc; SummInt = [int]$opt.SummInt; Gran = [double]$opt.Gran; GranSrc = [string]$opt.GranSrc
+        Labels = (New-Object System.Collections.Generic.List[object]); Groups = (New-Object System.Collections.Generic.List[object]) }
+    $secN = $z.SecN; $secSlow = $z.SecSlow
+    # ---- 遅延サンプル（全体）とスパイクの秒
+    $slowTot = 0L; $slowNew = 0L; $slowEl = 0.0; $cnPos = 0.0; $sumEl = 0.0
+    for ($k = 0; $k -lt $L; $k++) { $slowTot += $z.LabSlow[$k]; $slowNew += $z.LabSlowNew[$k]; $slowEl += $z.LabSlowEl[$k]; $cnPos += $D.LCnPos[$k]; $sumEl += $D.LSum[$k] }
+    $R.SlowTotal = $slowTot
+    $R.SlowRatio = $slowTot / [double]$A.N
+    $R.SlowAvg = $(if ($slowTot -gt 0) { $slowEl / $slowTot } else { $null })
+    $R.NewAll = $cnPos / [double]$A.N
+    $R.NewSlow = $(if ($slowTot -gt 0) { $slowNew / [double]$slowTot } else { $null })
+    # スパイクの秒: 遅延サンプルが 3 件以上・その秒の 10% 以上で、偶然では起きにくい件数（スパイク以外の時間の遅延の割合 × その秒の件数 = λ に
+    # 対して λ + 4√λ + 1 件以上）の秒。ばらばらに起きる遅延（スレッドごとの再接続など）が、たまたま同じ秒に重なっただけの秒は数えない。
+    # 1 回目は全体の遅延の割合で判定し、2 回目は 1 回目のスパイクの秒を除いた遅延の割合で判定し直す（スパイク自体で割合が上がるため）
+    $isSp = New-Object bool[] $nSec
+    $rBg = $R.SlowRatio
+    $spSec = 0
+    for ($pass = 0; $pass -lt 2; $pass++) {
+        $spSec = 0
+        for ($q = 0; $q -lt $nSec; $q++) {
+            $isSp[$q] = $false
+            $v = $secSlow[$q]
+            if ($v -lt 3 -or $v -lt 0.1 * $secN[$q]) { continue }
+            $lam = $secN[$q] * $rBg
+            if ($v -ge $lam + 4.0 * [Math]::Sqrt($lam) + 1.0) { $isSp[$q] = $true; $spSec++ }
+        }
+        if ($pass -eq 0) {
+            $nOut = 0L; $sOut = 0L
+            for ($q = 0; $q -lt $nSec; $q++) { if (-not $isSp[$q]) { $nOut += $secN[$q]; $sOut += $secSlow[$q] } }
+            if ($nOut -gt 0) { $rBg = $sOut / [double]$nOut }
+        }
+    }
+    $R.BgRatio = $rBg
+    $R.SpikeSeconds = $spSec
+    $R.IsSpike = $isSp
+    # ---- スパイク（間の 1 秒の空きまでは同じスパイク）
+    $cur = $null
+    for ($q = 0; $q -lt $nSec; $q++) {
+        if (-not $isSp[$q]) { continue }
+        if ($null -ne $cur -and ($q - $cur.E) -le 2) { $cur.E = $q } else { $cur = @{ S = $q; E = $q }; $R.Events.Add($cur) }
+    }
+    $nEv = $R.Events.Count
+    # スパイクごとの集計と、スパイク中（各スパイクの最初～最後の秒）の API 別の件数・遅延の件数
+    $labSpN = New-Object long[] ([Math]::Max(1, $L)); $labSpSlow = New-Object long[] ([Math]::Max(1, $L))
+    $inSp = New-Object bool[] $nSec
+    $slowInSp = 0L; $slowInSpEl = 0.0; $spMax = 0
+    foreach ($ev in $R.Events) {
+        $nn = 0L; $ns = 0L; $nsNew = 0L; $se = 0.0; $sc = 0.0; $sl = 0.0; $mx = 0; $smx = 0; $pk = $ev.S; $pkv = -1
+        $labCnt = $null
+        if ($z.SecLab) { $labCnt = New-Object long[] $L }
+        for ($q = $ev.S; $q -le $ev.E; $q++) {
+            $inSp[$q] = $true
+            $nn += $secN[$q]; $ns += $secSlow[$q]; $nsNew += $z.SecSlowNew[$q]
+            $se += $z.SecSlowEl[$q]; $sc += $z.SecSlowCn[$q]; $sl += $z.SecSlowLt[$q]
+            if ($z.SecMax[$q] -gt $mx) { $mx = $z.SecMax[$q] }
+            if ($z.SecSlowMax[$q] -gt $smx) { $smx = $z.SecSlowMax[$q] }
+            if ($secSlow[$q] -gt $pkv) { $pkv = $secSlow[$q]; $pk = $q }
+            if ($z.SecLab) {
+                $o0 = $q * $L
+                for ($k = 0; $k -lt $L; $k++) {
+                    $labSpN[$k] += $z.SecLabN[$o0 + $k]
+                    $v = $z.SecLabSlow[$o0 + $k]
+                    if ($v -gt 0) { $labCnt[$k] += $v; $labSpSlow[$k] += $v }
+                }
+            }
+        }
+        $slowInSp += $ns; $slowInSpEl += $se
+        # スパイク中の遅延サンプルの最大（API ごとの基準のため、最大のリクエストが遅延サンプルとは限らない）
+        if ($smx -gt $spMax) { $spMax = $smx }
+        $ev.N = $nn; $ev.Slow = $ns; $ev.SlowNew = $nsNew; $ev.Max = $mx; $ev.SlowMax = $smx; $ev.Peak = $pk
+        $ev.PeakMs = [long]$z.Base + [long]$pk * 1000
+        $ev.Som = [int](($baseSec + $pk) % 60)
+        $ev.Dur = $ev.E - $ev.S + 1
+        $ev.SlowAvg = $null; $ev.SlowCn = $null; $ev.SlowWait = $null; $ev.NewShare = $null
+        if ($ns -gt 0) { $ev.SlowAvg = $se / $ns; $ev.SlowCn = $sc / $ns; $ev.SlowWait = ($sl - $sc) / $ns; $ev.NewShare = $nsNew / [double]$ns }
+        $ev.Gap = $null; $ev.StartGap = $null; $ev.Stall = $false
+        # 遅延の多い API（上位 3 つ）と、遅延のあった API・集計グループ
+        $ev.Top = New-Object System.Collections.Generic.List[object]
+        $ev.NLab = 0
+        $ev.Groups = New-Object System.Collections.Generic.List[string]
+        if ($labCnt) {
+            $used = @{}
+            for ($k = 0; $k -lt $L; $k++) {
+                if ($labCnt[$k] -le 0) { continue }
+                $ev.NLab++
+                $g0 = [string]$D.LInfo[$k].Cont
+                if ($g0 -and $g0 -ne '-' -and -not $ev.Groups.Contains($g0)) { $ev.Groups.Add($g0) }
+            }
+            for ($t3 = 0; $t3 -lt 3; $t3++) {
+                $bestK = -1; $bestV = 0L
+                for ($k = 0; $k -lt $L; $k++) { if ($labCnt[$k] -gt $bestV -and -not $used.ContainsKey($k)) { $bestV = $labCnt[$k]; $bestK = $k } }
+                if ($bestK -lt 0) { break }
+                $used[$bestK] = $true
+                $ev.Top.Add(@($bestK, $bestV))
+            }
+        }
+    }
+    $R.InSpike = $inSp
+    $R.SlowInSpike = $slowInSp
+    $R.SpikeShare = $(if ($slowTot -gt 0) { $slowInSp / [double]$slowTot } else { $null })
+    $R.SpikeSlowAvg = $(if ($slowInSp -gt 0) { $slowInSpEl / $slowInSp } else { $null })
+    $R.SpikeMax = $spMax
+    # ---- 間隔・周期（スパイクの山の時刻の間隔。秒）
+    for ($k = 1; $k -lt $nEv; $k++) { $R.Events[$k].Gap = $R.Events[$k].Peak - $R.Events[$k - 1].Peak }
+    if ($nEv -ge 3) {
+        $ivs = New-Object 'System.Collections.Generic.List[long]'
+        for ($k = 1; $k -lt $nEv; $k++) { $ivs.Add([long]$R.Events[$k].Gap) }
+        $R.IntervalMedian = (Get-Quantiles $ivs).P50
+        $cnt = @{}
+        foreach ($d0 in $ivs) { if ($cnt.ContainsKey($d0)) { $cnt[$d0]++ } else { $cnt[$d0] = 1 } }
+        foreach ($kv in (@($cnt.GetEnumerator()) | Sort-Object @{ Expression = { - $_.Value } }, @{ Expression = { $_.Key } } | Select-Object -First 10)) {
+            $R.IntervalTop.Add(@([long]$kv.Key, [int]$kv.Value, ($kv.Value / [double]$ivs.Count)))
+        }
+        if ($nEv -ge 4) {
+            # 候補の周期 c（3～1800 秒）ごとに、間隔が c の 1～4 倍 ± 5%（最小 1 秒）に入る数を数える。最大の数の 95% 以上の候補の
+            # うち最も長いものを選び（c / 2・c / 3 など約数の候補ではなく）、当てはまった間隔 ÷ 倍数の平均で周期を求め直す
+            $maxLag = 1800
+            $hl = $maxLag * 5 + 2
+            $hist = New-Object int[] $hl
+            foreach ($d0 in $ivs) { if ($d0 -ge 0 -and $d0 -lt $hl) { $hist[[int]$d0]++ } }
+            $pre = New-Object int[] ($hl + 1)
+            for ($k = 0; $k -lt $hl; $k++) { $pre[$k + 1] = $pre[$k] + $hist[$k] }
+            $scores = New-Object int[] ($maxLag + 1)
+            $best = 0
+            for ($c = 3; $c -le $maxLag; $c++) {
+                $sc0 = 0
+                for ($m = 1; $m -le 4; $m++) {
+                    $ctr = $c * $m
+                    $tol = [Math]::Max(1, [int][Math]::Round($ctr * 0.05))
+                    $lo = $ctr - $tol; $hi = $ctr + $tol
+                    if ($hi -ge $hl) { $hi = $hl - 1 }
+                    if ($lo -gt $hi) { continue }
+                    $sc0 += $pre[$hi + 1] - $pre[$lo]
+                }
+                $scores[$c] = $sc0
+                if ($sc0 -gt $best) { $best = $sc0 }
+            }
+            if ($best -gt 0) {
+                $cBest = 0
+                for ($c = $maxLag; $c -ge 3; $c--) { if ($scores[$c] -ge 0.95 * $best) { $cBest = $c; break } }
+                $sumP = 0.0; $nm = 0
+                foreach ($d0 in $ivs) {
+                    $m = [int][Math]::Round($d0 / [double]$cBest)
+                    if ($m -lt 1 -or $m -gt 4) { continue }
+                    if ([Math]::Abs($d0 - $cBest * $m) -le [Math]::Max(1.0, $cBest * $m * 0.05)) { $sumP += $d0 / [double]$m; $nm++ }
+                }
+                if ($nm -gt 0) {
+                    $per = $sumP / $nm
+                    $hit = 0
+                    foreach ($d0 in $ivs) {
+                        $m = [int][Math]::Round($d0 / $per)
+                        if ($m -lt 1 -or $m -gt 4) { continue }
+                        if ([Math]::Abs($d0 - $per * $m) -le [Math]::Max(1.0, $per * $m * 0.05)) { $hit++ }
+                    }
+                    $R.PeriodMatched = $hit
+                    $R.PeriodShare = $hit / [double]$ivs.Count
+                    if ($R.PeriodShare -ge 0.6) { $R.Period = $per }
+                }
+            }
+        }
+    }
+    # ---- 毎分の何秒目か（時刻の秒ごとの件数・遅延の件数・スパイクの山の数）
+    $somN = New-Object long[] 60; $somSlow = New-Object long[] 60; $somEv = New-Object int[] 60
+    for ($q = 0; $q -lt $nSec; $q++) { $so = [int](($baseSec + $q) % 60); $somN[$so] += $secN[$q]; $somSlow[$so] += $secSlow[$q] }
+    foreach ($ev in $R.Events) { $somEv[$ev.Som]++ }
+    $R.SomN = $somN; $R.SomSlow = $somSlow; $R.SomEv = $somEv
+    if ($nEv -ge 3) {
+        # 山が最も多く集まる 3 秒（前後 1 秒）の幅。同じ数なら、中心の秒の山が多い方（山の秒そのものを中心にする）
+        $bw = 0; $bc = -1; $bcc = -1
+        for ($w0 = 0; $w0 -lt 60; $w0++) {
+            $c3 = $somEv[($w0 + 59) % 60] + $somEv[$w0] + $somEv[($w0 + 1) % 60]
+            $cc0 = $somEv[$w0]
+            if ($c3 -gt $bc -or ($c3 -eq $bc -and $cc0 -gt $bcc)) { $bc = $c3; $bcc = $cc0; $bw = $w0 }
+        }
+        $R.PhaseSec = $bw; $R.PhaseCount = $bc; $R.PhaseShare = $bc / [double]$nEv
+        # summariser の区切り（時刻の summariser.interval 秒ごと）のどれに山が入るか
+        $si0 = $R.SummInt
+        if ($si0 -gt 0 -and $si0 -lt 60 -and (60 % $si0) -eq 0) {
+            $slots = [int](60 / $si0)
+            $scn = New-Object int[] $slots
+            foreach ($ev in $R.Events) { $scn[[int][Math]::Floor($ev.Som / $si0)]++ }
+            $bi = 0
+            for ($k = 1; $k -lt $slots; $k++) { if ($scn[$k] -gt $scn[$bi]) { $bi = $k } }
+            $R.SummSlot = $bi; $R.SummSlotShare = $scn[$bi] / [double]$nEv
+        }
+    }
+    # ---- リクエストの開始の空白（JMeter 側の一時停止の兆候）。送信元（複数 ZIP のマージでは ZIP）ごとに開始時刻を並べて調べる
+    $thrCount = [double]$A.MaxThreads
+    if ($thrCount -le 0 -and $z.HasTh) { $thrCount = [double]$D.ThTg.Count }
+    $spanMs = [double]($A.Total.LastEnd - $A.Total.First)
+    if ($thrCount -gt 0 -and $spanMs -gt 0) { $R.Util = $sumEl / ($thrCount * $spanMs) }
+    if ($nEv -gt 0 -and $null -ne $z.Ts) {
+        $starts = New-Object System.Collections.Generic.List[object]
+        $tsA = $z.Ts
+        if ($z.MultiSrc -and $null -ne $z.Src) {
+            $lists = @{}
+            $srcA = $z.Src
+            for ($k = 0; $k -lt $tsA.Length; $k++) {
+                $s0 = [int]$srcA[$k]
+                if (-not $lists.ContainsKey($s0)) { $lists[$s0] = New-Object 'System.Collections.Generic.List[long]' }
+                $lists[$s0].Add($tsA[$k])
+            }
+            foreach ($s0 in @($lists.Keys | Sort-Object)) { $arr = $lists[$s0].ToArray(); [Array]::Sort($arr); $starts.Add($arr) }
+        } else {
+            $arr = New-Object long[] $tsA.Length
+            [Array]::Copy($tsA, $arr, $tsA.Length)
+            [Array]::Sort($arr)
+            $starts.Add($arr)
+        }
+        # 基準: スパイクの前後 2 秒を除く、2 件以上の秒から最大 200 秒を等間隔に選び、その 1 秒間の開始の空白の最大の中央値（送信元ごと）
+        $cand = New-Object 'System.Collections.Generic.List[int]'
+        for ($q = 0; $q -lt $nSec; $q++) {
+            if ($secN[$q] -lt 2) { continue }
+            $near = $false
+            for ($d0 = -2; $d0 -le 2; $d0++) { $q2 = $q + $d0; if ($q2 -ge 0 -and $q2 -lt $nSec -and $inSp[$q2]) { $near = $true; break } }
+            if (-not $near) { $cand.Add($q) }
+        }
+        $step = [Math]::Max(1, [int][Math]::Ceiling($cand.Count / 200.0))
+        $baseGaps = New-Object double[] $starts.Count
+        $allBase = New-Object 'System.Collections.Generic.List[long]'
+        for ($si = 0; $si -lt $starts.Count; $si++) {
+            $gl = New-Object 'System.Collections.Generic.List[long]'
+            for ($k = 0; $k -lt $cand.Count; $k += $step) {
+                $f0 = [long]$z.Base + [long]$cand[$k] * 1000
+                $g0 = Get-StartGapMs $starts[$si] $f0 ($f0 + 999)
+                if ($null -ne $g0) { $gl.Add([long]$g0); $allBase.Add([long]$g0) }
+            }
+            $qq = Get-Quantiles $gl
+            $baseGaps[$si] = $(if ($qq.N -gt 0) { [double]$qq.P50 } else { 0.0 })
+        }
+        if ($allBase.Count -gt 0) { $R.GapBase = (Get-Quantiles $allBase).P50 }
+        $evGaps = New-Object 'System.Collections.Generic.List[long]'
+        $stall = 0
+        foreach ($ev in $R.Events) {
+            # スパイクの 1 秒前から 1 秒後まで
+            $f0 = [long]$z.Base + [long]$ev.S * 1000 - 1000
+            $t0 = [long]$z.Base + [long]($ev.E + 2) * 1000 - 1
+            $gMax = $null; $flag = $false
+            for ($si = 0; $si -lt $starts.Count; $si++) {
+                $g0 = Get-StartGapMs $starts[$si] $f0 $t0
+                if ($null -eq $g0) { continue }
+                if ($null -eq $gMax -or $g0 -gt $gMax) { $gMax = $g0 }
+                if ($baseGaps[$si] -gt 0 -and $g0 -ge [Math]::Max(300.0, 4.0 * $baseGaps[$si])) { $flag = $true }
+            }
+            $ev.StartGap = $gMax
+            $ev.Stall = $flag
+            if ($flag) { $stall++ }
+            if ($null -ne $gMax) { $evGaps.Add([long]$gMax) }
+        }
+        $R.StallEvents = $stall
+        if ($evGaps.Count -gt 0) { $R.GapSpike = (Get-Quantiles $evGaps).P50 }
+    }
+    # 一時停止の兆候: スパイクの半数以上（2 回以上）で開始が止まり、スレッドの多くが応答待ちではない（使用率 50% 以下）
+    $R.StallSuspect = ($nEv -ge 2 -and $R.StallEvents -ge 2 -and $R.StallEvents -ge 0.5 * $nEv -and ($null -eq $R.Util -or $R.Util -le 0.5))
+    # ---- スレッドごとの新規接続・遅延の間隔（ミリ秒）と、httpclient4.time_to_live との一致
+    $R.IvNew = Get-Quantiles $z.IvNew
+    $R.IvSlow = Get-Quantiles $z.IvSlow
+    $R.TtlShare = $null; $R.TtlMatch = $false; $R.TtlLo = $null; $R.TtlHi = $null
+    if ($R.IvNew.N -gt 0 -and $R.Ttl -gt 0) {
+        # 接続は time_to_live を過ぎた後の最初の送信で作り直されるため、間隔は time_to_live ～ time_to_live + 送信の間隔になる
+        $R.TtlLo = $R.Ttl * 0.95; $R.TtlHi = $R.Ttl * 1.25 + 5000
+        $hit = 0
+        foreach ($v in $R.IvNew.Arr) { if ($v -ge $R.TtlLo -and $v -le $R.TtlHi) { $hit++ } }
+        $R.TtlShare = $hit / [double]$R.IvNew.N
+        $R.TtlMatch = ($R.IvNew.N -ge 10 -and $R.IvNew.P50 -ge $R.TtlLo -and $R.IvNew.P50 -le $R.TtlHi)
+    }
+    $R.IvNew.Arr = $null; $R.IvSlow.Arr = $null
+    # ---- API 別: 遅延の件数・割合、遅延と通常の平均の差（増分）の内訳（接続・処理待ち・受信）、新規接続の割合、スパイク中・外の遅延の割合
+    $wN = 0.0; $wE = 0.0; $wC = 0.0; $wW = 0.0; $wR = 0.0
+    for ($k = 0; $k -lt $L; $k++) {
+        $nk = [double]$D.LN[$k]
+        if ($nk -le 0) { continue }
+        $sk = [double]$z.LabSlow[$k]
+        $row = @{ Ix = $k; N = [long]$nk; Thr = $z.Thr[$k]; Slow = [long]$sk; SlowRate = $sk / $nk; SlowAvg = $null; NormAvg = $null; Inc = $null; IncCn = $null; IncWait = $null; IncRecv = $null
+            NewSlow = $null; NewAll = $D.LCnPos[$k] / $nk; SpN = [long]$labSpN[$k]; SpSlow = [long]$labSpSlow[$k]; SpRate = $null; OutRate = $null; Part = $null }
+        if ($sk -gt 0) { $row.NewSlow = $z.LabSlowNew[$k] / $sk; $row.SlowAvg = $z.LabSlowEl[$k] / $sk }
+        $nn0 = $nk - $sk
+        if ($nn0 -gt 0) { $row.NormAvg = ($D.LSum[$k] - $z.LabSlowEl[$k]) / $nn0 }
+        if ($sk -gt 0 -and $nn0 -gt 0) {
+            $mSlowCn = $z.LabSlowCn[$k] / $sk; $mSlowLt = $z.LabSlowLt[$k] / $sk; $mSlowEl = [double]$row.SlowAvg
+            $mNormCn = ($D.LCn[$k] - $z.LabSlowCn[$k]) / $nn0; $mNormLt = ($D.LLt[$k] - $z.LabSlowLt[$k]) / $nn0; $mNormEl = [double]$row.NormAvg
+            $row.Inc = $mSlowEl - $mNormEl
+            $row.IncCn = $mSlowCn - $mNormCn
+            $row.IncWait = ($mSlowLt - $mSlowCn) - ($mNormLt - $mNormCn)
+            $row.IncRecv = ($mSlowEl - $mSlowLt) - ($mNormEl - $mNormLt)
+            $wN += $sk; $wE += $row.Inc * $sk; $wC += $row.IncCn * $sk; $wW += $row.IncWait * $sk; $wR += $row.IncRecv * $sk
+        }
+        if ($z.SecLab) {
+            if ($row.SpN -gt 0) { $row.SpRate = $row.SpSlow / [double]$row.SpN }
+            $outN = $nk - $row.SpN
+            if ($outN -gt 0) { $row.OutRate = ($sk - $row.SpSlow) / $outN }
+            # スパイクで遅延した API: スパイク中の件数が 5 件以上で、スパイク中の遅延の割合が 10% 以上かつスパイク外の 3 倍以上
+            if ($nEv -gt 0 -and $row.SpN -ge 5) { $row.Part = ($null -ne $row.SpRate -and $row.SpRate -ge 0.1 -and ($null -eq $row.OutRate -or $row.SpRate -ge 3 * $row.OutRate)) }
+        }
+        $R.Labels.Add($row)
+    }
+    $R.Inc = $null; $R.IncCn = $null; $R.IncWait = $null; $R.IncRecv = $null
+    if ($wN -gt 0) { $R.Inc = $wE / $wN; $R.IncCn = $wC / $wN; $R.IncWait = $wW / $wN; $R.IncRecv = $wR / $wN }
+    # 遅延の主な内訳: 増分（遅延と通常の平均の差）のうち最も大きいもの（Latency 列が無い JTL は判断しない。Connect 列が無い場合、処理待ちは接続を含む）
+    $R.Cause = ''
+    if ($null -ne $R.Inc -and $R.Inc -gt 0 -and $R.HasLatency) {
+        $cConn = $(if ($R.HasConnect) { [double]$R.IncCn } else { 0.0 })
+        $cWait = [double]$R.IncWait
+        $cRecv = [double]$R.IncRecv
+        if ($cConn -ge $cWait -and $cConn -ge $cRecv) { $R.Cause = 'connect' } elseif ($cWait -ge $cRecv) { $R.Cause = 'wait' } else { $R.Cause = 'recv' }
+    }
+    # 新規接続の遅延: 遅延サンプルの半数以上が新規接続で、全体の新規接続の割合の 2 倍以上
+    $R.ConnSlow = ($R.HasConnect -and $slowTot -ge 20 -and $null -ne $R.NewSlow -and $R.NewSlow -ge 0.5 -and $R.NewSlow -ge 2 * $R.NewAll)
+    # ---- 集計グループ別（perf 構成の CONTAINER。2 つ以上ある場合）
+    $grp = [ordered]@{}
+    foreach ($row in $R.Labels) {
+        $g0 = [string]$D.LInfo[$row.Ix].Cont
+        if (-not $g0 -or $g0 -eq '-') { continue }
+        if (-not $grp.Contains($g0)) { $grp[$g0] = @{ Name = $g0; N = 0L; Slow = 0L; SpN = 0L; SpSlow = 0L; Labels = (New-Object System.Collections.Generic.List[string]); SpRate = $null; OutRate = $null; Part = $null } }
+        $gr = $grp[$g0]
+        $gr.N += $row.N; $gr.Slow += $row.Slow; $gr.SpN += $row.SpN; $gr.SpSlow += $row.SpSlow
+        $gr.Labels.Add([string]$D.Labels[$row.Ix])
+    }
+    if ($grp.Count -ge 2 -and $z.SecLab) {
+        # 集計グループの名前の順（JTL の行の順に左右されない）
+        foreach ($gr in @($grp.Values | Sort-Object -Property @{ Expression = { [string]$_.Name } })) {
+            if ($gr.SpN -gt 0) { $gr.SpRate = $gr.SpSlow / [double]$gr.SpN }
+            $outN = $gr.N - $gr.SpN
+            if ($outN -gt 0) { $gr.OutRate = ($gr.Slow - $gr.SpSlow) / [double]$outN }
+            if ($nEv -gt 0 -and $gr.SpN -ge 5) { $gr.Part = ($null -ne $gr.SpRate -and $gr.SpRate -ge 0.1 -and ($null -eq $gr.OutRate -or $gr.SpRate -ge 3 * $gr.OutRate)) }
+            $R.Groups.Add($gr)
+        }
+    }
+    # ---- 1 秒ごとの推移を示す 10 分間（スパイクの山が最も多く入る 10 分間。全体が 10 分以内なら全体）
+    $win = 600
+    if ($nEv -gt 0) {
+        if ($nSec -le $win) { $R.Window = @(0, ($nSec - 1)) }
+        else {
+            $bestCnt = -1; $bestStart = 0; $j = 0
+            for ($k = 0; $k -lt $nEv; $k++) {
+                $st0 = [Math]::Max(0, $R.Events[$k].Peak - 30)
+                if ($j -lt $k) { $j = $k }
+                while ($j -lt $nEv -and $R.Events[$j].Peak -lt $st0 + $win) { $j++ }
+                if (($j - $k) -gt $bestCnt) { $bestCnt = $j - $k; $bestStart = $st0 }
+            }
+            $st0 = [Math]::Min($bestStart, $nSec - $win)
+            $R.Window = @($st0, ($st0 + $win - 1))
+        }
+    }
+    return $R
 }
 
 # ============================================================================= 分析: perf 構成の集計 CSV
@@ -2569,6 +3176,38 @@ function Get-Findings($A, $D, $ctx) {
             }
             if (-not $ctx.IsPerf -and $null -ne $r.TpsRatio -and $r.TpsRatio -lt 0.8) {
                 Add-Finding $A '注意' '安定性' $r.Name ('スループットが前半 ' + (Tps $r.TpsFirst) + ' → 後半 ' + (Tps $r.TpsLast) + '（' + (SgnPc (($r.TpsRatio - 1) * 100)) + '）に低下しています。') '同じスレッド数でスループットが下がる場合は、応答時間の増加（サーバの処理能力の低下）が原因です。時系列シートで変化した時刻を確認してください。'
+            }
+        }
+        # ---- 周期・スパイク（1 秒単位の遅延の集中。R28: スパイク・周期 / R29: 新規接続の遅延 / R30: JMeter 側の一時停止の兆候）
+        $spk = $A.Spike
+        if ($spk -and $spk.Available) {
+            $nEv = $spk.Events.Count
+            if ($nEv -ge 3) {
+                $txt = 'スパイク（遅延の集中）が ' + (N0 $nEv) + ' 回'
+                if ($null -ne $spk.Period) { $txt += '、' + (Get-SpikePeriodText $spk) + 'の周期で' }
+                $txt += '発生しています（遅延サンプル ' + (N0 $spk.SlowTotal) + ' 件の ' + (Pc $spk.SpikeShare 0) + ' がスパイク中'
+                if ($spk.PhaseShare -ge 0.6) { $txt += '・毎分 ' + (Sec2 $spk.PhaseSec) + ' 秒前後' }
+                $txt += '。スパイク中の遅延サンプルの平均 ' + (Ms $spk.SpikeSlowAvg) + '・最大 ' + (Ms $spk.SpikeMax)
+                $cn0 = Get-SpikeCauseName $spk
+                if ($cn0) { $txt += '・主な内訳は' + $cn0 }
+                $txt += '）。'
+                if ($spk.StallSuspect) { $act = 'スパイク中にリクエストの開始が止まっているため、まず JMeter（負荷をかける側）の一時停止（GC の停止・CPU 不足）を確認してください（JMeter の GC ログ: 環境変数 JVM_ARGS に -Xlog:gc*:file=gc.log:time,uptime を指定）。' }
+                elseif ($spk.Cause -eq 'connect') { $act = 'スパイク中の遅延の大半が接続の確立（Connect）です。JMeter の接続の作り直し（httpclient4.time_to_live）・TLS・名前解決・ロードバランサの接続処理を確認し、-Jhttpclient4.time_to_live で値を変えて再現するかを確かめてください。' }
+                elseif ($spk.Cause -eq 'wait') { $act = '遅延はサーバの処理待ちです。周期・スパイク分析シートの時刻（毎分の何秒目か・スパイクの一覧）と同じ時刻の、サーバ側の定期処理（AP サーバの GC の停止・コネクションプールの検査やアイドル接続の整理・接続の取得待ち・DB のイベントやロック待ち・オートスケール・監視の収集）を、ログ・メトリクスで確認してください。' }
+                elseif ($spk.Cause -eq 'recv') { $act = '応答の受信の途中で遅れています。応答の大きさ・帯域・サーバが送信の途中で止まっていないかを確認してください。' }
+                else { $act = '周期・スパイク分析シートの時刻と同じ時刻の、サーバ側のログ・メトリクスを確認してください。' }
+                Add-Finding $A '注意' 'スパイク・周期' '全体' $txt $act
+            }
+            if ($spk.ConnSlow) {
+                $txt = '遅延サンプルの ' + (Pc $spk.NewSlow 0) + ' が新規接続（Connect > 0）です（全体の新規接続は ' + (Pc $spk.NewAll 1) + '）'
+                if ($spk.HasTh -and $spk.IvNew.N -ge 10) { $txt += '。スレッドごとの再接続の間隔は中央値 ' + (N1 ($spk.IvNew.P50 / 1000.0)) + ' 秒（httpclient4.time_to_live = ' + (N0 $spk.Ttl) + ' ms）' }
+                $txt += '。'
+                $act = '新規接続のリクエストが遅くなっています。接続の確立が遅い原因（TLS のハンドシェイク・名前解決・ロードバランサ・送信元のポート）を確認してください。'
+                if ($spk.TtlMatch) { $act += '再接続の間隔が httpclient4.time_to_live と一致するため、JMeter の設定による定期的な接続の作り直しで起きています（-Jhttpclient4.time_to_live で値を変えると、遅延の間隔も変わるかを確認）。' }
+                Add-Finding $A '注意' '接続' '全体' $txt $act
+            }
+            if ($spk.StallSuspect) {
+                Add-Finding $A '注意' '実行環境' 'JMeter' ('スパイク ' + (N0 $nEv) + ' 回のうち ' + (N0 $spk.StallEvents) + ' 回で、リクエストの開始が止まっています（開始の最大の空白: スパイク中の中央値 ' + (N0 $spk.GapSpike) + ' ms・通常の 1 秒間 ' + (N0 $spk.GapBase) + ' ms）。') 'JMeter（負荷をかける側）の一時停止（GC の停止・CPU 不足・仮想マシンの一時停止）の可能性があります。JMeter の GC ログ（環境変数 JVM_ARGS に -Xlog:gc*:file=gc.log:time,uptime を指定）と CPU・メモリを確認し、応答時間が負荷をかける側の停止を含んでいないか確かめてください。'
             }
         }
         # ---- 接続・Apdex・件数
@@ -2982,6 +3621,18 @@ function Get-Points($Rep) {
         $pts.Add($r.Name + 'の前半と後半で、平均応答時間は ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc (($r.RtRatio - 1) * 100)) + '）、スループットは ' + (Tps $r.TpsFirst) + ' → ' + (Tps $r.TpsLast) + ' でした。' + $extra)
         if ($A.Thirds.Count -gt 3) { break }
     }
+    # 周期・スパイク（1 秒単位の遅延の集中）: 3 回以上ある場合だけ
+    $spk = $A.Spike
+    if ($spk -and $spk.Available -and $spk.Events.Count -ge 3) {
+        $t0 = 'スパイク（応答時間の遅いリクエストが 1 秒間に集中した時間）を ' + (N0 $spk.Events.Count) + ' 回検出しました'
+        $par = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $spk.Period) { $par.Add((Get-SpikePeriodText $spk) + 'の周期') }
+        if ($spk.PhaseShare -ge 0.6) { $par.Add('毎分 ' + (Sec2 $spk.PhaseSec) + ' 秒前後') }
+        $cn0 = Get-SpikeCauseName $spk
+        if ($cn0) { $par.Add('遅延の主な内訳: ' + $cn0) }
+        if ($par.Count -gt 0) { $t0 += '（' + ($par -join '・') + '）' }
+        $pts.Add($t0 + '。原因の手掛かりは周期・スパイク分析シートを参照してください。')
+    }
     $pts.Add('Apdex（満足 ' + $D.ApdexT + ' ms 以下・許容 ' + $D.ApdexF + ' ms 以下）は ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + (Get-ApdexRating $T.Apdex) + '）です。')
     if ($Rep.IsPerf) {
         $ev = @($Rep.PerfRows | Where-Object { $_.Phase -eq 'EVAL' -and $_.RowType -eq 'API' })
@@ -3361,6 +4012,12 @@ function Build-TimeSeries($book, $Rep) {
         }
         $desc += '「区間」の列は、S + ステージ（負荷倍率の段階）の番号と、区間の種類（' + ($kinds -join ' / ') + '）です。'
     }
+    # 集計の間隔が長いと、短いスパイクは各区間の平均に埋もれる（1 秒単位の分析は別のシート）
+    if (-not $A.Empty) {
+        $desc += '1 秒単位の遅延の集中（スパイク）・周期は「周期・スパイク分析」シートで確認できます'
+        if ($A.BucketSec -ge 30) { $desc += '（この ' + $A.BucketSec + ' 秒の間隔では、1 分程度の周期で起きる短いスパイクは平均に埋もれます）' }
+        $desc += '。'
+    }
     $shTitle = '時系列（スループット・応答時間・エラー・' + $fourth + 'の推移）'
     $r = Sheet-Header $sh $shTitle $Rep.TitleLine $desc $last '推移のグラフ'
     $widths = New-Object System.Collections.Generic.List[double]
@@ -3454,6 +4111,423 @@ function Build-TimeSeries($book, $Rep) {
             $i++
         }
         if ($labels.Count -gt $max) { SetM $sh ($lr + 1) $c0 ($lr + 1) ($c0 + $max) ('※ API が多いため先頭の ' + $max + ' 件だけを表示しています。') 'note' }
+    }
+}
+
+# ============================================================================= レポート: 周期・スパイク分析
+# 遅延の主な内訳の表示名（Get-SpikeAnalysis の Cause）
+function Get-SpikeCauseName($SP) {
+    switch ($SP.Cause) {
+        'connect' { return '接続の確立（Connect）' }
+        'wait' { if ($SP.HasConnect) { return 'サーバの処理待ち（最初の 1 バイトまで）' } else { return 'サーバの処理待ち（接続の確立を含む）' } }
+        'recv' { return '応答の受信' }
+    }
+    return ''
+}
+# スパイクの周期の表示（周期が無い場合は ''）
+function Get-SpikePeriodText($SP) {
+    if ($null -eq $SP.Period) { return '' }
+    return ('約 ' + (N1 $SP.Period) + ' 秒')
+}
+# 秒（0～59）→「17 秒」のような 2 桁の表示
+function Sec2([int]$s) { return $s.ToString('00', $script:Inv) }
+# スパイクの周期が httpclient4.time_to_live に近いか（JMeter の再接続の間隔: time_to_live ～ time_to_live + 送信の間隔）
+function Test-SpikeNearTtl($SP) {
+    if ($null -eq $SP.Period -or $SP.Ttl -le 0) { return $false }
+    $p = $SP.Period * 1000.0
+    return ($p -ge $SP.Ttl * 0.95 -and $p -le $SP.Ttl * 1.25 + 5000)
+}
+# 周期・スパイク分析の「判定のまとめ」（項目名・値・警告色にするか）と「所見」（文）を作る
+function Get-SpikeSummary($Rep) {
+    $A = $Rep.A; $D = $Rep.D; $SP = $A.Spike
+    $kv = New-Object System.Collections.Generic.List[object]
+    $notes = New-Object System.Collections.Generic.List[string]
+    $nEv = $SP.Events.Count
+    $slow = [long]$SP.SlowTotal
+    # ---- 遅延サンプルの基準・件数
+    if ($SP.Fixed) {
+        $kv.Add(@('遅延サンプルの基準', ('応答時間が ' + (N0 $SP.SlowMs) + ' ms 以上（-SlowThreshold で指定）'), $false))
+        $defShort = '応答時間が ' + (N0 $SP.SlowMs) + ' ms 以上のリクエスト'
+    } else {
+        $kv.Add(@('遅延サンプルの基準', 'API ごとに、応答時間が中央値の 2 倍以上 かつ 中央値 + 200 ms 以上（各 API の基準は「API 別の遅延サンプル」の表。-SlowThreshold で ms を指定可）', $false))
+        $defShort = 'API ごとに中央値の 2 倍以上かつ中央値 + 200 ms 以上のリクエスト'
+    }
+    $sv = (N0 $slow) + ' 件（全体の ' + (Pc $SP.SlowRatio) + '）'
+    if ($slow -gt 0) { $sv += '・平均 ' + (Ms $SP.SlowAvg) }
+    $kv.Add(@('遅延サンプル', $sv, $false))
+    $notes.Add('遅延サンプル（' + $defShort + '）は ' + (N0 $slow) + ' 件（全体の ' + (Pc $SP.SlowRatio) + '）でした。')
+    # ---- スパイク・周期・時刻
+    if ($nEv -eq 0) {
+        $kv.Add(@('スパイク', 'なし（遅延サンプルが 1 秒間に集中した時間はありません）', $false))
+        if ($slow -gt 0) { $notes.Add('スパイク（遅延サンプルが 1 秒間に集中した時間）はありませんでした。遅延サンプルは時間的に分散しており、一定の間隔で全体が遅くなる現象は見られません。') }
+        else { $notes.Add('遅延サンプルが無いため、スパイクはありません。') }
+    } else {
+        $kv.Add(@('スパイク', ((N0 $nEv) + ' 回（合計 ' + (N0 $SP.SpikeSeconds) + ' 秒。遅延サンプルの ' + (Pc $SP.SpikeShare 1) + ' がスパイク中。スパイク中の遅延サンプルの平均 ' + (Ms $SP.SpikeSlowAvg) + '・最大 ' + (Ms $SP.SpikeMax) + '）'), ($nEv -ge 3)))
+        $t0 = 'スパイクを ' + (N0 $nEv) + ' 回検出しました（合計 ' + (N0 $SP.SpikeSeconds) + ' 秒・遅延サンプルの ' + (Pc $SP.SpikeShare 1) + ' がスパイク中。スパイク中の遅延サンプルの平均 ' + (Ms $SP.SpikeSlowAvg) + '・最大 ' + (Ms $SP.SpikeMax) + '）。'
+        if ($null -ne $SP.Period) { $t0 += 'スパイクの間隔は' + (Get-SpikePeriodText $SP) + 'の周期です（間隔 ' + (N0 ($nEv - 1)) + ' 回のうち ' + (N0 $SP.PeriodMatched) + ' 回が周期の 1～4 倍に一致）。' }
+        elseif ($nEv -ge 3) { $t0 += 'スパイクの間隔に明確な周期はありません（間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒）。' }
+        if ($nEv -ge 3 -and $SP.PhaseShare -ge 0.6) {
+            $t0 += 'スパイクは毎分 ' + (Sec2 $SP.PhaseSec) + ' 秒前後に起きており（' + (N0 $nEv) + ' 回中 ' + (N0 $SP.PhaseCount) + ' 回）、時刻に同期した定期処理の可能性があります。同じ時刻（毎分 ' + (Sec2 $SP.PhaseSec) + ' 秒前後）に動くサーバ側の処理と突き合わせてください。'
+        }
+        $notes.Add($t0)
+    }
+    if ($nEv -lt 3) {
+        $kv.Add(@('スパイクの周期', '－（スパイクが 3 回未満のため判断しません）', $false))
+        $kv.Add(@('スパイクの時刻（毎分の何秒目か）', '－（スパイクが 3 回未満のため判断しません）', $false))
+    } else {
+        if ($null -ne $SP.Period) {
+            $kv.Add(@('スパイクの周期', ((Get-SpikePeriodText $SP) + '（間隔 ' + (N0 ($nEv - 1)) + ' 回のうち ' + (N0 $SP.PeriodMatched) + ' 回が周期の 1～4 倍に一致。間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒）'), $true))
+        } else {
+            $pv = '明確な周期はありません（間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒'
+            if ($null -ne $SP.PeriodShare) { $pv += '。最も当てはまる周期でも間隔の ' + (Pc $SP.PeriodShare 0) + ' の一致' }
+            $kv.Add(@('スパイクの周期', ($pv + '）'), $false))
+        }
+        if ($SP.PhaseShare -ge 0.6) { $kv.Add(@('スパイクの時刻（毎分の何秒目か）', ('毎分 ' + (Sec2 $SP.PhaseSec) + ' 秒前後（±1 秒）に集中（' + (N0 $nEv) + ' 回中 ' + (N0 $SP.PhaseCount) + ' 回）'), $true)) }
+        else { $kv.Add(@('スパイクの時刻（毎分の何秒目か）', ('特定の秒には集中していません（最も多い ' + (Sec2 $SP.PhaseSec) + ' 秒前後でも ' + (N0 $nEv) + ' 回中 ' + (N0 $SP.PhaseCount) + ' 回）'), $false)) }
+    }
+    # ---- 遅延の内訳（遅延サンプルと、同じ API の通常のリクエストの平均の差）
+    if ($null -eq $SP.Inc) {
+        $kv.Add(@('遅延の主な内訳（増分）', '－（遅延サンプル、または通常のリクエストがありません）', $false))
+    } elseif (-not $SP.HasLatency) {
+        $kv.Add(@('遅延の主な内訳（増分）', ('JTL に Latency 列が無いため、内訳は分かりません（遅延と通常の平均の差 ' + (Ms $SP.Inc) + '）'), $false))
+        $notes.Add('JTL に Latency 列が無いため、遅延の内訳（接続・処理待ち・受信）は分かりません（遅延サンプルは同じ API の通常のリクエストより平均 ' + (Ms $SP.Inc) + ' 長い）。')
+    } else {
+        $inc = [double]$SP.Inc
+        # 内訳の表示: ±0.05 ms 未満は 0（丸めの誤差で -0.0 と表示しない）。主な内訳の割合は、正の増分の合計に対する割合
+        $msC = { param($v) $dv = [double]$v; if ([Math]::Abs($dv) -lt 0.05) { $dv = 0.0 }; return (Ms $dv) }
+        $cPos = 0.0
+        if ($SP.HasConnect) { $cPos = [Math]::Max(0.0, [double]$SP.IncCn) }
+        $wPos = [Math]::Max(0.0, [double]$SP.IncWait); $rPos = [Math]::Max(0.0, [double]$SP.IncRecv)
+        $tot = $cPos + $wPos + $rPos
+        $dom = $(switch ($SP.Cause) { 'connect' { $cPos } 'wait' { $wPos } 'recv' { $rPos } default { 0.0 } })
+        $parts = ''
+        if ($SP.HasConnect) { $parts = '接続 ' + (& $msC $SP.IncCn) + ' ＋ ' }
+        $parts += '処理待ち ' + (& $msC $SP.IncWait) + ' ＋ 受信 ' + (& $msC $SP.IncRecv)
+        $kvv = Get-SpikeCauseName $SP
+        if ($tot -gt 0) { $kvv += '（増分の ' + (Pc ($dom / $tot) 0) + '。遅延と通常の平均の差 ' + (Ms $inc) + ' = ' + $parts + '）' } else { $kvv += '（遅延と通常の平均の差 ' + (Ms $inc) + ' = ' + $parts + '）' }
+        $kv.Add(@('遅延の主な内訳（増分）', $kvv, $false))
+        $t1 = '遅延サンプルの応答時間は、同じ API の通常のリクエストより平均 ' + (Ms $inc) + ' 長く、その内訳は '
+        if ($SP.HasConnect) { $t1 += '接続 ' + (& $msC $SP.IncCn) + '・' }
+        $t1 += '処理待ち ' + (& $msC $SP.IncWait) + '・受信 ' + (& $msC $SP.IncRecv) + ' です。'
+        switch ($SP.Cause) {
+            'wait' { $t1 += '遅延の大半はサーバの処理待ち（送信してから最初の 1 バイトを受け取るまで）で、JMeter の接続の確立や受信によるものではありません。AP サーバ・DB など、サーバ側の処理が一時的に止まっている・待たされている可能性があります。' }
+            'connect' { $t1 += '遅延の大半は接続の確立（Connect: TCP・TLS のハンドシェイク・名前解決）です。' }
+            'recv' { $t1 += '遅延の大半は応答の受信（最初の 1 バイトの後）です。応答の大きさ・帯域・サーバが送信の途中で止まっていないかを確認してください。' }
+        }
+        if (-not $SP.HasConnect) { $t1 += '（JTL に Connect 列が無いため、処理待ちは接続の確立を含みます）' }
+        $notes.Add($t1)
+    }
+    # ---- 新規接続・再接続の間隔（JMeter の httpclient4.time_to_live）
+    $ttlText = $(if ($SP.Ttl -gt 0) { 'httpclient4.time_to_live = ' + (N0 $SP.Ttl) + ' ms（' + $SP.TtlSrc + '）' } else { 'httpclient4.time_to_live = 0（無期限）' })
+    if (-not $SP.HasConnect) {
+        $kv.Add(@('新規接続と遅延', 'JTL に Connect 列が無いため、分かりません', $false))
+    } elseif ($slow -eq 0) {
+        $kv.Add(@('新規接続と遅延', ('－（遅延サンプルがありません。全体の新規接続の割合 ' + (Pc $SP.NewAll 1) + '）'), $false))
+    } else {
+        $nv = '遅延サンプルの ' + (Pc $SP.NewSlow 1) + ' が新規接続（全体では ' + (Pc $SP.NewAll 1) + '）'
+        if ($SP.ConnSlow) { $nv += '。新規接続のリクエストが遅延しやすい状態です' } else { $nv += '。新規接続と遅延の関係はありません' }
+        $kv.Add(@('新規接続と遅延', $nv, [bool]$SP.ConnSlow))
+    }
+    if (-not $SP.HasTh) {
+        $kv.Add(@('スレッドごとの再接続の間隔', 'JTL にスレッド名の列が無いため、分かりません', $false))
+    } elseif ($SP.IvNew.N -eq 0) {
+        $kv.Add(@('スレッドごとの再接続の間隔', ('再接続はありません（新規接続はスレッドごとに 1 回以下）／ ' + $ttlText), $false))
+    } else {
+        $rv = '中央値 ' + (N1 ($SP.IvNew.P50 / 1000.0)) + ' 秒（10%: ' + (N1 ($SP.IvNew.P10 / 1000.0)) + ' 秒・90%: ' + (N1 ($SP.IvNew.P90 / 1000.0)) + ' 秒。' + (N0 $SP.IvNew.N) + ' 回）／ ' + $ttlText
+        if ($SP.Ttl -gt 0) { if ($SP.TtlMatch) { $rv += ' と一致' } else { $rv += ' とは一致しません' } }
+        $kv.Add(@('スレッドごとの再接続の間隔', $rv, $false))
+    }
+    if ($SP.HasConnect -and $slow -gt 0) {
+        $t2 = '遅延サンプルのうち新規接続（Connect > 0）は ' + (Pc $SP.NewSlow 1) + '（全体では ' + (Pc $SP.NewAll 1) + '）'
+        if ($SP.ConnSlow) { $t2 += 'で、新規接続のリクエストが遅延しやすい状態です。' } else { $t2 += 'で、新規接続と遅延に関係はありません。' }
+        if ($SP.HasTh -and $SP.IvNew.N -ge 10 -and $SP.Ttl -gt 0) {
+            $t2 += 'スレッドごとの再接続の間隔は中央値 ' + (N1 ($SP.IvNew.P50 / 1000.0)) + ' 秒で、httpclient4.time_to_live（' + (N0 $SP.Ttl) + ' ms）'
+            if ($SP.TtlMatch) { $t2 += 'による接続の作り直しと一致します。' } else { $t2 += 'とは一致しません。' }
+            if ($SP.ConnSlow -and $SP.TtlMatch) {
+                $t2 += 'time_to_live による定期的な再接続（スレッドごとに約 ' + (N0 ($SP.Ttl / 1000.0)) + ' 秒ごと）の接続の確立が遅いことが、遅延の原因の可能性があります。-Jhttpclient4.time_to_live で値を変えて、遅延の間隔が変わるかを確認してください。'
+            } elseif (-not $SP.ConnSlow -and (Test-SpikeNearTtl $SP)) {
+                $t2 += 'スパイクの周期（' + (Get-SpikePeriodText $SP) + '）は time_to_live に近いですが、遅延サンプルは新規接続に偏っていないため、JMeter の再接続はスパイクの原因ではありません（再接続の時刻はスレッドごとに異なり、スパイク中の遅延は接続の確立ではなく処理待ちなどで起きています）。'
+            }
+        }
+        $notes.Add($t2)
+    }
+    # ---- JMeter（負荷をかける側）の一時停止の兆候（リクエストの開始の空白）
+    if ($nEv -eq 0) {
+        $kv.Add(@('JMeter 側の一時停止の兆候', '－（スパイクが無いため判断しません）', $false))
+    } elseif ($null -ne $SP.Util -and $SP.Util -gt 0.5) {
+        $kv.Add(@('JMeter 側の一時停止の兆候', ('判断できません（スレッドの使用率 ' + (Pc $SP.Util 0) + '。多くのスレッドが応答を待っているため、開始の空白はサーバの遅延でも起きます）'), $false))
+        $notes.Add('スレッドの多くが応答を待っているため（スレッドの使用率 ' + (Pc $SP.Util 0) + '）、リクエストの開始の空白からは JMeter 側の一時停止を判断できません。')
+    } elseif ($SP.StallSuspect) {
+        $kv.Add(@('JMeter 側の一時停止の兆候', ('あり（スパイク ' + (N0 $nEv) + ' 回中 ' + (N0 $SP.StallEvents) + ' 回でリクエストの開始が止まっています。開始の最大の空白: スパイク中の中央値 ' + (N0 $SP.GapSpike) + ' ms・通常 ' + (N0 $SP.GapBase) + ' ms）'), $true))
+        $notes.Add('スパイク ' + (N0 $nEv) + ' 回中 ' + (N0 $SP.StallEvents) + ' 回で、リクエストの開始が止まっています（開始の最大の空白: スパイク中の中央値 ' + (N0 $SP.GapSpike) + ' ms・通常の 1 秒間 ' + (N0 $SP.GapBase) + ' ms）。JMeter（負荷をかける側）の一時停止（GC の停止・CPU 不足・仮想マシンの一時停止）の可能性があります。JMeter の GC ログ（環境変数 JVM_ARGS に -Xlog:gc*:file=gc.log:time,uptime を指定）と、負荷をかけるマシンの CPU を確認してください。')
+    } else {
+        $gv = 'なし（開始の最大の空白: スパイク中の中央値 ' + (N0 $SP.GapSpike) + ' ms・通常 ' + (N0 $SP.GapBase) + ' ms'
+        if ($SP.StallEvents -gt 0) { $gv += '。開始が止まったスパイク ' + (N0 $SP.StallEvents) + ' 回' }
+        $kv.Add(@('JMeter 側の一時停止の兆候', ($gv + '）'), $false))
+        $notes.Add('スパイク中もリクエストの開始は止まっておらず（開始の最大の空白: スパイク中の中央値 ' + (N0 $SP.GapSpike) + ' ms・通常の 1 秒間 ' + (N0 $SP.GapBase) + ' ms）、JMeter（負荷をかける側）の GC などによる一時停止の兆候はありません。')
+    }
+    # ---- スパイクで遅延した集計グループ・API
+    if ($nEv -gt 0) {
+        if ($SP.Groups.Count -ge 2) {
+            $part = @($SP.Groups | Where-Object { $_.Part -eq $true } | ForEach-Object { $_.Name })
+            $non = @($SP.Groups | Where-Object { $_.Part -eq $false } | ForEach-Object { $_.Name })
+            if ($part.Count -gt 0 -and $non.Count -gt 0) {
+                $notes.Add('スパイクは集計グループ ' + ($part -join '・') + ' の API で起きており、' + ($non -join '・') + ' の API では起きていません。JMeter や共通の経路（ネットワークなど）の問題であれば、すべてのグループが同時に遅くなるため、' + ($part -join '・') + ' 側（接続先のサーバ・DB など）の処理が原因の可能性が高いです。')
+            } elseif ($part.Count -gt 0) {
+                $notes.Add('スパイクは、すべての集計グループ（' + ($part -join '・') + '）の API で同時に起きています。JMeter（負荷をかける側）・ネットワーク・共通の基盤（ロードバランサ・認証・共通の DB など）を確認してください。')
+            }
+        } else {
+            $partL = @($SP.Labels | Where-Object { $_.Part -eq $true })
+            $nonL = @($SP.Labels | Where-Object { $_.Part -eq $false })
+            if ($partL.Count -gt 0) {
+                $t3 = 'スパイクで遅延した API: ' + ((@($partL | Select-Object -First 5 | ForEach-Object { $D.Labels[$_.Ix] + '（スパイク中の遅延の割合 ' + (Pc $_.SpRate 0) + '）' })) -join '、')
+                if ($partL.Count -gt 5) { $t3 += ' ほか ' + ($partL.Count - 5) + ' API' }
+                $t3 += '。'
+                if ($nonL.Count -gt 0) {
+                    $t3 += 'スパイク中も遅延していない API: ' + ((@($nonL | Select-Object -First 5 | ForEach-Object { $D.Labels[$_.Ix] })) -join '、')
+                    if ($nonL.Count -gt 5) { $t3 += ' ほか ' + ($nonL.Count - 5) + ' API' }
+                    $t3 += '（遅延した API に共通の接続先・処理を確認してください）。'
+                }
+                $notes.Add($t3)
+            }
+        }
+    }
+    # ---- 集計の粒度による見え方（summariser・HTML レポート・1 分ごとの監視）
+    if ($nEv -ge 3) {
+        $t4 = ''
+        if ($null -ne $SP.SummSlotShare -and $SP.SummSlotShare -ge 0.8) {
+            $a0 = $SP.SummSlot * $SP.SummInt
+            $t4 += 'summariser（' + $SP.SummInt + ' 秒ごと・時刻の区切りに合わせて出力）の行では、スパイクを含む毎分 ' + (Sec2 $a0) + '～' + (Sec2 ($a0 + $SP.SummInt)) + ' 秒の行だけ最大(ms)・平均(ms) が大きくなり、一定の間隔で悪化して見えます。summariser は集計して表示するだけで、遅延の原因ではありません。'
+        }
+        $t4 += 'JMeter の HTML レポートの時系列グラフ（jmeter.reportgenerator.overall_granularity = ' + (N0 $SP.Gran) + ' ms・' + $SP.GranSrc + '）や監視の 1 分ごとの集計では、短いスパイクは各区間の平均に均されて見えにくくなります（このシートは 1 秒単位で集計しています）。'
+        $notes.Add($t4)
+    }
+    return @{ Kv = $kv; Notes = $notes }
+}
+# 「周期・スパイク分析」シート（遅延サンプルの集中（スパイク）・周期・時刻・原因の手掛かり）を作る
+function Build-SpikeSheet($book, $Rep) {
+    $sh = New-Sheet $book '周期・スパイク分析'
+    $A = $Rep.A; $D = $Rep.D; $SP = $A.Spike
+    $last = 18
+    $desc = '応答時間の遅いリクエスト（遅延サンプル）が短い時間に集中する「スパイク」を 1 秒単位で検出し、その周期（間隔・毎分の何秒目か）と、遅延の内訳（接続・処理待ち・受信）・新規接続との関係・JMeter（負荷をかける側）の一時停止の兆候から、原因を切り分ける手掛かりを示します。'
+    if (-not $A.Empty) { $desc += '時系列シート（' + $A.BucketSec + ' 秒ごと）・JMeter の HTML レポート・監視の 1 分ごとの集計では平均に埋もれる、短い遅延の繰り返しを確認できます。' }
+    $r = Sheet-Header $sh '周期・スパイク分析（1 秒単位の遅延の集中・周期・原因の切り分け）' $Rep.TitleLine $desc $last
+    SetWs $sh 2 @(10, 26, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 10, 30)
+    if ($A.Empty) { [void](Note $sh $r 'データがありません。' $last); Add-Toc $sh 'リクエストの記録が無いため、データはありません'; return }
+    if (-not $SP -or -not $SP.Available) {
+        $why = '1 秒単位の分析は行っていません。'
+        if ($SP -and $SP.Reason) { $why = $SP.Reason + '。' }
+        [void](Note $sh $r $why $last)
+        Add-Toc $sh '1 秒単位の分析なし（期間が 7 日を超えるため）'
+        return
+    }
+    $SUM = Get-SpikeSummary $Rep
+    $nEv = $SP.Events.Count
+    $lat = [bool]$D.Has.Latency; $con = [bool]$D.Has.Connect
+    $isMulti = ((FromEpoch $A.Total.First).Date -ne (FromEpoch $A.MaxStart).Date)
+    # ---- 判定のまとめ
+    $r = H2 $sh $r '判定のまとめ' $last
+    Add-Toc $sh '判定のまとめ（遅延サンプル・スパイク・周期・時刻・遅延の内訳・新規接続・JMeter 側の一時停止の兆候）と所見'
+    foreach ($kv in $SUM.Kv) {
+        $vst = 'kvv'
+        if ($kv[2]) { $vst = 'kvv.w' }
+        KV $sh $r 2 5 6 $last $kv[0] $kv[1] $vst
+        $r++
+    }
+    $r++
+    # ---- 所見
+    $r = H2 $sh $r '所見（この結果から読み取れること）' $last
+    Add-Item $sh '文章' '所見（番号付きの文）' '' $r 2
+    $k = 1
+    foreach ($t0 in $SUM.Notes) { SetM $sh $r 2 $r $last ([string]$k + '. ' + $t0) 'n.wrap.top'; $r++; $k++ }
+    $r++
+    # ---- API 別
+    $r = H2 $sh $r 'API 別の遅延サンプル（遅延と通常の平均の差の内訳・新規接続・スパイク中とスパイク外の遅延の割合）' $last 'API 別の遅延サンプル'
+    Add-Toc $sh 'API 別の遅延サンプル（基準・件数・遅延と通常の差の内訳・新規接続・スパイク中の割合）'
+    $byIx = @{}
+    foreach ($row in $SP.Labels) { $byIx[[int]$row.Ix] = $row }
+    $rows = New-Object System.Collections.Generic.List[object]
+    $no = 1
+    foreach ($s in (Sort-Labels $A)) {
+        if (-not $byIx.ContainsKey([int]$s.Ix)) { continue }
+        $row = $byIx[[int]$s.Ix]
+        $rate = $row.SlowRate
+        if ($row.Slow -gt 0 -and $row.SlowRate -ge 0.01) { $rate = Cv $row.SlowRate 'w' }
+        $spr = $row.SpRate
+        if ($row.Part -eq $true) { $spr = Cv $row.SpRate 'wb' }
+        $thrV = $null
+        if ($row.Thr -ne [int]::MaxValue) { $thrV = $row.Thr }
+        $incCn = '-'; $incW = '-'; $incR = '-'; $newS = '-'; $newA = '-'
+        if ($con) { $incCn = $row.IncCn; $newS = $row.NewSlow; $newA = $row.NewAll }
+        if ($lat) { $incW = $row.IncWait; $incR = $row.IncRecv }
+        $rows.Add(@($no, $s.Label, $row.N, $thrV, $row.Slow, $rate, $spr, $row.OutRate, $row.SlowAvg, $row.NormAvg, $row.Inc, $incCn, $incW, $incR, $newS, $newA))
+        $no++
+    }
+    $tb = Write-Table $sh $r 2 @((Col 'No' 'int' 'c'), (Col 'API（ラベル）' '' '' 1 $true), (Col '件数' 'int'), (Col '遅延の基準(ms)' 'int'), (Col '遅延件数' 'int'), (Col '遅延の割合' 'pct'),
+        (Col 'スパイク中の遅延の割合' 'pct' '' 1 $true), (Col 'スパイク外の遅延の割合' 'pct' '' 1 $true), (Col '遅延の平均(ms)' 'd1'), (Col '通常の平均(ms)' 'd1'), (Col '増分(ms)' 'd1'),
+        (Col '増分のうち接続(ms)' 'd1' '' 1 $true), (Col '増分のうち処理待ち(ms)' 'd1' '' 1 $true), (Col '増分のうち受信(ms)' 'd1' '' 1 $true), (Col '新規接続の割合（遅延）' 'pct1' '' 1 $true),
+        (Col '新規接続の割合（全体）' 'pct1' '' 1 $true)) $rows
+    $r = $tb.NextRow
+    $nt = '増分 = 遅延サンプルの平均 − 同じ API の通常（遅延サンプル以外）のリクエストの平均。接続 = Connect、処理待ち = Latency − Connect（送信してから最初の 1 バイトまで）、受信 = 応答時間 − Latency の増分です。スパイク中の遅延の割合が 10% 以上でスパイク外の 3 倍以上の API（太字の警告色）は、スパイクで遅延した API です。'
+    if (-not $A.Sec.SecLab) { $nt += 'API と秒の組み合わせが多いため、スパイク中・スパイク外の割合は省略しています。' }
+    $r = Note $sh ($r - 1) $nt $last
+    $r++
+    # ---- 集計グループ別（perf 構成で 2 つ以上ある場合）
+    if ($SP.Groups.Count -ge 2) {
+        $r = H2 $sh $r '集計グループ別の遅延（スパイク中とスパイク外）' $last
+        Add-Toc $sh '集計グループ別の遅延（スパイク中とスパイク外）'
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($g in $SP.Groups) {
+            $pt = '－（件数不足）'
+            if ($g.Part -eq $true) { $pt = Cv 'あり' 'wb' } elseif ($g.Part -eq $false) { $pt = 'なし' }
+            $rows.Add(@($g.Name, $g.Labels.Count, $g.N, $g.Slow, $g.SpN, $g.SpRate, $g.OutRate, $pt, ($g.Labels -join '、')))
+        }
+        $tb = Write-Table $sh $r 2 @((Col 'グループ' '' 'c'), (Col 'API の数' 'int'), (Col '件数' 'int'), (Col '遅延件数' 'int'), (Col 'スパイク中の件数' 'int' '' 1 $true), (Col 'スパイク中の遅延の割合' 'pct' '' 1 $true),
+            (Col 'スパイク外の遅延の割合' 'pct' '' 1 $true), (Col 'スパイクでの遅延' '' 'c' 1 $true), (Col 'API（ラベル）' '' '' 9 $true)) $rows
+        $r = $tb.NextRow
+    }
+    # ---- スパイクの一覧
+    if ($nEv -gt 0) {
+        $maxEv = 200
+        $ttl = 'すべて'
+        if ($nEv -gt $maxEv) { $ttl = '先頭の ' + $maxEv + ' 回' }
+        $r = H2 $sh $r ('スパイクの一覧（発生順。' + $ttl + '）') $last 'スパイクの一覧'
+        Add-Toc $sh 'スパイクの一覧（時刻・間隔・遅延・開始の空白・主な API）'
+        $hasPh = [bool]($Rep.IsPerf -and $Rep.Windows -and $Rep.Windows.Count -gt 0)
+        $rows = New-Object System.Collections.Generic.List[object]
+        $no = 1
+        foreach ($ev in $SP.Events) {
+            if ($no -gt $maxEv) { break }
+            $vals = New-Object System.Collections.Generic.List[object]
+            $vals.Add($no); $vals.Add((FromEpoch $ev.PeakMs)); $vals.Add($ev.Dur); $vals.Add($ev.Gap); $vals.Add($ev.Som)
+            if ($hasPh) {
+                $ph = ''
+                foreach ($w in $Rep.Windows) { if ($ev.PeakMs -ge $w.StartMs -and $ev.PeakMs -lt $w.EndMs) { $ph = 'S' + $w.Stage + ' ' + $w.Phase } }
+                $vals.Add($ph)
+            }
+            $rt = $null
+            if ($ev.N -gt 0) { $rt = $ev.Slow / [double]$ev.N }
+            $vals.Add($ev.N); $vals.Add($ev.Slow); $vals.Add($rt); $vals.Add($ev.SlowAvg); $vals.Add($ev.Max)
+            if ($con) { $vals.Add($ev.SlowCn) } else { $vals.Add('-') }
+            if ($lat) { $vals.Add($ev.SlowWait) } else { $vals.Add('-') }
+            if ($con) { $vals.Add($ev.NewShare) } else { $vals.Add('-') }
+            $vals.Add($ev.StartGap)
+            if ($ev.Stall) { $vals.Add((Cv '●' 'wb')) } else { $vals.Add('') }
+            $tops = @($ev.Top | ForEach-Object { $D.Labels[$_[0]] + '（' + (N0 $_[1]) + '）' })
+            $tx = $tops -join '、'
+            if ($ev.NLab -gt $tops.Count) { $tx += ' ほか ' + ($ev.NLab - $tops.Count) + ' API' }
+            $vals.Add($tx)
+            $rows.Add($vals.ToArray())
+            $no++
+        }
+        $cols = New-Object System.Collections.Generic.List[object]
+        foreach ($x in @((Col 'No' 'int' 'c'), (Col '発生時刻' 'dt' 'c'), (Col '継続(秒)' 'int'), (Col '前回からの間隔(秒)' 'int' '' 1 $true), (Col '毎分の秒' 'int' 'c'))) { $cols.Add($x) }
+        if ($hasPh) { $cols.Add((Col '区間' '' 'c')) }
+        foreach ($x in @((Col '件数' 'int'), (Col '遅延件数' 'int'), (Col '遅延の割合' 'pct'), (Col '遅延の平均(ms)' 'd1'), (Col '最大(ms)' 'int'), (Col '平均Connect(ms)' 'd1' '' 1 $true),
+                (Col '平均処理待ち(ms)' 'd1' '' 1 $true), (Col '新規接続の割合' 'pct1' '' 1 $true), (Col '開始の最大の空白(ms)' 'int' '' 1 $true), (Col '開始の停止' '' 'c'))) { $cols.Add($x) }
+        $span = 1
+        if (-not $hasPh) { $span = 2 }
+        $cols.Add((Col '主な API（遅延件数）' '' '' $span $true))
+        $tb = Write-Table $sh $r 2 $cols $rows
+        $r = $tb.NextRow
+        $r = Note $sh ($r - 1) ('発生時刻 = スパイクの山（遅延サンプルが最も多い 1 秒）の開始の時刻。件数・遅延件数・遅延の割合 = スパイクの最初～最後の秒に開始したリクエスト。遅延の平均・平均Connect・平均処理待ち・新規接続の割合 = そのうちの遅延サンプル。開始の最大の空白 = スパイクの 1 秒前～1 秒後に、連続して開始した 2 つのリクエストの間隔の最大（送信元ごと）。開始の停止 ● = 開始の最大の空白が 300 ms 以上かつ通常の秒の 4 倍以上（JMeter 側の一時停止の兆候）。') $last
+        $r++
+    }
+    # ---- 毎分の何秒目か
+    $r = H2 $sh $r '毎分の何秒目か（時刻の秒ごとの遅延の割合・スパイクの山の数）' $last '毎分の何秒目か'
+    Add-Toc $sh '毎分の何秒目か（時刻の秒ごとの遅延の割合のグラフ・スパイクの山の数）'
+    $r = Note $sh $r '試験全体を、時刻の秒（毎分 0～59 秒）ごとにまとめた件数・遅延件数です。特定の秒だけ遅延の割合が高い場合は、時刻に同期した定期処理（監視の収集・バッチ・DB のイベント・cron など）や、一定の間隔で動く処理（GC・接続プールの検査など）が疑われます。' $last
+    $chartTop = $r
+    $r = $chartTop + 17
+    $rows = New-Object System.Collections.Generic.List[object]
+    $cats = New-Object System.Collections.Generic.List[string]
+    $vr = New-Object System.Collections.Generic.List[object]
+    for ($q = 0; $q -lt 60; $q++) {
+        $nq = [long]$SP.SomN[$q]; $sq0 = [long]$SP.SomSlow[$q]
+        $rq = $null
+        if ($nq -gt 0) { $rq = $sq0 / [double]$nq }
+        $ev0 = [int]$SP.SomEv[$q]
+        $evV = $ev0
+        if ($ev0 -gt 0 -and $nEv -ge 3 -and $ev0 -ge 0.3 * $nEv) { $evV = Cv $ev0 'wb' }
+        $nm = (Sec2 $q) + ' 秒'
+        $cats.Add($nm); $vr.Add($rq)
+        $rows.Add(@($nm, $nq, $sq0, $rq, $evV))
+    }
+    $tb = Write-Table $sh $r 2 @((Col '秒（毎分）' '' 'c'), (Col '件数' 'int'), (Col '遅延件数' 'int'), (Col '遅延の割合' 'pct'), (Col 'スパイクの山' 'int')) $rows
+    Add-Chart $sh 2 $chartTop 12 ($chartTop + 16) @{ Type = 'col'; Title = '時刻の秒ごとの遅延の割合'; CatRef = (ARef $sh $tb.FirstRow 2 $tb.LastRow 2); Cats = $cats.ToArray(); YFmt = '0%'
+        Series = @(@{ Name = '遅延の割合'; Ref = (ARef $sh $tb.FirstRow 5 $tb.LastRow 5); Values = $vr.ToArray(); Color = $script:CWarn }) }
+    $r = $tb.NextRow
+    # ---- スパイクの間隔
+    if ($SP.IntervalTop.Count -gt 0) {
+        $r = H2 $sh $r 'スパイクの間隔（スパイクの山の間隔。回数の多い順に 10 種類）' $last 'スパイクの間隔'
+        Add-Toc $sh 'スパイクの間隔（回数の多い順）'
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($it in $SP.IntervalTop) { $rows.Add(@($it[0], $it[1], $it[2])) }
+        $tb = Write-Table $sh $r 2 @((Col '間隔(秒)' 'int' 'c'), (Col '回数' 'int'), (Col '割合' 'pct')) $rows
+        $r = $tb.NextRow
+    }
+    # ---- スレッドごとの再接続・遅延の間隔（JMeter の httpclient4.time_to_live との比較）
+    $r = H2 $sh $r 'スレッドごとの再接続・遅延の間隔（JMeter の接続の作り直し）' $last 'スレッドごとの再接続・遅延の間隔'
+    Add-Toc $sh 'スレッドごとの再接続・遅延の間隔（httpclient4.time_to_live との比較）'
+    if (-not $SP.HasTh) {
+        $r = Note $sh $r 'JTL にスレッド名（threadName）の列が無いため、スレッドごとの間隔は分かりません。' $last
+    } else {
+        $cnPos = 0.0
+        for ($k = 0; $k -lt $A.L; $k++) { $cnPos += $D.LCnPos[$k] }
+        $nv = '-'
+        if ($con) { $nv = (N0 $cnPos) + ' 件（全体の ' + (Pc $SP.NewAll 1) + '）' }
+        KV $sh $r 2 5 6 $last '新規接続の件数' $nv; $r++
+        $iv = '－（再接続はありません）'
+        if ($SP.IvNew.N -gt 0) { $iv = (N0 $SP.IvNew.N) + ' 回・中央値 ' + (N1 ($SP.IvNew.P50 / 1000.0)) + ' 秒（10%: ' + (N1 ($SP.IvNew.P10 / 1000.0)) + ' 秒・90%: ' + (N1 ($SP.IvNew.P90 / 1000.0)) + ' 秒）' }
+        KV $sh $r 2 5 6 $last '再接続の間隔（スレッドごと）' $iv; $r++
+        $tv = $(if ($SP.Ttl -gt 0) { (N0 $SP.Ttl) + ' ms（' + $SP.TtlSrc + '）' } else { '0（無期限。' + $SP.TtlSrc + '）' })
+        KV $sh $r 2 5 6 $last 'httpclient4.time_to_live' $tv; $r++
+        $ts0 = '－'
+        if ($null -ne $SP.TtlShare) { $ts0 = (Pc $SP.TtlShare 0) + '（' + (N1 ($SP.TtlLo / 1000.0)) + '～' + (N1 ($SP.TtlHi / 1000.0)) + ' 秒の間隔）' }
+        KV $sh $r 2 5 6 $last 'time_to_live と一致する間隔の割合' $ts0; $r++
+        $sv0 = '－（同じスレッドで 2 回以上の遅延はありません）'
+        if ($SP.IvSlow.N -gt 0) { $sv0 = (N0 $SP.IvSlow.N) + ' 回・中央値 ' + (N1 ($SP.IvSlow.P50 / 1000.0)) + ' 秒（10%: ' + (N1 ($SP.IvSlow.P10 / 1000.0)) + ' 秒・90%: ' + (N1 ($SP.IvSlow.P90 / 1000.0)) + ' 秒）' }
+        KV $sh $r 2 5 6 $last '遅延の間隔（スレッドごと）' $sv0; $r++
+        $r = Note $sh $r 'JMeter（HttpClient4）は、作ってから httpclient4.time_to_live（JMeter 5.6.3 の既定 60,000 ms）を過ぎた接続を使わずに作り直します（新規接続 = Connect > 0）。作り直しはスレッドごとに、その接続を作った時刻から数えるため、スレッドの開始が分散していれば（Ramp-Up）、全体が同時に遅くなるのではなく、各スレッドのリクエストの一部が新規接続になります。新規接続のリクエストだけが遅い場合は、接続の確立（TCP・TLS・名前解決・ロードバランサ）を確認し、-Jhttpclient4.time_to_live で値を変えて、遅延の間隔が変わるかを確かめます。' $last
+    }
+    $r++
+    # ---- 1 秒ごとの推移（スパイクの山が最も多い 10 分間）
+    if ($SP.Window) {
+        $w0 = [int]$SP.Window[0]; $w1 = [int]$SP.Window[1]
+        $fmt = 'HH:mm:ss'
+        if ($isMulti) { $fmt = 'MM/dd HH:mm:ss' }
+        $winFrom = (FromEpoch ($SP.Base + [long]$w0 * 1000)).ToString($fmt, $script:Inv)
+        $winTo = (FromEpoch ($SP.Base + [long]$w1 * 1000)).ToString($fmt, $script:Inv)
+        $r = H2 $sh $r ('1 秒ごとの推移（' + $winFrom + ' ～ ' + $winTo + '。スパイクの山が最も多い 10 分間）') $last '1 秒ごとの推移'
+        Add-Toc $sh '1 秒ごとの推移（スパイクの多い 10 分間の応答時間・遅延件数のグラフと表）'
+        $chartTop = $r
+        $r = $chartTop + 17
+        $z = $A.Sec
+        $rows = New-Object System.Collections.Generic.List[object]
+        $cats = New-Object System.Collections.Generic.List[string]
+        $vAvg = New-Object System.Collections.Generic.List[object]; $vMax = New-Object System.Collections.Generic.List[object]; $vSlow = New-Object System.Collections.Generic.List[object]
+        for ($q = $w0; $q -le $w1; $q++) {
+            $tm = (FromEpoch ($SP.Base + [long]$q * 1000)).ToString($fmt, $script:Inv)
+            $nq = [int]$z.SecN[$q]
+            $avg = $null; $mx = $null
+            if ($nq -gt 0) { $avg = $z.SecSum[$q] / $nq; $mx = $z.SecMax[$q] }
+            $sp0 = ''
+            if ($SP.IsSpike[$q]) { $sp0 = Cv '●' 'wb' }
+            $slq = [int]$z.SecSlow[$q]
+            $cats.Add($tm); $vAvg.Add($avg); $vMax.Add($mx); $vSlow.Add($slq)
+            $nw = '-'
+            if ($con) { $nw = [int]$z.SecNew[$q] }
+            $rows.Add(@($tm, $nq, $avg, $mx, $slq, $nw, $sp0))
+        }
+        $tb = Write-Table $sh $r 2 @((Col '時刻' '' 'c'), (Col '件数' 'int'), (Col '平均(ms)' 'd1'), (Col '最大(ms)' 'int'), (Col '遅延件数' 'int'), (Col '新規接続' 'int'), (Col 'スパイク' '' 'c')) $rows
+        $fr = $tb.FirstRow; $lr = $tb.LastRow
+        $catRef = ARef $sh $fr 2 $lr 2
+        Add-Chart $sh 2 $chartTop 10 ($chartTop + 16) @{ Type = 'line'; Title = '応答時間（1 秒ごと・ms）'; CatRef = $catRef; Cats = $cats.ToArray(); YFmt = '#,##0'
+            Series = @(@{ Name = '平均'; Ref = (ARef $sh $fr 4 $lr 4); Values = $vAvg.ToArray(); Color = $script:CAccent; Width = 15875 },
+                @{ Name = '最大'; Ref = (ARef $sh $fr 5 $lr 5); Values = $vMax.ToArray(); Color = $script:CWarn; Width = 12700 }) }
+        Add-Chart $sh 10 $chartTop 18 ($chartTop + 16) @{ Type = 'col'; Title = '遅延件数（1 秒ごと）'; CatRef = $catRef; Cats = $cats.ToArray(); YFmt = '#,##0'
+            Series = @(@{ Name = '遅延件数'; Ref = (ARef $sh $fr 6 $lr 6); Values = $vSlow.ToArray(); Color = $script:CWarn }) }
+        $r = $tb.NextRow
     }
 }
 
@@ -3740,7 +4814,8 @@ function Build-LogSheet($book, $Rep) {
         $tb = Write-Table $sh $r 2 @((Col '時刻' 'tm' 'c'), (Col '件数' 'int'), (Col '区間(秒)' 'int'), (Col '件/秒' 'd1'), (Col '平均(ms)' 'int'), (Col '最小(ms)' 'int'), (Col '最大(ms)' 'int'),
             (Col 'エラー' 'int'), (Col 'エラー率' 'pct'), (Col '動作中' 'int'), (Col '開始済み' 'int'), (Col '終了済み' 'int')) $rows
         $r = $tb.NextRow
-        [void](Note $sh ($r - 1) 'summariser の値は JMeter が区間ごとに数えた参考値です（応答時間は整数に丸められています）。動作中 = その時点で動いていたスレッド数、開始済み / 終了済み = 起動・終了したスレッドの累計。' $last)
+        [void](Note $sh ($r - 1) ('summariser の値は JMeter が区間ごとに数えた参考値です（応答時間は整数に丸められています）。動作中 = その時点で動いていたスレッド数、開始済み / 終了済み = 起動・終了したスレッドの累計。' +
+                'summariser は時刻の区切り（summariser.interval の秒ごと。既定 30 秒 = 毎分 0 秒・30 秒）に合わせて出力するため、毎分同じ秒に起きる短い遅延は、1 行おきの最大(ms)・平均(ms) が大きくなる形で現れます（summariser は集計して表示するだけで、遅延の原因ではありません。1 秒単位の分析は「周期・スパイク分析」シート）。') $last)
         $r++
     }
     if ($hasPerf) {
@@ -4191,6 +5266,10 @@ function Build-InfoSheet($book, $Rep) {
     if ($Rep.IsPerf) { $rows.Add(@('送信量の許容誤差（perf 構成）', ('±' + $Rep.Tol + '%（perf_summary の判定。目標件数 20 件未満は参考）'), '実行時の -JTOLERANCE_PCT')) }
     $rows.Add(@('前半・後半の比較（安定性）', '平均応答時間が 20% 以上（かつ 30 ms 以上）増えると警告', '（固定）'))
     $rows.Add(@('ばらつき・突出', '99%tile ÷ 中央値 ≧ 5 倍、最大 ≧ 90%tile × 10 で注意（30 件以上の API）', '（固定）'))
+    $slowRule = '自動: API ごとに、応答時間が中央値の 2 倍以上 かつ 中央値 + 200 ms 以上'
+    if ([int]$o.SlowMs -gt 0) { $slowRule = '指定: 応答時間が ' + (N0 $o.SlowMs) + ' ms 以上（すべての API）' }
+    $rows.Add(@('遅延サンプル（周期・スパイク分析）', $slowRule, '-SlowThreshold ms（0 = 自動）'))
+    $rows.Add(@('スパイク（周期・スパイク分析）', '遅延サンプルが 3 件以上・その秒に開始したリクエストの 10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。λ = スパイク以外の時間の遅延の割合 × その秒の件数）の 1 秒の連なり（間の 1 秒の空きまでは同じスパイク）。3 回以上で注意', '（固定）'))
     $rows.Add(@('パーセンタイルの算出方法', '全件を小さい順に並べ、位置 = p ×（件数 + 1）÷ 100 の前後の値を直線補間（JMeter の HTML レポートと同じ方法・全件で計算）', '（固定）'))
     $tb = Write-Table $sh $r 2 @((Col '項目' '' '' 4 $true), (Col '値' '' '' 8 $true), (Col '変更方法' '' '' 4 $true)) $rows
     $r = $tb.NextRow
@@ -4368,7 +5447,16 @@ function Complete-ReportBook($ctx) {
     # ---- 分析
     $evalWindows = New-Object System.Collections.Generic.List[object]
     if ($windows) { foreach ($w in $windows) { if ($w.Phase -eq 'EVAL') { $evalWindows.Add($w) } } }
-    $opt = @{ Pct = $Percentile; RtLimit = $ResponseTimeLimit; ErrLimit = $ErrorRateLimit; Interval = $Interval; Plan = $plan; EvalWindows = $evalWindows; IsPerf = $isPerf }
+    # JMeter 側の設定（周期・スパイク分析で、遅延の間隔・時刻と比べる）: 接続の最大再利用時間・summariser の間隔・HTML レポートの時系列の粒度。
+    # -q のプロパティファイル（perf 構成は props\*_env.properties）・-J の値。無ければ JMeter 5.6.3 の既定値
+    $ttl = 60000.0; $ttlSrc = 'JMeter の既定値'
+    if ($props.ContainsKey('httpclient4.time_to_live')) { $pv0 = ParseD $props['httpclient4.time_to_live']; if ($null -ne $pv0) { $ttl = $pv0; $ttlSrc = 'プロパティの値' } }
+    $summInt = 30
+    if ($props.ContainsKey('summariser.interval')) { $pv0 = ParseD $props['summariser.interval']; if ($null -ne $pv0 -and $pv0 -gt 0) { $summInt = [int]$pv0 } }
+    $gran = 60000.0; $granSrc = 'JMeter の既定値'
+    if ($props.ContainsKey('jmeter.reportgenerator.overall_granularity')) { $pv0 = ParseD $props['jmeter.reportgenerator.overall_granularity']; if ($null -ne $pv0 -and $pv0 -gt 0) { $gran = $pv0; $granSrc = 'プロパティの値' } }
+    $opt = @{ Pct = $Percentile; RtLimit = $ResponseTimeLimit; ErrLimit = $ErrorRateLimit; Interval = $Interval; Plan = $plan; EvalWindows = $evalWindows; IsPerf = $isPerf
+        SlowMs = $SlowThreshold; Ttl = $ttl; TtlSrc = $ttlSrc; SummInt = $summInt; Gran = $gran; GranSrc = $granSrc }
     $A = Get-Analysis $D $opt
     Write-Info ([string]::Format($script:Inv, '集計しました（{0:N1} 秒）', $t1.Elapsed.TotalSeconds))
     $tol = 5.0
@@ -4504,6 +5592,7 @@ function Complete-ReportBook($ctx) {
     $book = New-Book ('JMeter 性能試験結果レポート ' + $planName)
     Build-ApiSheet $book $Rep
     Build-TimeSeries $book $Rep
+    Build-SpikeSheet $book $Rep
     Build-Distribution $book $Rep
     Build-Errors $book $Rep
     if ($isPerf) {
@@ -6104,7 +7193,79 @@ $script:ItemDescs = @(
     @('試験情報', '*', 'スレッド数', 'スレッド', 'その API のスレッド数です（M00で実行 の場合は、連続実行モードのスレッド数）。', '', ''),
     @('試験情報', '*', '算出', '－', 'スレッド数の決め方です（自動 = 件/秒 × 最大の負荷倍率 × 設計応答時間 × 安全係数、指定、M00で実行 = 連続実行モード）。', '', ''),
     @('試験情報', '*', '1スレッドの送信間隔(秒)', '秒', '最大の負荷倍率のときの、1 スレッドの送信間隔です。', '', '応答時間がこの間隔より長くなると、目標の件数を送れなくなります。'),
-    @('試験情報', '*', 'コマンドの行', '－', '区間ごとに JMeter の HTML レポートを作るコマンド（perf_report_cmds の内容）です。', '# で始まる行は説明（アクセントの色）です。', '')
+    @('試験情報', '*', 'コマンドの行', '－', '区間ごとに JMeter の HTML レポートを作るコマンド（perf_report_cmds の内容）です。', '# で始まる行は説明（アクセントの色）です。', ''),
+    # ---- 周期・スパイク分析
+    @('周期・スパイク分析', '判定のまとめ', '遅延サンプルの基準', '－', '遅延サンプル（応答時間の遅いリクエスト）とみなす応答時間の基準です。既定は API ごとに「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」、-SlowThreshold で ms を指定するとすべての API に同じ値を使います。', '各 API の基準の値は「API 別の遅延サンプル」の表の「遅延の基準(ms)」です。', '判定（合格 / 不合格）には使いません。遅延の集中・周期を調べるための区切りです。'),
+    @('周期・スパイク分析', '判定のまとめ', '遅延サンプル', '件', '応答時間が遅延サンプルの基準以上のリクエストの件数と、全体に対する割合・平均応答時間です。', '', ''),
+    @('周期・スパイク分析', '判定のまとめ', 'スパイク', '回', '遅延サンプルが短い時間に集中した「スパイク」の回数・合計の秒数・スパイク中の遅延サンプルの割合・平均・最大です。スパイクの秒 = 遅延サンプルが 3 件以上・その秒に開始したリクエストの 10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。λ = スパイク以外の時間の遅延の割合 × その秒の件数）の秒。間の 1 秒の空きまでは 1 回のスパイクとします。', '遅延サンプルの大半がスパイク中なら、一部のリクエストがばらばらに遅いのではなく、ある時刻に全体（または一部の API）がまとめて遅くなっています。3 回以上で問題点（注意）に挙げます。', '1 秒ごとに数えるため、時系列シートの間隔や 1 分ごとの集計では見えない短い遅延も検出します。'),
+    @('周期・スパイク分析', '判定のまとめ', 'スパイクの周期', '秒', 'スパイクの山（遅延サンプルが最も多い 1 秒）の間隔から求めた周期です。候補の周期の 1～4 倍 ± 5%（最小 1 秒）に入る間隔が最も多い候補を選び、間隔の 6 割以上が当てはまる場合に周期とします。', '約 60 秒などの一定の周期は、定期的に動く処理（GC・接続プールの検査・監視の収集・バッチ・cron・DB のイベント）や、一定の時間で作り直す接続（JMeter の httpclient4.time_to_live など）の手掛かりです。', 'スパイクが 3 回未満の場合は判断しません。検出できなかったスパイクがあると間隔は周期の 2 倍・3 倍になるため、1～4 倍まで一致とみなします。'),
+    @('周期・スパイク分析', '判定のまとめ', 'スパイクの時刻（毎分の何秒目か）', '秒', 'スパイクの山の時刻の秒（毎分 0～59 秒）が最も集まる 3 秒（前後 1 秒）と、その回数です。6 割以上が集まる場合に「集中」とします。', '毎分同じ秒に起きる場合は、時刻に同期した定期処理（監視の収集・cron・DB のイベント）や、正確に 60 秒ごとに動く処理が疑われます。同じ時刻のサーバ側のログ・メトリクスと突き合わせます。', '時刻は JTL の timeStamp（JMeter を実行したマシンの時計）です。サーバの時計とずれている場合は補正して比べます。'),
+    @('周期・スパイク分析', '判定のまとめ', '遅延の主な内訳（増分）', 'ms・%', '遅延サンプルと、同じ API の通常のリクエスト（遅延サンプル以外）の平均応答時間の差（増分）と、その内訳（接続 = Connect・処理待ち = Latency − Connect・受信 = 応答時間 − Latency）です。API ごとの差を遅延サンプルの件数で平均します。', '処理待ちが大半 → サーバ側（AP・DB）の処理の停止・待ち、接続が大半 → 接続の確立（TCP・TLS・名前解決・ロードバランサ）、受信が大半 → 応答の大きさ・帯域・送信の途中の停止。', 'JTL に Latency 列が無い場合は内訳が分かりません。Connect 列が無い場合、処理待ちは接続の確立を含みます。'),
+    @('周期・スパイク分析', '判定のまとめ', '新規接続と遅延', '%', '遅延サンプルのうち新規接続（Connect > 0）のリクエストの割合と、全体の新規接続の割合です。', '遅延サンプルの新規接続の割合が全体より大きく偏っている（50% 以上かつ全体の 2 倍以上）場合は、接続の確立が遅延の原因です（問題点（注意））。同じ程度なら、新規接続と遅延は関係ありません。', ''),
+    @('周期・スパイク分析', '*', 'スレッドごとの再接続の間隔', '秒', '同じスレッドで新規接続（Connect > 0）が起きた間隔の中央値・10%・90% と、JMeter の httpclient4.time_to_live（接続の最大再利用時間）との比較です。', '中央値が time_to_live × 0.95 ～ time_to_live × 1.25 + 5 秒に入る場合は、JMeter が time_to_live を過ぎた接続を作り直していることを示します。', 'time_to_live は -q のプロパティファイル・-J の値（無ければ JMeter 5.6.3 の既定値 60,000 ms）です。'),
+    @('周期・スパイク分析', '判定のまとめ', 'JMeter 側の一時停止の兆候', '－', 'スパイクの 1 秒前～1 秒後に、リクエストの開始が止まった時間（連続して開始した 2 つのリクエストの間隔の最大）を、通常の秒と比べた結果です。300 ms 以上かつ通常の秒の 4 倍以上をスパイクの半数以上（2 回以上）で認めた場合に「あり」とします（問題点（注意））。', '「あり」の場合、応答時間の遅れは JMeter（負荷をかける側）の一時停止（GC の停止・CPU 不足・仮想マシンの一時停止）で生じた可能性があります。JMeter の GC ログ（JVM_ARGS に -Xlog:gc*:file=gc.log:time,uptime）と CPU を確認します。', 'スレッドの使用率（応答を待っていた時間の割合）が 50% を超える場合は、サーバの遅延でも開始が止まるため判断しません。'),
+    @('周期・スパイク分析', '*', '所見（番号付きの文）', '－', '判定のまとめの数値から読み取れること（スパイクの有無・周期・時刻、遅延の内訳、新規接続と JMeter の再接続、JMeter 側の一時停止の兆候、スパイクで遅延した集計グループ・API、summariser・HTML レポート・監視の集計の粒度による見え方）を文章にしたものです。', '原因の切り分けの順: JMeter 側の一時停止 → 接続の確立（新規接続） → サーバの処理待ち（同じ時刻のサーバ側の処理）。', 'JMeter の結果だけから分かる範囲の手掛かりです。原因の特定には、同じ時刻のサーバ側のログ・メトリクスが必要です。'),
+    @('周期・スパイク分析', 'API 別の遅延サンプル', '件数', '件', 'その API の全リクエストの件数です。', '', ''),
+    @('周期・スパイク分析', '*', '遅延の基準(ms)', 'ms', 'その API の遅延サンプルの基準（自動: 中央値の 2 倍と中央値 + 200 ms の大きい方。-SlowThreshold の指定時はその値）です。', '', ''),
+    @('周期・スパイク分析', 'API 別の遅延サンプル', '遅延件数', '件', 'その API の遅延サンプルの件数です。', '', ''),
+    @('周期・スパイク分析', 'API 別の遅延サンプル', '遅延の割合', '%', '遅延件数 ÷ 件数です。', '1% 以上は警告色です。', ''),
+    @('周期・スパイク分析', '*', 'スパイク中の遅延の割合', '%', 'スパイクの最初～最後の秒に開始したリクエストのうち、遅延サンプルの割合です。', '10% 以上でスパイク外の 3 倍以上の API（太字の警告色）は、スパイクで遅延した API です。', 'API と秒の組み合わせが 400 万を超える場合は省略します。'),
+    @('周期・スパイク分析', '*', 'スパイク外の遅延の割合', '%', 'スパイク以外の時間に開始したリクエストのうち、遅延サンプルの割合です。', '', ''),
+    @('周期・スパイク分析', 'API 別の遅延サンプル', '遅延の平均(ms)', 'ms', 'その API の遅延サンプルの平均応答時間です。', '', ''),
+    @('周期・スパイク分析', '*', '通常の平均(ms)', 'ms', '遅延サンプル以外のリクエストの平均応答時間です。', '', ''),
+    @('周期・スパイク分析', '*', '増分(ms)', 'ms', '遅延の平均 − 通常の平均です（遅延サンプルがどれだけ遅くなったか）。', '', ''),
+    @('周期・スパイク分析', '*', '増分のうち接続(ms)', 'ms', '遅延サンプルと通常のリクエストの平均 Connect（TCP・TLS の接続の確立）の差です。', '増分の大半なら、接続の確立が遅延の原因です。', 'JTL に Connect 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '*', '増分のうち処理待ち(ms)', 'ms', '遅延サンプルと通常のリクエストの平均処理待ち（Latency − Connect: 送信してから最初の 1 バイトを受け取るまで）の差です。', '増分の大半なら、サーバ側の処理の停止・待ちが遅延の原因です。', 'JTL に Latency 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '*', '増分のうち受信(ms)', 'ms', '遅延サンプルと通常のリクエストの平均受信時間（応答時間 − Latency）の差です。', '増分の大半なら、応答の受信（大きさ・帯域・送信の途中の停止）が遅延の原因です。', 'JTL に Latency 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '*', '新規接続の割合（遅延）', '%', '遅延サンプルのうち新規接続（Connect > 0）のリクエストの割合です。', '新規接続の割合（全体）より大きく偏っている場合は、接続の確立が遅延の原因です。', 'JTL に Connect 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '*', '新規接続の割合（全体）', '%', 'その API の全リクエストのうち新規接続（Connect > 0）のリクエストの割合です。', '', 'JTL に Connect 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '集計グループ別', 'グループ', '－', 'perf 構成の集計グループ（JTL の CONTAINER 列）です。', '', ''),
+    @('周期・スパイク分析', '*', 'API の数', '個', 'その集計グループの API の数です。', '', ''),
+    @('周期・スパイク分析', '集計グループ別', '件数', '件', 'その集計グループの API の全リクエストの件数です。', '', ''),
+    @('周期・スパイク分析', '集計グループ別', '遅延件数', '件', 'その集計グループの遅延サンプルの件数です。', '', ''),
+    @('周期・スパイク分析', '*', 'スパイク中の件数', '件', 'スパイクの最初～最後の秒に開始した、その集計グループのリクエストの件数です。', '', ''),
+    @('周期・スパイク分析', '*', 'スパイクでの遅延', 'あり / なし / －', 'スパイク中の件数が 5 件以上で、スパイク中の遅延の割合が 10% 以上かつスパイク外の 3 倍以上なら「あり」です。', '一部の集計グループだけ「あり」なら、そのグループの接続先（サーバ・DB など）の処理が原因の可能性が高く、すべて「あり」なら JMeter・ネットワーク・共通の基盤を疑います。', '「－」はスパイク中の件数が少なく判断できないことを示します。'),
+    @('周期・スパイク分析', '集計グループ別', 'API（ラベル）', '－', 'その集計グループの API（ラベル）です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの一覧', 'No', '－', 'スパイクの番号（発生順）です。', '', '先頭の 200 回だけを表示します。'),
+    @('周期・スパイク分析', '*', '発生時刻', '日時', 'スパイクの山（遅延サンプルが最も多い 1 秒）の開始の時刻です。', '同じ時刻のサーバ側のログ・メトリクスと突き合わせます。', ''),
+    @('周期・スパイク分析', '*', '継続(秒)', '秒', 'スパイクの最初の秒から最後の秒までの秒数です。', '', ''),
+    @('周期・スパイク分析', '*', '前回からの間隔(秒)', '秒', '前のスパイクの山からの秒数です。', '同じ値が続く場合は、周期的に起きています。', ''),
+    @('周期・スパイク分析', '*', '毎分の秒', '秒', 'スパイクの山の時刻の秒（毎分 0～59 秒）です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの一覧', '区間', '－', 'perf 構成の区間（S + ステージの番号と区間の種類。例: S1 EVAL）です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの一覧', '件数', '件', 'スパイクの最初～最後の秒に開始したリクエストの件数です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの一覧', '遅延件数', '件', 'そのうち遅延サンプルの件数です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの一覧', '遅延の割合', '%', '遅延件数 ÷ 件数です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの一覧', '遅延の平均(ms)', 'ms', 'スパイク中の遅延サンプルの平均応答時間です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの一覧', '最大(ms)', 'ms', 'スパイク中に開始したリクエストの応答時間の最大値です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの一覧', '平均Connect(ms)', 'ms', 'スパイク中の遅延サンプルの平均 Connect（接続の確立）です。', '', 'JTL に Connect 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '*', '平均処理待ち(ms)', 'ms', 'スパイク中の遅延サンプルの平均処理待ち（Latency − Connect）です。', '', 'JTL に Latency 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', 'スパイクの一覧', '新規接続の割合', '%', 'スパイク中の遅延サンプルのうち新規接続（Connect > 0）の割合です。', '', 'JTL に Connect 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '*', '開始の最大の空白(ms)', 'ms', 'スパイクの 1 秒前～1 秒後に、連続して開始した 2 つのリクエストの間隔の最大（送信元ごと。複数 ZIP のマージでは ZIP ごと）です。', '通常の秒より大きく、300 ms 以上の場合は JMeter 側の一時停止の兆候です。', ''),
+    @('周期・スパイク分析', '*', '開始の停止', '●', '開始の最大の空白が 300 ms 以上かつ通常の秒の 4 倍以上のスパイクです。', '', ''),
+    @('周期・スパイク分析', '*', '主な API（遅延件数）', '－', 'そのスパイクで遅延サンプルが多い API（上位 3 つ）と件数です。', '', ''),
+    @('周期・スパイク分析', '*', '時刻の秒ごとの遅延の割合', '%', '時刻の秒（毎分 0～59 秒）ごとの遅延の割合の縦棒グラフです。', '特定の秒だけ高い場合は、時刻に同期した定期処理が疑われます。', ''),
+    @('周期・スパイク分析', '*', '秒（毎分）', '秒', '時刻の秒（毎分 0～59 秒）です。', '', ''),
+    @('周期・スパイク分析', '毎分の何秒目か', '件数', '件', '試験全体で、その秒（毎分）に開始したリクエストの件数の合計です。', '', ''),
+    @('周期・スパイク分析', '毎分の何秒目か', '遅延件数', '件', 'そのうち遅延サンプルの件数です。', '', ''),
+    @('周期・スパイク分析', '毎分の何秒目か', '遅延の割合', '%', '遅延件数 ÷ 件数です。', '', ''),
+    @('周期・スパイク分析', '*', 'スパイクの山', '回', 'その秒にスパイクの山があった回数です。', 'スパイクの 3 割以上が集まる秒は太字の警告色です。', ''),
+    @('周期・スパイク分析', '*', '間隔(秒)', '秒', 'スパイクの山の間隔（秒）です。', '', ''),
+    @('周期・スパイク分析', '*', '回数', '回', 'その間隔の回数です。', '', ''),
+    @('周期・スパイク分析', 'スパイクの間隔', '割合', '%', 'その間隔の回数 ÷ 間隔の総数です。', '', ''),
+    @('周期・スパイク分析', '*', '新規接続の件数', '件', '新規接続（Connect > 0: 接続を新しく作った）リクエストの件数と、全体に対する割合です。', '', 'JTL に Connect 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '*', '再接続の間隔（スレッドごと）', '秒', '同じスレッドで新規接続が起きた間隔の回数・中央値・10%・90% です。', '', ''),
+    @('周期・スパイク分析', '*', 'httpclient4.time_to_live', 'ms', 'JMeter（HttpClient4）の接続の最大再利用時間です。この時間を過ぎた接続は、次のリクエストの前に作り直します。', '', '-q のプロパティファイル・-J の値。無ければ JMeter 5.6.3 の既定値（60,000 ms）。'),
+    @('周期・スパイク分析', '*', 'time_to_live と一致する間隔の割合', '%', '再接続の間隔のうち、time_to_live × 0.95 ～ time_to_live × 1.25 + 5 秒に入る割合です。', '高い場合は、新規接続のほとんどが time_to_live による作り直しです。', ''),
+    @('周期・スパイク分析', '*', '遅延の間隔（スレッドごと）', '秒', '同じスレッドで遅延サンプルが起きた間隔の回数・中央値・10%・90% です。', '再接続の間隔と同じ程度なら、各スレッドの再接続のたびに遅延している可能性があります。', ''),
+    @('周期・スパイク分析', '*', '応答時間（1 秒ごと・ms）', 'ms', '1 秒ごとの平均と最大の応答時間の折れ線グラフ（スパイクの山が最も多い 10 分間）です。', '最大の線が一定の間隔で跳ね上がる場合は、周期的なスパイクです。', ''),
+    @('周期・スパイク分析', '*', '遅延件数（1 秒ごと）', '件', '1 秒ごとの遅延サンプルの件数の縦棒グラフです。', '', ''),
+    @('周期・スパイク分析', '1 秒ごとの推移', '時刻', '時刻', 'その 1 秒の開始の時刻です。', '', ''),
+    @('周期・スパイク分析', '1 秒ごとの推移', '件数', '件', 'その 1 秒に開始したリクエストの件数です。', '', ''),
+    @('周期・スパイク分析', '1 秒ごとの推移', '平均(ms)', 'ms', 'その 1 秒に開始したリクエストの平均応答時間です。', '', ''),
+    @('周期・スパイク分析', '1 秒ごとの推移', '最大(ms)', 'ms', 'その 1 秒に開始したリクエストの最大応答時間です。', '', ''),
+    @('周期・スパイク分析', '1 秒ごとの推移', '遅延件数', '件', 'その 1 秒に開始した遅延サンプルの件数です。', '', ''),
+    @('周期・スパイク分析', '*', '新規接続', '件', 'その 1 秒に開始した新規接続（Connect > 0）のリクエストの件数です。', '', 'JTL に Connect 列が無い場合は「-」です。'),
+    @('周期・スパイク分析', '*', 'スパイク', '●', 'スパイクの秒です。', '', '')
 )
 # パーセンタイルの列（列名の数字ごとに説明を作る）
 foreach ($x0 in @('75', '90', '95', '99', '99.9')) {
@@ -6352,6 +7513,7 @@ function Build-Guide {
         @('.\jmeter_report.bat -i result\...\result.jtl -o C:\work\report.xlsx', 'JTL ファイルを直接指定し、出力先を指定します（ほかのファイルは JTL と同じフォルダから探します）。'),
         @('.\jmeter_report.bat -i <結果フォルダ> -Percentile 95 -ResponseTimeLimit 2000 -ErrorRateLimit 0.5', '判定の基準を変更します（既定: 90%tile ≦ 3,000 ms・エラー率 ≦ 1%）。-ApdexSatisfied / -ApdexTolerated（Apdex のしきい値）、-Interval（時系列の集計の間隔・秒）も指定できます。'),
         @('.\jmeter_report.bat -i <結果フォルダ> -Base64', 'レポート・出力項目一覧と一緒に、それぞれの Base64 文字列（<ファイル名>_base64.txt）も出力します。'),
+        @('.\jmeter_report.bat -i <結果フォルダ> -SlowThreshold 800', '周期・スパイク分析の遅延サンプルの基準を ms で指定します（既定: API ごとに、応答時間が中央値の 2 倍以上かつ中央値 + 200 ms 以上）。'),
         @('.\jmeter_report.bat -Guide', ('この説明書（docs\' + $script:GuideName + '.xlsx）と、その Base64 文字列（docs\' + $script:GuideName + '_base64.txt）を出力します（-o で出力先を変更）。')))
     $r = $tb.NextRow
     $r = H2 $sh $r '読み方の要点' $last
@@ -6362,7 +7524,8 @@ function Build-Guide {
             '応答時間は平均だけでなく、パーセンタイル（90%tile など）で判断します。平均は一部の遅いリクエストに引っ張られ、多くの利用者の体感とずれるためです。',
             '「時系列」シートで、問題が起きた時刻（応答時間の増加・エラーの集中・スループットの低下）を特定し、同じ時刻のサーバ側のログ・リソースの監視結果と突き合わせます。',
             'perf 構成では、最初に「送信量判定」シートで評価区間の送信量が目標どおりか確認します。目標の負荷をかけられていない区間は、応答時間の結果を性能の判断に使えません。',
-            '件数が少ない API（30 件未満）の統計値、特にパーセンタイルは参考値です。')) {
+            '件数が少ない API（30 件未満）の統計値、特にパーセンタイルは参考値です。',
+            '応答時間が一定の間隔（約 1 分ごとなど）で悪化して見える場合は、「周期・スパイク分析」シートで、スパイクの周期・時刻（毎分の何秒目か）、遅延の内訳（接続・処理待ち・受信）、新規接続と JMeter の再接続の関係、JMeter 側の一時停止の兆候、遅延した API・集計グループを確認します。summariser（30 秒ごと）・HTML レポート（1 分ごと）・監視の 1 分値では、短いスパイクは平均に埋もれたり、1 行おきに悪化して見えたりします。')) {
         SetM $sh $r 2 $r $last ([string]$k + '. ' + $t0) 'n.wrap.top'
         $r++
         $k++
@@ -6407,6 +7570,7 @@ function Build-Guide {
         @('サマリー', '両方', '総合判定（合格 / 要確認 / 不合格）と判定の理由、試験の概要、主要指標（8 つのタイル）、判定基準と結果、ポイント（数値から読み取れること）、問題点・リスクと推奨対応、API 別の結果（概要）、シートの構成（リンク）。', 'すべて', '総合判定 → 判定基準と結果の NG → 問題点の「重大」「警告」の順に確認します。ポイントは試験の要約として報告書にそのまま使えます。'),
         @('API別統計', '両方', 'API（ラベル）ごとの件数・エラー・応答時間（平均・最小・中央値・90/95/99%tile・最大・標準偏差）・スループット・通信量・Latency・Connect・Apdex・判定・コメント。応答時間の内訳（接続・処理待ち・受信）のグラフ、スレッドグループ別の最大スレッド数。', 'JTL・jmeter.log', '判定が NG / 注意の API と、そのコメント（理由）を確認します。応答時間の内訳で、遅い原因がサーバ・接続・受信のどれかを切り分けます。'),
         @('時系列', '両方', '一定間隔（自動: 300 区間以内になる 1 秒～1 時間）ごとの件数・スループット・エラー・応答時間（平均・90/95%tile・最大）・スレッド数・通信量・Connect の表と、4 つのグラフ。API 別の平均応答時間の推移。', 'JTL・perf_windows', '立ち上がり・定常・終了の形、応答時間の増加・エラーの集中・スループットの低下が起きた時刻を確認します。'),
+        @('周期・スパイク分析', '両方', '1 秒単位の遅延の集中（スパイク）の検出と、その周期・時刻（毎分の何秒目か）、遅延の内訳（接続・処理待ち・受信）、新規接続とスレッドごとの再接続の間隔（httpclient4.time_to_live との比較）、JMeter 側の一時停止の兆候（リクエストの開始の空白）、スパイクで遅延した API・集計グループ、スパイクの一覧、毎分の秒ごとの遅延の割合（グラフ）、スパイクの多い 10 分間の 1 秒ごとの推移（グラフ）。', 'JTL（timeStamp・elapsed・Latency・Connect・threadName）・jmeter.log（-q / -J のプロパティ）', '一定の間隔で悪化して見える場合に、集計の見え方なのか、JMeter（負荷をかける側）の接続・一時停止なのか、サーバ側の処理なのかを切り分けます。スパイクの時刻を、同じ時刻のサーバ側のログ・メトリクスと突き合わせます。'),
         @('応答時間分布', '両方', 'API 別のパーセンタイル（中央値～99.9%tile）・ばらつき（99%tile ÷ 中央値）・基準以内の割合、全体の度数分布（グラフ）、API 別の度数分布（割合）、Apdex の内訳。', 'JTL', '平均では分からない「一部の遅いリクエスト」の有無と割合を確認します。'),
         @('エラー分析', '両方', 'エラーの種類別（分類・応答コード・メッセージ・件数・発生 API・最初と最後の時刻）、API 別・分類別の件数、応答コードの内訳、エラーの例（JTL）、エラーの詳細（リクエスト・レスポンスの内容）。', 'JTL・error_detail.xml・api_result.log', 'どの API で、どの種類のエラーが、いつ起きたかを確認し、推奨される対応（判定ロジック）に沿って原因を調べます。'),
         @('送信量判定', 'perf', '評価区間（EVAL）ごとの API 別・小計の送信量（目標・実績・差・判定）・エラー・応答時間・1 分値。評価区間以外の区間（参考）。', 'perf_summary（無い場合は JTL・perf_plan・perf_windows から再計算）', '判定 NG の API と差（%）を確認します。マイナスはスレッド数の不足・応答の遅れ、プラスは送信の重複を疑います。'),
@@ -6445,7 +7609,12 @@ function Build-Guide {
         @(21, '前半・後半の変化率', '-', '%', '定常状態（standard: スレッド数が最大の 90% 以上の区間、perf: 評価区間ごと）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間（件数で重み付け）・スループットを比べた変化率。', '時間とともに悪化していないか（劣化の兆候）。全体に加えて API ごとにも比べ、遅くなった API を特定します（サマリーのポイント・問題点）。', '平均応答時間が 20% 以上（かつ 30 ms 以上）増えたら警告。スループットが 20% 以上下がったら注意（standard）。', '定常状態が 60 秒未満、または区間が 6 つ未満の場合は評価しません。'),
         @(22, 'エラーの集中', '-', '件', '時系列の区間で、全体の 10% の時間（連続する区間）に入るエラーの件数の最大値。', '特定の時刻だけに起きた障害の検出。', 'エラーが 10 件以上あり、その 50% 以上が 10% の時間に集まっている場合に注意（時刻を表示）。', ''),
         @(23, '総合判定', '-', '-', '問題点の重要度から決定: 重大が 1 件以上 → 不合格、警告が 1 件以上 → 要確認、それ以外 → 合格。', '試験結果の結論。', '判定ロジックシートの各条件を参照。', '注意・情報は総合判定に影響しません。'),
-        @(24, '判定（API 別）', '-', 'OK / 注意 / NG', 'NG: エラー率が基準超過、またはパーセンタイルが基準超過（perf 構成は送信量の NG を含む）。注意: エラーあり・基準の 80% 超・ばらつき大・Apdex 0.85 未満。OK: それ以外。', 'API ごとの結論。コメント列に理由を表示します。', '', '件数 30 件未満の API はコメントに「参考値」と表示します。'))
+        @(24, '判定（API 別）', '-', 'OK / 注意 / NG', 'NG: エラー率が基準超過、またはパーセンタイルが基準超過（perf 構成は送信量の NG を含む）。注意: エラーあり・基準の 80% 超・ばらつき大・Apdex 0.85 未満。OK: それ以外。', 'API ごとの結論。コメント列に理由を表示します。', '', '件数 30 件未満の API はコメントに「参考値」と表示します。'),
+        @(25, '遅延サンプル', '-', '件・%', 'API ごとに、応答時間が「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」のリクエスト（-SlowThreshold で ms を指定するとすべての API に同じ値）。', '周期・スパイク分析で、遅延の集中・周期・内訳を調べる対象のリクエスト。', '判定（合格 / 不合格）には使いません。', '基準は API ごとの中央値から決めるため、もともと遅い API と速い API を同じように扱えます。'),
+        @(26, 'スパイク', '-', '回・秒', '1 秒ごとに、その秒に開始したリクエストのうち遅延サンプルが 3 件以上・10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。λ = スパイク以外の時間の遅延の割合 × その秒の件数）の秒をスパイクの秒とし、間の 1 秒の空きまでをつないだもの。山 = スパイクの中で遅延サンプルが最も多い 1 秒。', '短い時間に、全体（または一部の API）がまとめて遅くなった時間。', '3 回以上で注意（R28）。遅延サンプルの大半がスパイク中なら、遅延は時刻に集中しています。', '1 秒単位で数えるため、時系列シートの間隔・HTML レポートの 1 分ごとの集計では見えない短い遅延も検出します。'),
+        @(27, 'スパイクの周期・時刻（毎分の何秒目か）', '-', '秒', '周期 = スパイクの山の間隔が、候補の周期の 1～4 倍 ± 5%（最小 1 秒）に入る数が最も多い候補（間隔の 6 割以上が当てはまる場合）。時刻 = 山の時刻の秒（毎分 0～59 秒）が最も集まる 3 秒（6 割以上で集中）。', '定期的に動く処理（GC・接続プールの検査・監視の収集・バッチ・cron・DB のイベント）や、一定の時間で作り直す接続の手掛かり。', '同じ周期・時刻のサーバ側の処理を、ログ・メトリクスで探します。', '時刻は JMeter を実行したマシンの時計です。サーバの時計とずれている場合は補正して比べます。'),
+        @(28, '遅延の内訳（増分）', '-', 'ms', '遅延サンプルと、同じ API の通常のリクエストの平均の差を、接続（Connect）・処理待ち（Latency − Connect）・受信（elapsed − Latency）に分けたもの（API ごとの差を遅延サンプルの件数で平均）。', '遅延がどこで起きたか。処理待ち → サーバ側、接続 → 接続の確立、受信 → 応答の受信。', '新規接続（Connect > 0）が遅延サンプルに偏っている場合は、接続の確立が原因です（R29）。', 'Latency 列が無い JTL では内訳が分かりません。Connect 列が無い場合、処理待ちは接続を含みます。'),
+        @(29, 'リクエストの開始の空白', '-', 'ms', '連続して開始した 2 つのリクエストの間隔の最大（送信元ごと）。スパイクの 1 秒前～1 秒後と、通常の秒（最大 200 秒）の中央値を比べる。', 'JMeter（負荷をかける側）が一時停止すると、すべてのスレッドが新しいリクエストを開始できず、開始の空白が大きくなります。', '300 ms 以上かつ通常の 4 倍以上がスパイクの半数以上（2 回以上）で、JMeter 側の一時停止の兆候（R30）。', 'スレッドの使用率が 50% を超える（多くのスレッドが応答待ち）場合は、サーバの遅延でも開始が止まるため判断しません。'))
     $sh.PrintRows = '$5:$5'
     # ---------------------------------------------------------------- 判定ロジック
     $sh = New-Sheet $book '判定ロジック'
@@ -6487,7 +7656,10 @@ function Build-Guide {
         @('R24', 'データ', 'JTL と HTML レポート・結果ログ・perf_summary の件数が一致しない', (Cv '注意' 'w'), '-', '集計に使ったファイルが同じ実行のものか確認します。'),
         @('R25', 'データ', 'perf 構成で集計 CSV（perf_summary）が無い', (Cv '警告' 'w'), '-', '強制終了していないか確認します（送信量の判定は JTL から再計算した参考値になります）。'),
         @('R26', 'データ', 'JTL に読み込めない行がある', (Cv '注意' 'w'), '-', 'JMeter の強制終了・ディスク容量不足を確認します。'),
-        @('R27', 'データ', 'リクエストの記録が 0 件', (Cv '重大' 'wb'), '-', 'テストが実行されていないか、開始前に停止しています。ログ分析シートを確認します。'))
+        @('R27', 'データ', 'リクエストの記録が 0 件', (Cv '重大' 'wb'), '-', 'テストが実行されていないか、開始前に停止しています。ログ分析シートを確認します。'),
+        @('R28', 'スパイク・周期', 'スパイク（1 秒単位の遅延の集中。基本指標 No.26）が 3 回以上ある（周期・毎分の秒・遅延の主な内訳を表示）', (Cv '注意' 'w'), '-SlowThreshold', 'JMeter 側の一時停止の兆候がある → JMeter の GC・CPU を先に確認。内訳が接続 → JMeter の接続の作り直し（httpclient4.time_to_live）・TLS・名前解決・ロードバランサ。内訳が処理待ち → 同じ時刻のサーバ側の定期処理（AP サーバの GC・コネクションプールの検査や取得待ち・DB のイベントやロック待ち・オートスケール・監視の収集）。'),
+        @('R29', '接続', '遅延サンプルの 50% 以上が新規接続（Connect > 0）で、全体の新規接続の割合の 2 倍以上（遅延サンプル 20 件以上）', (Cv '注意' 'w'), '-SlowThreshold', '接続の確立が遅い原因（TLS・名前解決・ロードバランサ・送信元のポート）を確認します。スレッドごとの再接続の間隔が httpclient4.time_to_live と一致する場合は、JMeter の設定による定期的な作り直しです（-Jhttpclient4.time_to_live で間隔が変わるか確認）。'),
+        @('R30', '実行環境', 'スパイクの半数以上（2 回以上）で、リクエストの開始の空白（基本指標 No.29）が 300 ms 以上かつ通常の秒の 4 倍以上（スレッドの使用率 50% 以下の場合）', (Cv '注意' 'w'), '（固定）', 'JMeter（負荷をかける側）の一時停止（GC の停止・CPU 不足・仮想マシンの一時停止）を確認します（JVM_ARGS に -Xlog:gc*:file=gc.log:time,uptime を指定して GC ログを出力）。応答時間が負荷をかける側の停止を含んでいないか確かめます。'))
     # ---------------------------------------------------------------- perf 構成の指標
     $sh = New-Sheet $book 'perf構成の指標'
     $last = 7
@@ -6552,6 +7724,15 @@ function Build-Guide {
         @('時系列', '集計表', 'スレッド数・受信・送信・平均 Connect', '区間内の allThreads の最大値、通信量（KB/秒）、Connect の平均。'),
         @('時系列', 'グラフ', 'スループット・応答時間・エラー件数・スレッド数', '集計表の値のグラフ。スレッド数の列が無い場合は受信量のグラフ。'),
         @('時系列', 'API 別の平均応答時間', 'API ごとの列', '区間ごとの API 別の平均応答時間（先頭の 20 API）。空欄はその区間にリクエストが無いこと。'),
+        @('周期・スパイク分析', '判定のまとめ', '遅延サンプルの基準～JMeter 側の一時停止の兆候', '遅延サンプル（基本指標 No.25）・スパイク（No.26）・周期と時刻（No.27）・遅延の主な内訳（No.28）・新規接続と遅延・スレッドごとの再接続の間隔・JMeter 側の一時停止の兆候（No.29）の結果。'),
+        @('周期・スパイク分析', '所見', '番号付きの文', 'スパイクの有無・周期・時刻、遅延の内訳、新規接続と JMeter の再接続、JMeter 側の一時停止の兆候、遅延した集計グループ・API、summariser・HTML レポートの集計の粒度による見え方を文章にしたもの。'),
+        @('周期・スパイク分析', 'API 別の遅延サンプル', '遅延の基準・遅延件数・遅延の割合・スパイク中 / 外の遅延の割合・遅延 / 通常の平均・増分とその内訳・新規接続の割合', 'API ごとの遅延サンプル。スパイク中の遅延の割合が 10% 以上でスパイク外の 3 倍以上の API（太字の警告色）は、スパイクで遅延した API。'),
+        @('周期・スパイク分析', '集計グループ別の遅延', 'API の数・件数・遅延件数・スパイク中の件数・スパイク中 / 外の遅延の割合・スパイクでの遅延', 'perf 構成で集計グループが 2 つ以上ある場合。一部のグループだけ「あり」なら、そのグループの接続先の処理が原因の可能性が高い。'),
+        @('周期・スパイク分析', 'スパイクの一覧', '発生時刻・継続・前回からの間隔・毎分の秒・区間・件数・遅延件数・遅延の平均・最大・平均 Connect・平均処理待ち・新規接続の割合・開始の最大の空白・開始の停止・主な API', 'スパイクごとの結果（先頭の 200 回）。発生時刻はスパイクの山の時刻。'),
+        @('周期・スパイク分析', '毎分の何秒目か', '秒（毎分）・件数・遅延件数・遅延の割合・スパイクの山', '試験全体を時刻の秒ごとにまとめた結果と、遅延の割合の縦棒グラフ。特定の秒だけ高い場合は、時刻に同期した定期処理を疑います。'),
+        @('周期・スパイク分析', 'スパイクの間隔', '間隔・回数・割合', 'スパイクの山の間隔（多い順に 10 種類）。'),
+        @('周期・スパイク分析', 'スレッドごとの再接続・遅延の間隔', '新規接続の件数・再接続の間隔・httpclient4.time_to_live・一致する割合・遅延の間隔', 'スレッドごとの新規接続（Connect > 0）・遅延サンプルの間隔と、JMeter の接続の最大再利用時間との比較。'),
+        @('周期・スパイク分析', '1 秒ごとの推移', '時刻・件数・平均・最大・遅延件数・新規接続・スパイク', 'スパイクの山が最も多い 10 分間の 1 秒ごとの値と、応答時間・遅延件数のグラフ。'),
         @('応答時間分布', 'パーセンタイル', '最小・中央値・75/90/95/99/99.9%tile・最大', '基本指標 No.5～8。'),
         @('応答時間分布', 'パーセンタイル', 'ばらつき・基準以内の割合', '基本指標 No.10・11。'),
         @('応答時間分布', '度数分布（全体・API 別）', '応答時間の範囲・件数・割合・累積の割合', '0～100・100～200・200～300・300～500・500～1,000・1,000～2,000・2,000～3,000・3,000～5,000・5,000～10,000・10,000 ms 超の 10 区分（各区分は上限の値を含む）。API 別は各 API の件数に対する割合。'),
@@ -6592,7 +7773,7 @@ function Build-Guide {
         @('*.jtl（XML 形式）・*.csv（JTL 形式）', 'jmeter.save.saveservice.output_format=xml にした場合・-l に .csv を指定した場合', 'XML / CSV', '集計の元データとして読み込みます。', 'XML: httpSample / sample 要素の属性（t, lt, ct, ts, s, lb, rc, rm, tn, by, sby, ng, na）。'),
         @('api_result.log', 'standard 構成（[任意] 結果ログ出力。RESULT_DIR）', 'タブ区切り（UTF-8）', '件数・失敗件数の照合、エラーのリクエスト・レスポンスの内容（error_detail.xml が無い場合）、JTL が無い場合の元データ（Latency・Connect・スレッド数なし）。', '日時・結果（OK / NG）・ステータス・応答時間ms・受信バイト・ラベル・リクエスト・スレッド・メッセージ。NG の行の後に [REQUEST] / [RESPONSE] の行。最後に「# ==== テスト終了: 合計= 成功= 失敗= 経過秒=」。'),
         @('error_detail.xml', 'standard / perf 構成（[任意] エラー詳細出力 XML。RESULT_DIR）', 'XML（UTF-8）', 'エラーの詳細（リクエスト・レスポンス・検証の結果）。強制終了で閉じタグが無い場合も、読めたところまで使います。', 'httpSample 要素（失敗したリクエストだけ）と、assertionResult・requestHeader・responseHeader・responseData・method・queryString・java.net.URL。'),
-        @('jmeter.log / jmeter_<RUN_ID>.log', 'standard / perf 構成（-j）', 'テキスト（Windows の Java 17 は MS932、Linux は UTF-8 が多い）', '実行環境・実行時のプロパティ・WARN / ERROR・summariser・PERF ログ・スレッドグループの起動。Apdex のしきい値・許容誤差（TOLERANCE_PCT）も読み取ります。', '「日時 レベル ロガー: メッセージ」の行。Loading file（JMX）・Setting JMeter property（-J）・Loading additional properties from（-q）・Starting N threads for group など。'),
+        @('jmeter.log / jmeter_<RUN_ID>.log', 'standard / perf 構成（-j）', 'テキスト（Windows の Java 17 は MS932、Linux は UTF-8 が多い）', '実行環境・実行時のプロパティ・WARN / ERROR・summariser・PERF ログ・スレッドグループの起動。Apdex のしきい値・許容誤差（TOLERANCE_PCT）、周期・スパイク分析で比べる httpclient4.time_to_live・summariser.interval・jmeter.reportgenerator.overall_granularity も、-J と -q のプロパティファイルから読み取ります。', '「日時 レベル ロガー: メッセージ」の行。Loading file（JMX）・Setting JMeter property（-J）・Loading additional properties from（-q）・Starting N threads for group など。'),
         @('report\statistics.json / report_all\statistics.json', 'standard / perf 構成（-e -o の HTML レポート）', 'JSON', '件数・エラー件数の照合。', 'ラベルごとの sampleCount, errorCount, meanResTime, medianResTime, pct1ResTime（90）, pct2ResTime（95）, pct3ResTime（99）, throughput など。パーセンタイルは直近 20,000 件で計算した値です。'),
         @('report_S*_EVAL_*\statistics.json', 'perf 構成（perf_report_cmds のコマンドで作成した区間別の HTML レポート）', 'JSON', '試験情報シートの入力ファイルの一覧に表示します（集計には使いません）。', ''),
         @('perf_summary_<RUN_ID>.csv', 'perf 構成（Z01 後処理）', 'CSV（UTF-8 BOM 付き）', '送信量判定・ステージ別シート、問題点 R15～R19。', 'perf構成の指標シートを参照。'),
@@ -6629,7 +7810,8 @@ function Build-Guide {
         @(17, 'HTML レポートとパーセンタイルの値が違う', '試験情報', 'HTML レポートは API ごとに直近 20,000 件だけで計算します（本レポートは全件）。perf_summary は 1 ms 単位の度数分布から求めます。', '件数が 20,000 件を超える API は、本レポート（全件）の値を使って判断します。HTML レポートで全件を使う場合は jmeter.reportgenerator.statistic_window=-1 で作り直します。'),
         @(18, 'jmeter.log に OutOfMemoryError', 'ログ分析', 'JMeter（負荷をかける側）のヒープ不足（スレッド数・応答サイズ・リスナーが多い）。', 'HEAP を増やし、GUI 用のリスナー（結果ツリーなど）を無効にして CLI で実行します。結果が欠けているため再試験します。'),
         @(19, 'perf_summary が無い・集計 CSV の件数が少ない', '試験情報・送信量判定', '強制終了（kill -9・端末の切断）で後処理（Z00）が動いていない。', 'shutdown.sh / stoptest.sh で停止し、長時間の実行は nohup で行います。'),
-        @(20, '件数が少なく統計値が参考値になる', 'API別統計', '実行時間・ループ回数が短い、送信量が少ない API。', '実行時間（HOLD_SEC・DURATION・LOOPS）を延ばして、API ごとに 30 件以上（できれば数百件以上）にします。'))
+        @(20, '件数が少なく統計値が参考値になる', 'API別統計', '実行時間・ループ回数が短い、送信量が少ない API。', '実行時間（HOLD_SEC・DURATION・LOOPS）を延ばして、API ごとに 30 件以上（できれば数百件以上）にします。'),
+        @(21, '応答時間が一定の間隔（約 1 分ごとなど）で悪化する・summariser の行が 1 行おきに悪化する', '周期・スパイク分析・時系列・ログ分析', '時刻に同期した定期処理（監視の収集・バッチ・DB のイベント）、一定の間隔で動く処理（AP サーバの GC の停止・コネクションプールの検査やアイドル接続の整理・接続の取得待ち）、JMeter の接続の作り直し（httpclient4.time_to_live）、JMeter（負荷をかける側）の GC・CPU 不足。または、summariser（30 秒）・HTML レポート（1 分）・監視（1 分）の集計の区切りによる見え方。', '周期・スパイク分析シートで、JMeter 側の一時停止の兆候（開始の空白）→ 遅延サンプルと新規接続の関係・再接続の間隔 → 遅延の内訳（処理待ちならサーバ側）→ 遅延した集計グループ・API → 毎分の何秒目か、の順に確認し、同じ時刻のサーバ側のログ・メトリクス（GC ログ、コネクションプールの取得待ち、DB のイベント・ロック、オートスケール、監視の収集の時刻）と突き合わせます。'))
     # ---------------------------------------------------------------- 用語集
     $sh = New-Sheet $book '用語集'
     $last = 5
@@ -6660,7 +7842,11 @@ function Build-Guide {
         @('ロングラン試験', 'Endurance / Soak Test', '長時間（数時間以上）負荷をかけ続け、劣化（メモリリークなど）がないかを確認する試験（perf 構成の P2）。'),
         @('キャパシティ試験', 'Capacity Test', '負荷を段階的に上げて、基準を満たす最大の処理量（余裕）を確認する試験（perf 構成の P3）。'),
         @('summariser', 'Summariser', 'JMeter が一定間隔（既定 30 秒）でログ・コンソールに出力する集計（summary + / summary =）。'),
-        @('HTML レポート（ダッシュボード）', 'Dashboard Report', 'JMeter が -e -o（または -g）で JTL から作る HTML のレポート。statistics.json に統計値を出力します。'))
+        @('HTML レポート（ダッシュボード）', 'Dashboard Report', 'JMeter が -e -o（または -g）で JTL から作る HTML のレポート。statistics.json に統計値を出力します。時系列のグラフは jmeter.reportgenerator.overall_granularity（既定 60,000 ms）ごとの値です。'),
+        @('スパイク', 'Spike', '短い時間に、全体（または一部の API）の応答時間がまとめて遅くなること。本レポートでは、遅延サンプルが 1 秒間に集中した時間（周期・スパイク分析シート）。'),
+        @('遅延サンプル', 'Slow Sample', '本レポートで、応答時間が API ごとの基準（中央値の 2 倍以上かつ中央値 + 200 ms 以上。-SlowThreshold で指定可）以上のリクエスト。'),
+        @('新規接続・接続の最大再利用時間', 'Connection Time To Live（httpclient4.time_to_live）', 'JMeter（HttpClient4）は接続を再利用し（KeepAlive）、作ってから time_to_live（JMeter 5.6.3 の既定 60,000 ms）を過ぎた接続は作り直します。作り直したリクエストは Connect > 0（新規接続）になります。'),
+        @('GC の停止（STW）', 'Stop-The-World Pause', 'Java の GC（ガベージコレクション）で、すべてのスレッドが一時停止すること。サーバで起きると処理待ちが、JMeter で起きると応答時間とリクエストの開始の空白が大きくなります。'))
     return $book
 }
 # -Guide: 説明書（docs\JMeter_Report_Metrics_Guide.xlsx）と Base64 文字列を出力する
@@ -8564,7 +9750,9 @@ jmeter_report.ps1 - JMeter の実行結果から性能試験結果の Excel レ�
   -ApdexSatisfied <ms>       Apdex の満足のしきい値 T（既定: プロパティの値 または 500）
   -ApdexTolerated <ms>       Apdex の許容のしきい値 F（既定: プロパティの値 または 1500）
   -Interval <秒>             時系列の集計の間隔（既定: 自動）
-  -Base64                    レポートと出力項目一覧の Base64 文字列（<ファイル名>_base64.txt）も出力します
+  -SlowThreshold <ms>        周期・スパイク分析の遅延サンプルの基準（既定 0 = 自動: API ごとに、応答時間が
+                             中央値の 2 倍以上 かつ 中央値 + 200 ms 以上）
+  -Base64                   レポートと出力項目一覧の Base64 文字列（<ファイル名>_base64.txt）も出力します
   -Guide                     レポートの各数値項目の説明書（docs\JMeter_Report_Metrics_Guide.xlsx）と
                              その Base64 文字列（JMeter_Report_Metrics_Guide_base64.txt）を出力します
   -h, -Help                  この使い方を表示します
