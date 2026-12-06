@@ -276,9 +276,9 @@ add_target() {
         esac
     fi
 
-    local l
-    for l in ${LABELS[@]+"${LABELS[@]}"}; do    # 重複は無視
-        [ "$l" = "$label" ] && return 0
+    local l label_lc="${label,,}"
+    for l in ${LABELS[@]+"${LABELS[@]}"}; do    # 重複は無視（大文字・小文字を区別しない）
+        [ "${l,,}" = "$label_lc" ] && return 0
     done
     HOSTS+=("$host"); PORTS+=("$port"); LABELS+=("$label")
 }
@@ -487,6 +487,8 @@ if [ ${#REQ_URLS[@]} -gt 0 ]; then
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/warmup.XXXXXX") ||
         { echo "ERROR: cannot create a temporary directory." >&2; exit 2; }
     trap 'rm -rf "$TMP_DIR"' EXIT
+    trap 'rm -rf "$TMP_DIR"; exit 130' INT
+    trap 'rm -rf "$TMP_DIR"; exit 143' TERM
 
     width=30        # 表示の桁そろえ (最大 60 桁)
     for url in "${REQ_URLS[@]}"; do

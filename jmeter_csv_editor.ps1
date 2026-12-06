@@ -608,12 +608,13 @@ namespace JmCsvEditor
         }
         public void AfterSave(Output o, string path)
         {
+            bool wasSameFormat = SameFormat;
             Source = o.Text; SrcDelim = S.DelimText; SrcQuoted = S.Quoted;
             int n = Recs.Count;
             for (int i = 0; i < n; i++)
             {
                 Rec r = Recs[i];
-                bool wasRaw = r.RawStart >= 0 && !r.Changed;
+                bool wasRaw = wasSameFormat && r.RawStart >= 0 && !r.Changed;
                 r.Orig = r.F;
                 r.RawStart = o.RecStart[i]; r.RawLen = o.RecLen[i]; r.Term = o.RecTerm[i]; r.Line = o.RecLine[i];
                 if (i + 1 < n)
@@ -2743,12 +2744,12 @@ namespace JmCsvEditor
         // t[a..b) の改行の数（\r\n は 1 つ）
         public static int Breaks(string t, int a, int b)
         {
-            int c = 0, n = t.Length;
-            for (int k = a; k < b; k++)
+            int c = 0, end = Math.Min(b, t.Length);
+            for (int k = a; k < end; k++)
             {
                 char ch = t[k];
                 if (ch == '\n') c++;
-                else if (ch == '\r' && (k + 1 >= n || t[k + 1] != '\n')) c++;
+                else if (ch == '\r' && (k + 1 >= end || t[k + 1] != '\n')) c++;
             }
             return c;
         }
@@ -2942,13 +2943,27 @@ namespace JmCsvEditor
             int shown = 0;
             HashSet<int> seen = new HashSet<int>();
             bool header = false;
-            foreach (Loc l in Locs)
+            if (AllRecs.Count > 0)
             {
-                if (l.Rec < 0) continue;
-                if (l.Rec < headerOffset) { header = true; continue; }
-                if (!seen.Add(l.Rec)) continue;
-                if (shown < 5) parts.Add((l.Rec - headerOffset + 1).ToString("N0"));
-                shown++;
+                foreach (int rec in AllRecs)
+                {
+                    if (rec < 0) continue;
+                    if (rec < headerOffset) { header = true; continue; }
+                    if (!seen.Add(rec)) continue;
+                    if (shown < 5) parts.Add((rec - headerOffset + 1).ToString("N0"));
+                    shown++;
+                }
+            }
+            else
+            {
+                foreach (Loc l in Locs)
+                {
+                    if (l.Rec < 0) continue;
+                    if (l.Rec < headerOffset) { header = true; continue; }
+                    if (!seen.Add(l.Rec)) continue;
+                    if (shown < 5) parts.Add((l.Rec - headerOffset + 1).ToString("N0"));
+                    shown++;
+                }
             }
             string s = "";
             if (header) s = "1 行目（見出し）";
@@ -5082,7 +5097,9 @@ namespace JmCsvEditor
             Columns[2].MinimumWidth = (int)(80 * s);
             RowTemplate.Height = Font.Height + (int)(8 * s);
             ColumnHeadersHeight = Font.Height + (int)(10 * s);
+            Font prevBold = Columns[1].DefaultCellStyle.Font;
             Columns[1].DefaultCellStyle.Font = new Font(Font, FontStyle.Bold);
+            if (prevBold != null && !ReferenceEquals(prevBold, Font)) prevBold.Dispose();
         }
         public void Bind(CsvDoc d, int rec)
         {
@@ -5632,7 +5649,11 @@ namespace JmCsvEditor
                 else if (c == '\n') sb.Append("↵");
                 else if (c == '\t') sb.Append("→");
                 else sb.Append(c);
-                if (sb.Length >= maxLen) { sb.Append("…"); break; }
+                if (sb.Length >= maxLen)
+                {
+                    if (i + 1 < s.Length) sb.Append("…");
+                    break;
+                }
             }
             return sb.ToString();
         }
@@ -5706,17 +5727,45 @@ namespace JmCsvEditor
             double min = sorted[0];
             double max = sorted[n - 1];
             if (max <= min) return bins;
+            double range = max - min;
+            if (double.IsNaN(range) || double.IsInfinity(range) || range <= 0.0) return bins;
+
+            if (allInt && range <= 9.0)
+            {
+                int span = (int)Math.Round(range) + 1;
+                if (span >= 2 && span <= 10)
+                {
+                    int[] icounts = new int[span];
+                    for (int i = 0; i < n; i++)
+                    {
+                        int bi = (int)Math.Round(sorted[i] - min);
+                        if (bi < 0) bi = 0;
+                        if (bi >= span) bi = span - 1;
+                        icounts[bi]++;
+                    }
+                    int icum = 0;
+                    for (int b = 0; b < span; b++)
+                    {
+                        double val = min + b;
+                        icum += icounts[b];
+                        HistBin hb = new HistBin();
+                        hb.Low = val;
+                        hb.High = val;
+                        hb.Count = icounts[b];
+                        hb.Ratio = (double)icounts[b] / n;
+                        hb.CumRatio = (double)icum / n;
+                        hb.Label = FormatEdge(val, true);
+                        bins.Add(hb);
+                    }
+                    return bins;
+                }
+            }
 
             int k = (int)Math.Ceiling(Math.Log(n, 2.0) + 1.0);
             if (k < 5) k = 5;
             if (k > 10) k = 10;
-            if (allInt && (max - min) <= 9.0)
-            {
-                int span = (int)Math.Round(max - min) + 1;
-                if (span >= 2 && span <= 10) k = span;
-            }
 
-            double width = (max - min) / k;
+            double width = range / k;
             int[] counts = new int[k];
             for (int i = 0; i < n; i++)
             {
@@ -5740,7 +5789,7 @@ namespace JmCsvEditor
                 hb.Count = counts[b];
                 hb.Ratio = (double)counts[b] / n;
                 hb.CumRatio = (double)cum / n;
-                if (intBin && width == 1.0)
+                if (intBin && Math.Abs(width - 1.0) < 1e-9 && (b < k - 1 || Math.Abs(hi - lo) < 1e-9))
                 {
                     hb.Label = FormatEdge(lo, true);
                 }
@@ -5980,7 +6029,7 @@ namespace JmCsvEditor
 
                     if (Json.LooksLike(v))
                     {
-                        if (Json.Check(v) < 0) jsonValid++; else jsonInvalid++;
+                        if (v.IndexOf("${", StringComparison.Ordinal) >= 0 || Json.Check(v) < 0) jsonValid++; else jsonInvalid++;
                     }
                     else if (string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "false", StringComparison.OrdinalIgnoreCase))
                     {
@@ -6083,28 +6132,57 @@ namespace JmCsvEditor
                         cd.InferredType = "文字列";
                     }
 
-                    // 頻度ソート（降順、同数は辞書順）および正規化エントロピー計算
-                    List<KeyValuePair<string, int>> pairs = new List<KeyValuePair<string, int>>(freq.Count);
+                    // 頻度上位抽出（降順、同数は辞書順）および正規化エントロピー計算
+                    // 高カーディナリティ列では全件ソートを避け、上位 keep 件のみ保持する
+                    int distinctCnt = freq.Count;
+                    int keep = Math.Max(5, topN);
+                    List<KeyValuePair<string, int>> pairs = new List<KeyValuePair<string, int>>(Math.Min(distinctCnt, keep));
                     double entropy = 0.0;
                     double invN = 1.0 / nonEmpty;
                     double invLn2 = 1.0 / Math.Log(2.0);
-                    foreach (KeyValuePair<string, int> kv in freq)
+                    if (distinctCnt <= keep * 4)
                     {
-                        pairs.Add(kv);
-                        double p = kv.Value * invN;
-                        entropy -= p * Math.Log(p) * invLn2;
+                        foreach (KeyValuePair<string, int> kv in freq)
+                        {
+                            pairs.Add(kv);
+                            double p = kv.Value * invN;
+                            entropy -= p * Math.Log(p) * invLn2;
+                        }
+                        pairs.Sort(delegate(KeyValuePair<string, int> a, KeyValuePair<string, int> b)
+                        {
+                            int cmp = b.Value.CompareTo(a.Value);
+                            return cmp != 0 ? cmp : string.CompareOrdinal(a.Key, b.Key);
+                        });
+                    }
+                    else
+                    {
+                        foreach (KeyValuePair<string, int> kv in freq)
+                        {
+                            double p = kv.Value * invN;
+                            entropy -= p * Math.Log(p) * invLn2;
+                            if (pairs.Count == keep)
+                            {
+                                KeyValuePair<string, int> worst = pairs[keep - 1];
+                                if (kv.Value < worst.Value || (kv.Value == worst.Value && string.CompareOrdinal(kv.Key, worst.Key) >= 0))
+                                    continue;
+                            }
+                            int ins = pairs.Count;
+                            while (ins > 0)
+                            {
+                                KeyValuePair<string, int> prev = pairs[ins - 1];
+                                int cmp = kv.Value.CompareTo(prev.Value);
+                                if (cmp < 0 || (cmp == 0 && string.CompareOrdinal(kv.Key, prev.Key) >= 0)) break;
+                                ins--;
+                            }
+                            if (pairs.Count == keep) pairs.RemoveAt(keep - 1);
+                            pairs.Insert(ins, kv);
+                        }
                     }
                     freq = null;
 
-                    pairs.Sort(delegate(KeyValuePair<string, int> a, KeyValuePair<string, int> b)
+                    if (distinctCnt >= 2)
                     {
-                        int cmp = b.Value.CompareTo(a.Value);
-                        return cmp != 0 ? cmp : string.CompareOrdinal(a.Key, b.Key);
-                    });
-
-                    if (pairs.Count >= 2)
-                    {
-                        double maxH = Math.Log(pairs.Count) * invLn2;
+                        double maxH = Math.Log(distinctCnt) * invLn2;
                         double norm = maxH > 0 ? entropy / maxH : 0.0;
                         if (norm < 0.0) norm = 0.0;
                         if (norm > 1.0) norm = 1.0;
@@ -6136,7 +6214,7 @@ namespace JmCsvEditor
                         vf.CumRatio = (double)cumCnt / nonEmpty;
                         cd.TopValues.Add(vf);
                     }
-                    cd.OtherDistinctCount = pairs.Count - take;
+                    cd.OtherDistinctCount = distinctCnt - take;
                     cd.OtherCount = nonEmpty - cumCnt;
                     cd.OtherRatio = (double)cd.OtherCount / nonEmpty;
                     pairs = null;
@@ -6278,7 +6356,7 @@ namespace JmCsvEditor
             res.TotalFiles = targets.Count;
 
             double sumUnique = 0.0;
-            int uniqFiles = 0;
+            int uniqCols = 0;
 
             for (int i = 0; i < targets.Count; i++)
             {
@@ -6306,9 +6384,11 @@ namespace JmCsvEditor
                     res.TotalJmWarnings += fd.JmWarnings;
                     res.AlertColCount += fd.WarnColCount + fd.CautionColCount;
                     if (fd.DupRowCount > 0) res.DupRowFileCount++;
-                    if (!double.IsNaN(fd.AvgUniqueRate)) { sumUnique += fd.AvgUniqueRate; uniqFiles++; }
                     for (int c = 0; c < fd.Columns.Count; c++)
+                    {
+                        if (!double.IsNaN(fd.Columns[c].UniqueRate)) { sumUnique += fd.Columns[c].UniqueRate; uniqCols++; }
                         if (fd.Columns[c].IsNumeric) res.NumericColCount++;
+                    }
                 }
                 for (int a = 0; a < fd.Alerts.Count; a++)
                 {
@@ -6318,7 +6398,7 @@ namespace JmCsvEditor
             }
 
             res.OverallEmptyRate = res.TotalCells > 0 ? (double)res.TotalEmptyCells / res.TotalCells : 0.0;
-            if (uniqFiles > 0) res.AvgUniqueRate = sumUnique / uniqFiles;
+            if (uniqCols > 0) res.AvgUniqueRate = sumUnique / uniqCols;
 
             // アラートは重要度降順、同重要度は元の順
             List<KeyValuePair<int, DistAlert>> indexed = new List<KeyValuePair<int, DistAlert>>(res.AllAlerts.Count);
@@ -7148,7 +7228,7 @@ namespace JmCsvEditor
 
             o.Append("<pageMargins left=\"0.4\" right=\"0.4\" top=\"0.55\" bottom=\"0.55\" header=\"0.25\" footer=\"0.25\"/>");
             o.Append("<pageSetup paperSize=\"9\" orientation=\"").Append(sh.Landscape ? "landscape" : "portrait").Append("\" fitToWidth=\"1\" fitToHeight=\"0\"/>");
-            o.Append("<headerFooter><oddFooter>&amp;L&amp;9 ").Append(XEsc(sh.Name)).Append("&amp;R&amp;9 &amp;P / &amp;N</oddFooter></headerFooter>");
+            o.Append("<headerFooter><oddFooter>&amp;L&amp;9 ").Append(XEsc(sh.Name.Replace("&", "&&"))).Append("&amp;R&amp;9 &amp;P / &amp;N</oddFooter></headerFooter>");
             if (hasDrawing) o.Append("<drawing r:id=\"rId1\"/>");
             o.Append("</worksheet>");
             return o.ToString();
@@ -9064,9 +9144,19 @@ function Invoke-BatchFillMode {
         $fr = $doc.UpdateColumnValues($recs, $col, $spec, $um, $null)
     }
 
+    $target = $(if ($OutPath) { Resolve-UserPath $OutPath } else { $full })
+    if ($OutPath) {
+        $inProt = New-Object System.Collections.Generic.List[object]
+        if ($rs.UsedJmx) { $inProt.Add(@{ Label = '参照 JMX'; Path = [string]$rs.UsedJmx }) }
+        if ($ValuesFile -and ($spec.Pattern -eq 'list' -or $spec.Pattern -eq 'fixed')) {
+            $vfProt = Resolve-UserPath $ValuesFile
+            if ($vfProt) { $inProt.Add(@{ Label = '候補ファイル (-ValuesFile)'; Path = $vfProt }) }
+        }
+        $colErr = Find-OutputPathCollision $inProt @(@{ Label = '出力ファイル (-OutPath)'; Path = $target })
+        if ($colErr) { Write-Line ('[ERROR] ' + $colErr) Red; return 3 }
+    }
     $out = $doc.Build()
     $cr = [JmCsvEditor.Validator]::Run($doc, $out)
-    $target = $(if ($OutPath) { Resolve-UserPath $OutPath } else { $full })
     $w = Write-FileSafely $target $out.Bytes -NoBackup:$NoBackup -NonInteractive
     if (-not $w.Ok) { Write-Line ('[ERROR] 保存できませんでした: ' + $w.Message) Red; return 3 }
 
@@ -9251,6 +9341,10 @@ function Invoke-AnalyzeMode {
         return 3
     }
     $outXlsx = $(if ($OutPath) { Resolve-UserPath $OutPath } else { Get-DefaultAnalyzeOutPath $targetFull })
+    if ($OutPath -and (Test-Path -LiteralPath $outXlsx -PathType Container)) {
+        Write-Line ('[ERROR] 出力先（出力 Excel (-OutPath)）に既存のフォルダは指定できません: ' + $outXlsx) Red
+        return 3
+    }
     if (-not $outXlsx.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase)) { $outXlsx += '.xlsx' }
     $jOut = $(if ($ReportJson) { Resolve-UserPath $ReportJson } else { $null })
 

@@ -93,6 +93,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $false }
 
 function Exit-Usage([string]$Message) {
     Write-Host "ERROR: $Message" -ForegroundColor Red
@@ -182,7 +183,11 @@ if ($TargetFile) {
     if (-not (Test-Path -LiteralPath $TargetFile -PathType Leaf)) {
         Exit-Usage "cannot read target file: $TargetFile"
     }
-    foreach ($line in (Get-Content -LiteralPath $TargetFile)) {
+    # Resolve the path first: .NET methods do not follow Set-Location.
+    $targetPath = (Resolve-Path -LiteralPath $TargetFile).ProviderPath
+    $targetText = [System.IO.File]::ReadAllText($targetPath, (New-Object System.Text.UTF8Encoding($false, $false)))
+    if ($targetText.Length -gt 0 -and $targetText[0] -eq [char]0xFEFF) { $targetText = $targetText.Substring(1) }
+    foreach ($line in ($targetText -split "`r?`n")) {
         $line = $line -replace '#.*$', ''
         foreach ($word in ($line -split '\s+')) {
             if ($word) { $rawTargets.Add($word) }

@@ -619,6 +619,21 @@ println 'MANUAL STEADY SUMMARY ONLY OK'
 }
 println 'MANUAL SEND_ONLY OK'
 
+// ---- 5b) perf_manual C01 初回コンパイル遅延時の t0 逆算（PERF_TOTAL_SEC ベース）と T01 の RAMPUP_SEC=0 初期タグ
+def rt0 = start([PATTERN: 'P1', RESULT_DIR: '~/res', RUN_ID: 'man_t0chk', RAMPUP_SEC: '0', STARTUP_WAIT_SEC: '120', HOLD_SEC: '60'])
+long totalSecM = Long.parseLong(rt0.props.getProperty('PERF_TOTAL_SEC'))
+long schedStartM = System.currentTimeMillis() - 2500L
+rt0.ctx.thread.endTime = schedStartM + totalSecM * 1000L
+// T01: PERF_SCHED_ABS 未確定かつ RAMPUP_SEC=0 でも先頭区間（SETTLE）が付くこと
+assert rt0.props.get('PERF_SCHED_ABS') == null
+String firstPhM = rt0.props.get('PERF_SCHED_REL')[0].ph as String
+assert firstPhM == 'SETTLE' : firstPhM
+String initTagPh = tagOnly(rt0, schedStartM + 500L)
+assert initTagPh == firstPhM : "expected $firstPhM, got $initTagPh"
+capture { env.run(ctrlName, [vars: rt0.vars, props: rt0.props, log: rt0.log, ctx: rt0.ctx]) }
+assert (rt0.props.get('PERF_T0') as long) == schedStartM : "expected $schedStartM, got ${rt0.props.get('PERF_T0')}"
+println 'MANUAL T0 BACKCALC & RAMPUP0 TAG OK'
+
 // ---- 6) コンソールに表示する文字（[監視]・[警告] の行）は Windows のコンソール（MS932）でも表せる
 def shown = allOut.toString().readLines().findAll { it.contains('監視') || it.contains('[警告]') || it.startsWith('  ') || it.startsWith('=====') }
 assert shown.size() > 50

@@ -63,9 +63,14 @@ def props = r.props
 assert props.getProperty('PERF_TOTAL_SEC') == '390'
 def vars = r.vars
 def log = r.log
-env.run(ctrlName, [vars: vars, props: props, log: log])
+// C00 の持続時間が始まった後に、C01 の初回コンパイルが完了した状況を再現する。
+long scheduledStart = System.currentTimeMillis() - 2000L
+r.ctx.thread.endTime = scheduledStart + 390000L
+env.run(ctrlName, [vars: vars, props: props, log: log, ctx: r.ctx])
 long t0 = props.get('PERF_T0') as long
 def abs = props.get('PERF_SCHED_ABS')
+assert t0 == scheduledStart
+assert abs[-1].ea == r.ctx.thread.endTime
 def apis = props.get('PERF_APIS')
 File res = new File(base, 'res')
 assert new File(res, 'perf_plan_SIM.txt').isFile()
@@ -76,7 +81,7 @@ if (mode == 'stb4' || mode == 'fixed') assert cmds.contains('_EVAL_G_IN"') && cm
 if (mode == 'bg') assert cmds.contains('_EVAL_G_X"') && !cmds.contains('_EVAL_MEAS"')
 // 負荷倍率（C01）: 経過時間をずらして確かめる
 def factorAt = { double sec ->
-    long shift = (long) (sec * 1000)
+    long shift = (long) (sec * 1000) - (System.currentTimeMillis() - t0)
     def shifted = abs.collect { m -> def x = new LinkedHashMap(m); x.sa = (m.sa as long) - shift; x.ea = (m.ea as long) - shift; x }
     props.put('PERF_SCHED_ABS', shifted)
     props.put('PERF_T0', Long.valueOf(t0 - shift))

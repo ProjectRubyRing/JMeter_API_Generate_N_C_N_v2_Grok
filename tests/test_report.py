@@ -667,6 +667,77 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertIn('読み込めるリクエストがありません', Book(bad / 'bad.xlsx').text('サマリー'))
 
+    def test_headerless_jtl_with_optional_url_and_sample_variables(self):
+        cases = {
+            'without_url': (
+                '1700000000000,20,API01,200,OK,TG 1-1,text,true,,100,40,1,1,15,0,4,api_01',
+                'API01', 4, 15,
+            ),
+            'with_url': (
+                '1700000000000;20;"API01/a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p";200;OK;TG 1-1;text;true;;100;40;1;1;https://example.test/a;15',
+                'API01/a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p', None, 15,
+            ),
+        }
+        with workdir() as td:
+            for name, (data, label, connect, latency) in cases.items():
+                with self.subTest(name=name):
+                    jtl = td / (name + '.jtl')
+                    jtl.write_text(data + '\n', encoding='utf-8')
+                    output = td / (name + '.xlsx')
+                    rc, log = run_report('-i', jtl, '-o', output)
+                    self.assertEqual(rc, 0, log)
+                    book = Book(output)
+                    rows = [r for r in book.rows('API別統計').values()
+                            if r.get('C') == label and r.get('F') == 1]
+                    self.assertEqual(len(rows), 1, book.text('サマリー'))
+                    self.assertEqual(rows[0]['U'], latency)
+                    if connect is not None:
+                        self.assertEqual(rows[0]['V'], connect)
+                    self.check_items(output, td / (name + '_Items.xlsx'))
+
+    def test_named_result_only_uses_its_own_perf_inputs(self):
+        with workdir() as td:
+            folder = td / 'mixed'
+            write_perf(folder, 'P3_TEST')
+            (folder / 'perf_summary_OTHER.csv').write_text(
+                'STAGE_NO,PHASE,ROW_TYPE,API_ID,LABEL,JUDGE\n1,EVAL,API,API99,other API,NG\n',
+                encoding='utf-8')
+            (folder / 'jmeter_OTHER.log').write_text(
+                '2026-11-08 10:00:01,000 FATAL o.a.j.JMeter: unrelated failure\n', encoding='utf-8')
+            for i, source in enumerate((folder, folder / 'result_P3_TEST.jtl')):
+                with self.subTest(source=source):
+                    output = td / ('report_%d.xlsx' % i)
+                    rc, log = run_report('-i', source, '-o', output)
+                    self.assertEqual(rc, 0, log)
+                    book = Book(output)
+                    self.assertNotIn('other API', book.text('送信量判定'))
+                    self.assertIn('JTL と実行計画から再計算', book.text('送信量判定'))
+                    self.assertNotIn('unrelated failure', book.text('ログ分析'))
+                    self.assertIn('未使用（別の RUN_ID）', book.text('試験情報'))
+
+    def test_parent_search_and_period_for_run_across_midnight(self):
+        with workdir() as td:
+            source = td / 'runs' / 'csv_run'
+            source.mkdir(parents=True)
+            (source / 'samples.csv').write_text(
+                'timeStamp,elapsed,label,success\n'
+                '2026-11-08 23:59:59.900,250,API01,true\n', encoding='utf-8')
+            summary_only = source.parent / 'summary_only'
+            summary_only.mkdir()
+            (summary_only / 'perf_summary_OTHER.csv').write_text('STAGE_NO,PHASE\n1,EVAL\n', encoding='utf-8')
+            output = td / 'report.xlsx'
+            rc, log = run_report('-i', source.parent, '-o', output)
+            self.assertEqual(rc, 0, log)
+            book = Book(output)
+            title = book.rows('サマリー')[2]['B']
+            self.assertIn('2026/11/08 23:59:59 ～ 2026/11/09 00:00:00', title)
+            self.assertIn('samples.csv', book.text('試験情報'))
+            rows = book.rows('サマリー').values()
+            threads = next(r for r in rows if '同時に動いた最大スレッド数' in r.values())
+            self.assertIn('-', threads.values())
+            items = self.check_items(output, td / 'report_Items.xlsx')
+            self.assertIn('集計データ', [x[1] for x in items['サマリー']])
+
     def test_report_lists_only_what_it_outputs(self):
         # JTL だけの結果フォルダ（jmeter.log・HTML レポート・結果ログなし、Latency / スレッド数 / スレッド名の列なし、エラー 0 件）:
         # 出力しない表・グラフ（応答時間の内訳・スレッドグループ・スレッド数・summariser・実行時のプロパティなど）を、目次・説明文に書かない
@@ -1503,6 +1574,7 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn('定常稼働の指示（steady）が無い', sum2)
             self.assertNotIn('NaN', sum2)
             self.assertNotIn('Infinity', sum2)
+            self.assertNotIn('JTL と集計 CSV（perf_summary）の評価区間の件数', book2.text('試験情報'))
 
             # 3) -Guide -o <dir> がフォルダ内に JMeter_Report_Metrics_Guide.xlsx を出力すること
             gdir = td / 'guide_dir'
@@ -1728,7 +1800,8 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn('.run_P3_SRV', summary_txt)
             self.assertIn('マージ元 ZIP', summary_txt)
             self.assertIn('srv1_api01.zip', summary_txt)
-            self.assertIn('28', summary_txt)
+            self.assertIn('28（送信元別の区間最大を合算）', summary_txt)
+            self.assertIn('送信元ごとに最大値の発生時刻が異なる場合があります', book.text('時系列'))
             # 総リクエスト数の一致
             api_rows = book.rows('API別統計')
             tot_row = [r for r in api_rows.values() if r.get('C') == '全体（合計）'][0]
@@ -2029,6 +2102,134 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(target_items.read_bytes(), orig_items)
                 self.assertEqual(list(td.glob('*.tmp')), [])
                 self.check_package(target)
+
+    def test_audit_regressions_delimiter_runid_parsed_merge_and_spike(self):
+        """区切り文字誤検出（引用内カンマ+数字）・相対URL・曖昧マルチランログ隔離・api_result.log直指定・ParseD NaN拒否・3回スパイク周期表記・CONTAINER='-'除外・部分perf_summaryフォールバックを検証。"""
+        with workdir() as td:
+            # 1) セミコロン区切り・見出しなし・引用内に ",100," を含むラベル + 相対 URL
+            semi = td / 'semi.jtl'
+            semi.write_text(
+                '1700000000000;25;"API01,100,foo";200;OK;TG 1-1;text;true;;100;40;2;2;/api/v1/items;15;0;3\n',
+                encoding='utf-8')
+            out_semi = td / 'semi.xlsx'
+            rc, log = run_report('-i', semi, '-o', out_semi)
+            self.assertEqual(rc, 0, log)
+            b_semi = Book(out_semi)
+            rows = [r for r in b_semi.rows('API別統計').values() if r.get('C') == 'API01,100,foo' and r.get('F') == 1]
+            self.assertEqual(len(rows), 1, b_semi.text('API別統計'))
+            self.assertEqual(rows[0]['U'], 15)
+            self.assertEqual(rows[0]['V'], 3)
+            self.check_items(out_semi, td / 'semi_Items.xlsx')
+
+            # 2) result.jtl と result_OTHER.jtl + jmeter_OTHER.log の混在時、別 RUN_ID のログを紐付けず「未使用（別の RUN_ID）」と表示
+            amb = td / 'ambig'
+            amb.mkdir()
+            (amb / 'result.jtl').write_text('timeStamp,elapsed,label,success\n1700000000000,10,API01,true\n', encoding='utf-8')
+            (amb / 'result_OTHER.jtl').write_text('timeStamp,elapsed,label,success\n1700000000000,20,API99,true\n', encoding='utf-8')
+            (amb / 'jmeter_OTHER.log').write_text('2026-11-08 10:00:01,000 FATAL o.a.j.JMeter: unrelated boom\n', encoding='utf-8')
+            out_amb = td / 'amb.xlsx'
+            rc2, log2 = run_report('-i', amb, '-o', out_amb)
+            self.assertEqual(rc2, 0, log2)
+            b_amb = Book(out_amb)
+            self.assertNotIn('unrelated boom', b_amb.text('ログ分析'))
+            self.assertIn('未使用（別の RUN_ID）', b_amb.text('試験情報'))
+            # bytes 列なし時は '-' を表示
+            api_r = [r for r in b_amb.rows('API別統計').values() if r.get('C') == 'API01'][0]
+            self.assertEqual(api_r['R'], '-')
+            self.assertEqual(api_r['T'], '-')
+
+            # 3) api_result.log を -i で直接ファイル指定しても集計できること
+            al_dir = td / 'apilog_only'
+            al_dir.mkdir()
+            al_file = al_dir / 'api_result.log'
+            al_file.write_text('2026-11-08 10:00:00.000\tOK\t200\t12\t120\tAPI01\tGET https://example.test/a\tTG 1-1\tOK\n', encoding='utf-8')
+            out_al = td / 'apilog.xlsx'
+            rc3, log3 = run_report('-i', al_file, '-o', out_al)
+            self.assertEqual(rc3, 0, log3)
+            self.assertIn('1 件', Book(out_al).text('サマリー'))
+
+            # 4) 日またぎ + BucketSec < 60 の時系列は秒付き (MM/dd HH:mm:ss) で区別されること
+            mid = td / 'midnight.jtl'
+            mid.write_text(
+                'timeStamp,elapsed,label,success\n'
+                '2026-11-08 23:59:58.100,10,API01,true\n'
+                '2026-11-09 00:00:02.100,12,API01,true\n',
+                encoding='utf-8')
+            out_mid = td / 'midnight.xlsx'
+            rc4, log4 = run_report('-i', mid, '-o', out_mid)
+            self.assertEqual(rc4, 0, log4)
+            ts_txt = Book(out_mid).text('時系列')
+            self.assertIn('11/08 23:59:58', ts_txt)
+            self.assertIn('11/09 00:00:02', ts_txt)
+
+            # 5) ちょうど 3 回のスパイクでは周期を「明確な周期はありません」と誤表記しないこと（4 回未満）
+            sp3 = td / 'spike3.jtl'
+            sp_lines = ['timeStamp,elapsed,label,responseCode,success,threadName,allThreads,Latency,Connect']
+            base_ts = 1700000000000
+            for sec in range(180):
+                is_sp = sec in (20, 80, 140)
+                for k in range(5):
+                    el = 900 if is_sp else 50
+                    sp_lines.append('%d,%d,API01,200,true,TG 1-%d,5,%d,0' % (base_ts + sec * 1000 + k * 10, el, k + 1, el - 5))
+            sp3.write_text('\n'.join(sp_lines) + '\n', encoding='utf-8')
+            out_sp3 = td / 'spike3.xlsx'
+            rc5, log5 = run_report('-i', sp3, '-o', out_sp3)
+            self.assertEqual(rc5, 0, log5)
+            sp_txt = Book(out_sp3).text('周期・スパイク分析')
+            self.assertIn('4 回未満', sp_txt)
+            self.assertNotIn('明確な周期はありません', sp_txt)
+
+            # 6) ParseD の NaN/Infinity 拒否・Expand-ResultZipSafe のコロン拒否・Get-StageStats 空CATEGORY除外・Merge-PerfSummaries CONTAINER='-'除外
+            ps = (
+                "$ErrorActionPreference = 'Stop'\n"
+                ". '%s'\n"
+                "if ($null -ne (ParseD 'NaN')) { throw 'NaN accepted' }\n"
+                "if ($null -ne (ParseD 'Infinity')) { throw 'Inf accepted' }\n"
+                "if ($null -ne (ParseD '-Infinity')) { throw '-Inf accepted' }\n"
+                "if ((ParseD '12.5') -ne 12.5) { throw 'valid double rejected' }\n"
+                "$D = New-Data; $D.Has.Perf = $true; [void](Add-Label $D 'API_EMPTY'); $D.LInfo[0].Cat = ''; $D.LInfo[0].Cont = '-'\n"
+                "$D.Ts.Add(1700000000000L); $D.El.Add(10); $D.Ok.Add($true); $D.Li.Add(0); $D.St.Add(1); $D.Ph.Add(3); $D.Lt.Add(5); $D.Cn.Add(0); $D.N = 1\n"
+                "$sg = Get-StageStats $D @{ N=1; L=1 } ($D.Ts.ToArray()) ($D.El.ToArray()) ($D.Ok.ToArray()) ($D.Li.ToArray()) @{ Pct=90 }\n"
+                "if ($sg.Cat.ContainsKey(2)) { throw 'empty category classified as meas' }\n"
+                "$sl = New-Object System.Collections.Generic.List[object]\n"
+                "$sl.Add(@{ Stage=1; Phase='EVAL'; WinStart='2026/11/08 10:00:00'; WinEnd='2026/11/08 10:01:00'; WinSec=60; RowType='API'; ApiId='API01'; Cont='-'; Cat='背景'; Label='API_EMPTY'; Factor=1.0; TargetTps=1.0; TargetCount=60.0; ActualCount=1.0; ActualTps=0.02; Dev=-98.0; Judge='NG'; Err=0.0; ErrPct=0.0; Avg=10.0; Min=10.0; P50=10.0; P90=10.0; P95=10.0; P99=10.0; Max=10.0; AvgLat=5.0; AvgCon=0.0 })\n"
+                "$m = Merge-PerfSummaries @(,$sl) $D $null $null 5.0\n"
+                "if (@($m | Where-Object { $_.ApiId -eq 'CONT_-' -or $_.ApiId -eq 'SUB_B_-' }).Count -gt 0) { throw 'CONT_- created' }\n"
+                "Write-Output 'UNIT_OK'\n"
+            ) % str(REPORT).replace("'", "''")
+            rc6, out6 = self._run_ps_harness(ps)
+            self.assertEqual(rc6, 0, out6)
+            self.assertIn('UNIT_OK', out6)
+
+            # 7) 部分 perf_summary（2 ZIP 中 1 件のみ perf_summary あり）時は警告して JTL から再計算
+            zp1 = td / 'part1.zip'
+            zp2 = td / 'part2.zip'
+            self._build_split_perf_zip(zp1, 'P1_A', 'h1', 'API01',
+                                       [{'id': 'API01', 'label': 'API01_IN_計測_A', 'cont': 'IN', 'cat': '計測', 'tps': 1.0, 'threads': 2, 'base_ms': 40}])
+            self._build_split_perf_zip(zp2, 'P1_B', 'h2', 'API02',
+                                       [{'id': 'API02', 'label': 'API02_IN_計測_B', 'cont': 'IN', 'cat': '計測', 'tps': 1.0, 'threads': 2, 'base_ms': 50}],
+                                       include_summary=False) if 'include_summary' in self._build_split_perf_zip.__code__.co_varnames else None
+            if not zp2.exists():
+                self._build_split_perf_zip(zp2, 'P1_B', 'h2', 'API02',
+                                           [{'id': 'API02', 'label': 'API02_IN_計測_B', 'cont': 'IN', 'cat': '計測', 'tps': 1.0, 'threads': 2, 'base_ms': 50}])
+                zp2_clean = td / 'part2_nosum.zip'
+                with zipfile.ZipFile(str(zp2), 'r') as zin, zipfile.ZipFile(str(zp2_clean), 'w') as zout:
+                    for info in zin.infolist():
+                        if 'perf_summary_' not in info.filename:
+                            zout.writestr(info, zin.read(info.filename))
+                zp2 = zp2_clean
+            out_part = td / 'part_merged.xlsx'
+            rc7, log7 = run_report('-MergeZip', '%s,%s' % (zp1, zp2), '-o', out_part)
+            self.assertEqual(rc7, 0, log7)
+            self.assertIn('統合 JTL から再計算します', log7)
+            self.assertIn('JTL と実行計画から再計算', Book(out_part).text('送信量判定'))
+
+            # 8) ZIP 内のコロン（ドライブ文字/代替ストリーム）拒否
+            bad_zip = td / 'colon.zip'
+            with zipfile.ZipFile(str(bad_zip), 'w') as zf:
+                zf.writestr('C:/evil.txt', b'x')
+            rc8, log8 = run_report('-MergeZip', '%s,%s' % (zp1, bad_zip), '-o', td / 'bad_zip.xlsx')
+            self.assertNotEqual(rc8, 0, log8)
 
 
 if __name__ == '__main__':

@@ -1,7 +1,7 @@
 """warmup/ のスクリプト（warmup.sh / warmup.bat / warmup.ps1）を、jmeter_api_tool.sh / .ps1 の SPEC（warmup の sh / bat / ps1）に写す。
 
 generate は、SPEC の写しから JMX のフォルダの warmup/ にスクリプトを出力します（ツールを 1 ファイルで持ち運べるようにするため）。
-warmup/ のスクリプトを変更したら、このスクリプトを実行して写しを更新してください（test_syntax が一致を確認します）:
+warmup/ のスクリプトを変更したら、このスクリプトを実行して写しを更新してください（test_warmup が一致を確認します）:
     python tests/embed_warmup.py
 """
 import json
@@ -32,6 +32,8 @@ def rewrite_spec(change):
     sh = SH.read_bytes().decode('utf-8')
     ps = PS1.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
     m_sh, m_ps = SH_SPEC.search(sh), PS1_SPEC.search(ps)
+    if m_sh is None or m_ps is None:
+        raise SystemExit('jmeter_api_tool.sh または .ps1 に SPEC ブロックが見つかりません')
     if m_sh.group(1) != m_ps.group(1):
         raise SystemExit('jmeter_api_tool.sh と .ps1 の SPEC が一致していません（先にそろえてください）')
     spec = json.loads(m_sh.group(1))

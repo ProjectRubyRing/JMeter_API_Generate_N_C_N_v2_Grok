@@ -81,9 +81,10 @@ def at = { double sec, Closure prepare = null ->
 }
 // 送信件数（L01 の集計と同じ形: API_ID|ステージ|区間 → [件数・エラー・応答時間の合計…]）を加える
 def agg = props.get('PERF_AGG')
-def addSamples = { String id, long n, long errs, long msEach ->
-    Object[] cell = (Object[]) agg.get(id + '|1|RAMP')
-    if (cell == null) { cell = [new long[8], new long[15001], id] as Object[]; agg.put(id + '|1|RAMP', cell) }
+def addSamples = { String id, long n, long errs, long msEach, Map target = agg, String phase = 'RAMP' ->
+    String key = id + '|1|' + phase
+    Object[] cell = (Object[]) target.get(key)
+    if (cell == null) { cell = [new long[8], new long[15001], id] as Object[]; target.put(key, cell) }
     long[] st = (long[]) cell[0]
     st[0] += n; st[1] += errs; st[2] += n * msEach
 }
@@ -294,6 +295,8 @@ def toEval = { Properties p ->
 }
 // 定常期間の推移: 連続実行モードの API は M00 のスレッド数（状態に (M00)）。合計は M00 のスレッドグループを 1 回だけ数える
 toEval(pc)
+// 連続実行モードでも応答がある場合の表示を検証するため、集計に各 API のサンプルを入れる。
+m00.each { a -> addSamples(a.id as String, 1L, 0L, 25L, pc.get('PERF_AGG') as Map, 'EVAL') }
 out = capture { env.run(monName, [vars: rc.vars, props: pc, log: rc.log, ctx: rc.ctx]) }
 def rowsC = trendRows(out)
 m00.each { a -> def row = rowsC.find { it.startsWith('  ' + a.id + '  ') }; assert row != null && trendAct(row) == [String.valueOf(th00)] && row.endsWith('  動作中(M00)') : row }

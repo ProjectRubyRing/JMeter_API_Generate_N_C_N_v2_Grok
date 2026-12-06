@@ -853,6 +853,8 @@ run\run_STb4_FullPerfCapa.bat p1 "-JSEND_ONLY=IN:M"
 - `jmx_structure` を `perf_manual` にすると、Ramp-Up の後に定常稼働の指示を待ち、人が立ち上がりを確認してから評価区間を始める構成になります（上記「追加: 定常稼働への移行を人が判断する構成（perf_manual）」）。
 - 詳しくは利用方法の「16.性能試験の構成（perf）」を参照してください。
 
+perf / perf_manual 構成では、負荷倍率と評価区間の基準時刻を負荷倍率コントローラ（C00）の開始時刻に合わせます（`perf`・`perf_manual` とも `startTime` 優先、未設定時は `endTime − PERF_TOTAL_SEC` で逆算）。初回の Groovy コンパイルに時間がかかる環境でも、コンパイル時間の分だけ評価区間の終了予定が後ろにずれることや、コンパイル中サンプルの `RAMPUP_SEC=0` 取りこぼしを防ぎます。既存の JMX に反映するには、修正後のツールで再生成してください。
+
 ## 実行結果の Excel レポート（jmeter_report.ps1）
 
 standard 構成・perf 構成の JMX を実行した結果フォルダ（JTL・CSV・ログ・HTML レポート）を読み込み、性能試験結果の Excel レポート（.xlsx）を作成します。
@@ -888,6 +890,7 @@ Windows 11 の Windows PowerShell 5.1 / PowerShell 7 で動作し、Excel・追�
   - 説明が登録されていない項目（レポートに表・列を追加した場合など）は、一覧に「説明が未登録です」（太字のバーガンディ）と表示し、実行時に `[WARN]` を出します。説明は `jmeter_report.ps1` の `$script:ItemDescs` に追加します。
 
 - 入力（ファイル名から自動で判別）: standard 構成は `result.jtl`（無い場合は `result_all.jtl`。同じ内容のため二重には集計しません）・`api_result.log`・`error_detail.xml`・`jmeter.log`・`report\statistics.json`、perf 構成は `result_<RUN_ID>.jtl`（`API_ID`・`STAGE_NO`・`PHASE` などの列）・`perf_summary` / `perf_minutely` / `perf_windows_<RUN_ID>.csv`・`perf_plan` / `perf_report_cmds_<RUN_ID>.txt`・`jmeter_<RUN_ID>.log`・`report_all\statistics.json`。XML 形式・見出し行なし・タブ区切りの JTL、JTL が無い場合の `api_result.log` にも対応し、ログの文字コード（UTF-8 / Windows の MS932）は自動で判別します。
+- `result_<RUN_ID>.jtl` を集計する場合、性能試験の集計 CSV・区間時刻表・実行計画・ログは同じ RUN ID のファイルを使用します（複数実行が混在して一意に決まらない場合は別 RUN ID のログも紐付けません）。評価区間の件数の照合は、集計 CSV に各評価ステージの総合計行がそろっている場合に行います。集計 CSV がなく JTL から再計算した場合や複数 ZIP マージ出力（単一送信元 API は集計 CSV、複数送信元 API・小計は統合 JTL から再計算。一部 ZIP のみに `perf_summary` がある場合は全件を統合 JTL から再計算）は、送信量判定シートに算出元を明記し、応答時間のパーセンタイルを小数第 1 位まで表示します。`docs/JMeter_Report_Metrics_Guide.xlsx` も最新仕様に同期しています。
 - 統計値は JTL の全件から計算します。パーセンタイルは JMeter の HTML レポートと同じ算出方法（位置 = p ×（件数 + 1）÷ 100 で補間）です。ただし HTML レポートは API ごとに直近 20,000 件だけで計算するため、件数が 20,000 件を超える API は値が異なります（JMeter 5.6.3 で確認）。
 - 判定の既定値: エラー率 ≦ 1%（`-ErrorRateLimit`）、90%tile ≦ 3,000 ms（`-Percentile` / `-ResponseTimeLimit`）、perf 構成の送信量は評価区間で目標 ±5%（`TOLERANCE_PCT`）。問題点（重大 / 警告 / 注意）の判定条件・推奨される対応と、各数値の算出方法・見方は `docs/JMeter_Report_Metrics_Guide.xlsx` を参照してください。
 - 100 万件の JTL（約 140 MB）は約 35 秒で処理します（Windows PowerShell 5.1 で実測）。

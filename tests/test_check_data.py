@@ -1326,5 +1326,99 @@ class LargeScalePerformanceTests(unittest.TestCase):
                     self.assertIn('Ｕ０４５０００', s2_flat)
 
 
+class AuditBugfixTests(unittest.TestCase):
+    """4パターン有意差エラー計上・極小alpha表示・Unicode上付き数字・サロゲートペア・非パターンAPI・>128KB JTL集計の回帰テスト。"""
+
+    def test_four_pattern_chi_square_significant_with_small_z_fails_both_runtimes(self):
+        # 25% x 4, observed [32, 32, 18, 18] (n=100): chi2=7.84, df=3, p=0.0494 < 0.05, |z|=1.62 < 1.96
+        with workdir() as td:
+            data_dir = td / 'data'
+            data_dir.mkdir()
+            for i in range(1, 5):
+                write_csv(data_dir / ('p%d.csv' % i), [['API01_id'], ['ID%d001' % i]])
+            api_rows = [
+                ['No', 'API名', 'メソッド', 'URL', 'ボディ形式', 'リクエストボディ', '期待ステータス'],
+                ['1', '注文', 'POST', 'https://example.test/orders', 'json', '{"id":"${API01_id}"}', '200'],
+            ]
+            pat_rows = [
+                ['No', '送信量比率(%)', 'データファイル', 'ヘッダデータファイル'],
+                ['1', '25.0', 'data/p1.csv', ''],
+                ['1', '25.0', 'data/p2.csv', ''],
+                ['1', '25.0', 'data/p3.csv', ''],
+                ['1', '25.0', 'data/p4.csv', ''],
+            ]
+            in_csv = td / 'api.csv'
+            write_csv(in_csv, api_rows)
+            write_csv(td / 'api_settings.csv', [['設定キー', '設定値'], ['csv_data', 'OFF']])
+            write_csv(td / 'api_patterns.csv', pat_rows)
+            out_dir = td / 'gen'
+            out_dir.mkdir()
+            rc_g, log_g = cli('python', 'generate', '-i', in_csv, '-s', td / 'api_settings.csv', '-o', out_dir, cwd=td)
+            self.assertEqual(rc_g, 0, log_g)
+            jmx = out_dir / 'api_test.jmx'
+            for i in range(1, 5):
+                write_csv(out_dir / 'data' / ('p%d.csv' % i), [['API01_id'], ['ID%d001' % i]])
+            trace_rows = []
+            ts = 1700000000000
+            for idx, cnt in enumerate((32, 32, 18, 18)):
+                for _ in range(cnt):
+                    ts += 1
+                    trace_rows.append([ts, 'API01', 'API01_注文', 'true', '200', 'OK', '', str(idx), '250',
+                                       'data/p%d.csv' % (idx + 1), 1, '', 0, '', 0])
+            trace = td / 'data_check_trace.tsv'
+            _write_trace(trace, trace_rows)
+
+            for rt in [r for r in RUNTIMES if r in ('python', 'powershell')]:
+                with self.subTest(runtime=rt):
+                    xlsx = td / ('chi4_%s.xlsx' % rt)
+                    rc, log = cli(rt, 'check-data', '-t', jmx,
+                                  option(rt, 'result-dir'), trace,
+                                  '-o', xlsx,
+                                  option(rt, 'fail-on-error'),
+                                  cwd=td)
+                    self.assertEqual(rc, 2, '%s: p=0.0494<0.05 なのに終了コード 2 にならず: %s' % (rt, log))
+                    sh = _xlsx_read_sheets(xlsx)
+                    s1 = '\n'.join(' '.join(r) for r in sh['サマリー'])
+                    s2 = '\n'.join(' '.join(r) for r in sh['問題行・変更推奨一覧'])
+                    s3 = '\n'.join(' '.join(r) for r in sh['送信量比率チェック'])
+                    self.assertNotIn('合格（問題なし）', s1)
+                    self.assertIn('送信量比率', s2)
+                    self.assertIn('問題あり（有意な差あり）', s3)
+                    self.assertIn('乖離あり', s3)
+
+                    # 小さい alpha=0.001 が 0.00 に丸められないこと
+                    xlsx_a = td / ('alpha_%s.xlsx' % rt)
+                    rc_a, log_a = cli(rt, 'check-data', '-t', jmx,
+                                      option(rt, 'result-dir'), trace,
+                                      option(rt, 'alpha'), '0.001',
+                                      '-o', xlsx_a, cwd=td)
+                    self.assertEqual(rc_a, 0, '%s: %s' % (rt, log_a))
+                    sh_a = _xlsx_read_sheets(xlsx_a)
+                    s1_a = '\n'.join(' '.join(r) for r in sh_a['サマリー'])
+                    s3_a = '\n'.join(' '.join(r) for r in sh_a['送信量比率チェック'])
+                    self.assertIn('α=0.001', s1_a)
+                    self.assertIn('0.001', s3_a)
+                    self.assertNotIn('α=0.00 ', s1_a)
+
+    def test_unicode_superscript_sequence_surrogate_props_and_large_jtl_summary(self):
+        # 上付き数字 m² / m³ で ValueError にならないこと
+        self.assertIsNone(core.dc_detect_sequence([(1, 'm²'), (2, 'm³')]))
+        self.assertIsNone(core.dc_detect_sequence([(1, '値１'), (2, '値２')]))
+        with workdir() as td:
+            # prop_esc の UTF-16 サロゲートペアが孤立サロゲートにならず UTF-8 エンコード可能であること
+            pf = td / 'surr.properties'
+            pf.write_text('EMOJI=\\uD83D\\uDE00\n', encoding='ascii')
+            got = core.dc_read_props_file(str(pf))
+            self.assertEqual(got['EMOJI'], '\U0001F600')
+            got['EMOJI'].encode('utf-8')
+            # 128KB 超の failureMessage を含む JTL でも cmd_jtl_summary が例外で落ちないこと
+            big_jtl = td / 'big.jtl'
+            big_jtl.write_text(
+                'timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage\n'
+                '1700000000000,10,API01,500,ERR,TG 1-1,text,false,"%s"\n' % ('X' * 200000),
+                encoding='utf-8')
+            self.assertEqual(core.cmd_jtl_summary(str(big_jtl)), 3)
+
+
 if __name__ == '__main__':
     unittest.main()

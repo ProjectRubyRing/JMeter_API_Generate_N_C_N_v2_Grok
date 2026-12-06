@@ -2,7 +2,7 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="APIテスト" enabled="true">
-      <stringProp name="TestPlan.comments">jmeter_api_tool v1.5.0 で生成（2026-11-22 19:44:11 / 入力: api_definition.xlsx）
+      <stringProp name="TestPlan.comments">jmeter_api_tool v1.5.0 で生成（2026-12-06 18:25:52 / 入力: api_definition.xlsx）
 名前が [必須] の要素は削除しないでください。[任意] の要素は不要であれば削除できます（各要素のコメント参照）。
 実行時の変更例: -JTHREADS=10 -JLOOPS=100 -JHOST=example.com</stringProp>
       <boolProp name="TestPlan.functional_mode">false</boolProp>
@@ -69,7 +69,7 @@ try {
             state = props.get(key)
             if (state == null) {
                 def conf = new JsonSlurper().parseText(new String(payload.decodeBase64(), &apos;UTF-8&apos;))
-                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !props.get(&apos;PERF_APIS&apos;).any { it.id == conf.id &amp;&amp; it.rate &gt; 0 }) return
+                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !(props.get(&apos;PERF_APIS&apos;)?.any { it.id == conf.id &amp;&amp; it.rate &gt; 0 })) return
                 state = [id: conf.id, patterns: [], header: null, current: []]
                 // Each column is [CSV column, JMeter variable, HTTP header]; body columns keep their own names.
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
@@ -85,7 +85,8 @@ try {
                     }
                     def first = fs.getParsedLine(alias, false, true, &apos;,&apos; as char)
                     if (first.length != names.size()) throw new IOException(&apos;Missing or invalid CSV data row: &apos; + path)
-                    return [alias: alias, names: names, columns: columns, next: first, path: path]
+                    def colIdx = columns.collect { [names.indexOf(it[0]), it[1] as String, it[2] as boolean] }
+                    return [alias: alias, colCount: names.size(), columns: colIdx, next: first, path: path]
                 }
                 if (conf.header) state.header = openCsv(conf.header, headerColumns(conf.header), key + &apos;:header&apos;)
                 conf.patterns.findAll { (it.weight as int) &gt; 0 }.eachWithIndex { spec, i -&gt;
@@ -111,9 +112,9 @@ try {
             def row = file.next
             if (row != null) file.next = null
             else row = fs.getParsedLine(file.alias as String, true, true, &apos;,&apos; as char)
-            if (row.length != file.names.size()) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
+            if (row.length != (file.colCount as int)) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
             file.columns.each { column -&gt;
-                def value = row[file.names.indexOf(column[0])]
+                def value = row[column[0] as int]
                 if (column[2] &amp;&amp; (value.contains(&apos;\r&apos;) || value.contains(&apos;\n&apos;))) {
                     throw new IOException(&apos;Line break in HTTP header CSV: &apos; + file.path)
                 }
@@ -167,7 +168,7 @@ try {
             state = props.get(key)
             if (state == null) {
                 def conf = new JsonSlurper().parseText(new String(payload.decodeBase64(), &apos;UTF-8&apos;))
-                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !props.get(&apos;PERF_APIS&apos;).any { it.id == conf.id &amp;&amp; it.rate &gt; 0 }) return
+                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !(props.get(&apos;PERF_APIS&apos;)?.any { it.id == conf.id &amp;&amp; it.rate &gt; 0 })) return
                 state = [id: conf.id, patterns: [], header: null, current: []]
                 // Each column is [CSV column, JMeter variable, HTTP header]; body columns keep their own names.
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
@@ -183,7 +184,8 @@ try {
                     }
                     def first = fs.getParsedLine(alias, false, true, &apos;,&apos; as char)
                     if (first.length != names.size()) throw new IOException(&apos;Missing or invalid CSV data row: &apos; + path)
-                    return [alias: alias, names: names, columns: columns, next: first, path: path]
+                    def colIdx = columns.collect { [names.indexOf(it[0]), it[1] as String, it[2] as boolean] }
+                    return [alias: alias, colCount: names.size(), columns: colIdx, next: first, path: path]
                 }
                 if (conf.header) state.header = openCsv(conf.header, headerColumns(conf.header), key + &apos;:header&apos;)
                 conf.patterns.findAll { (it.weight as int) &gt; 0 }.eachWithIndex { spec, i -&gt;
@@ -209,9 +211,9 @@ try {
             def row = file.next
             if (row != null) file.next = null
             else row = fs.getParsedLine(file.alias as String, true, true, &apos;,&apos; as char)
-            if (row.length != file.names.size()) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
+            if (row.length != (file.colCount as int)) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
             file.columns.each { column -&gt;
-                def value = row[file.names.indexOf(column[0])]
+                def value = row[column[0] as int]
                 if (column[2] &amp;&amp; (value.contains(&apos;\r&apos;) || value.contains(&apos;\n&apos;))) {
                     throw new IOException(&apos;Line break in HTTP header CSV: &apos; + file.path)
                 }
@@ -265,7 +267,7 @@ try {
             state = props.get(key)
             if (state == null) {
                 def conf = new JsonSlurper().parseText(new String(payload.decodeBase64(), &apos;UTF-8&apos;))
-                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !props.get(&apos;PERF_APIS&apos;).any { it.id == conf.id &amp;&amp; it.rate &gt; 0 }) return
+                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !(props.get(&apos;PERF_APIS&apos;)?.any { it.id == conf.id &amp;&amp; it.rate &gt; 0 })) return
                 state = [id: conf.id, patterns: [], header: null, current: []]
                 // Each column is [CSV column, JMeter variable, HTTP header]; body columns keep their own names.
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
@@ -281,7 +283,8 @@ try {
                     }
                     def first = fs.getParsedLine(alias, false, true, &apos;,&apos; as char)
                     if (first.length != names.size()) throw new IOException(&apos;Missing or invalid CSV data row: &apos; + path)
-                    return [alias: alias, names: names, columns: columns, next: first, path: path]
+                    def colIdx = columns.collect { [names.indexOf(it[0]), it[1] as String, it[2] as boolean] }
+                    return [alias: alias, colCount: names.size(), columns: colIdx, next: first, path: path]
                 }
                 if (conf.header) state.header = openCsv(conf.header, headerColumns(conf.header), key + &apos;:header&apos;)
                 conf.patterns.findAll { (it.weight as int) &gt; 0 }.eachWithIndex { spec, i -&gt;
@@ -307,9 +310,9 @@ try {
             def row = file.next
             if (row != null) file.next = null
             else row = fs.getParsedLine(file.alias as String, true, true, &apos;,&apos; as char)
-            if (row.length != file.names.size()) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
+            if (row.length != (file.colCount as int)) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
             file.columns.each { column -&gt;
-                def value = row[file.names.indexOf(column[0])]
+                def value = row[column[0] as int]
                 if (column[2] &amp;&amp; (value.contains(&apos;\r&apos;) || value.contains(&apos;\n&apos;))) {
                     throw new IOException(&apos;Line break in HTTP header CSV: &apos; + file.path)
                 }
@@ -363,7 +366,7 @@ try {
             state = props.get(key)
             if (state == null) {
                 def conf = new JsonSlurper().parseText(new String(payload.decodeBase64(), &apos;UTF-8&apos;))
-                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !props.get(&apos;PERF_APIS&apos;).any { it.id == conf.id &amp;&amp; it.rate &gt; 0 }) return
+                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !(props.get(&apos;PERF_APIS&apos;)?.any { it.id == conf.id &amp;&amp; it.rate &gt; 0 })) return
                 state = [id: conf.id, patterns: [], header: null, current: []]
                 // Each column is [CSV column, JMeter variable, HTTP header]; body columns keep their own names.
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
@@ -379,7 +382,8 @@ try {
                     }
                     def first = fs.getParsedLine(alias, false, true, &apos;,&apos; as char)
                     if (first.length != names.size()) throw new IOException(&apos;Missing or invalid CSV data row: &apos; + path)
-                    return [alias: alias, names: names, columns: columns, next: first, path: path]
+                    def colIdx = columns.collect { [names.indexOf(it[0]), it[1] as String, it[2] as boolean] }
+                    return [alias: alias, colCount: names.size(), columns: colIdx, next: first, path: path]
                 }
                 if (conf.header) state.header = openCsv(conf.header, headerColumns(conf.header), key + &apos;:header&apos;)
                 conf.patterns.findAll { (it.weight as int) &gt; 0 }.eachWithIndex { spec, i -&gt;
@@ -405,9 +409,9 @@ try {
             def row = file.next
             if (row != null) file.next = null
             else row = fs.getParsedLine(file.alias as String, true, true, &apos;,&apos; as char)
-            if (row.length != file.names.size()) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
+            if (row.length != (file.colCount as int)) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
             file.columns.each { column -&gt;
-                def value = row[file.names.indexOf(column[0])]
+                def value = row[column[0] as int]
                 if (column[2] &amp;&amp; (value.contains(&apos;\r&apos;) || value.contains(&apos;\n&apos;))) {
                     throw new IOException(&apos;Line break in HTTP header CSV: &apos; + file.path)
                 }
@@ -563,7 +567,7 @@ if (oldWriter != null) {
     } catch (Exception ignored) {
     }
 }
-[&apos;API_RESULT_TOTAL&apos;, &apos;API_RESULT_OK&apos;, &apos;API_RESULT_NG&apos;, &apos;ACCESS_TOKEN_LATEST&apos;, &apos;ACCESS_TOKEN_CACHE&apos;].each { props.remove(it) }
+[&apos;API_RESULT_TOTAL&apos;, &apos;API_RESULT_OK&apos;, &apos;API_RESULT_NG&apos;, &apos;ACCESS_TOKEN_LATEST&apos;, &apos;ACCESS_TOKEN_CACHE&apos;, &apos;ACCESS_TOKEN_WARNED&apos;].each { props.remove(it) }
 props.put(&apos;API_TEST_START_MS&apos;, String.valueOf(System.currentTimeMillis()))
 log.info(&apos;==== テスト開始: &apos; + (Parameters ?: &apos;&apos;))
 </stringProp>
@@ -1044,7 +1048,7 @@ try {
             state = props.get(key)
             if (state == null) {
                 def conf = new JsonSlurper().parseText(new String(payload.decodeBase64(), &apos;UTF-8&apos;))
-                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !props.get(&apos;PERF_APIS&apos;).any { it.id == conf.id &amp;&amp; it.rate &gt; 0 }) return
+                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !(props.get(&apos;PERF_APIS&apos;)?.any { it.id == conf.id &amp;&amp; it.rate &gt; 0 })) return
                 state = [id: conf.id, patterns: [], header: null, current: []]
                 // Each column is [CSV column, JMeter variable, HTTP header]; body columns keep their own names.
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
@@ -1060,7 +1064,8 @@ try {
                     }
                     def first = fs.getParsedLine(alias, false, true, &apos;,&apos; as char)
                     if (first.length != names.size()) throw new IOException(&apos;Missing or invalid CSV data row: &apos; + path)
-                    return [alias: alias, names: names, columns: columns, next: first, path: path]
+                    def colIdx = columns.collect { [names.indexOf(it[0]), it[1] as String, it[2] as boolean] }
+                    return [alias: alias, colCount: names.size(), columns: colIdx, next: first, path: path]
                 }
                 if (conf.header) state.header = openCsv(conf.header, headerColumns(conf.header), key + &apos;:header&apos;)
                 conf.patterns.findAll { (it.weight as int) &gt; 0 }.eachWithIndex { spec, i -&gt;
@@ -1086,9 +1091,9 @@ try {
             def row = file.next
             if (row != null) file.next = null
             else row = fs.getParsedLine(file.alias as String, true, true, &apos;,&apos; as char)
-            if (row.length != file.names.size()) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
+            if (row.length != (file.colCount as int)) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
             file.columns.each { column -&gt;
-                def value = row[file.names.indexOf(column[0])]
+                def value = row[column[0] as int]
                 if (column[2] &amp;&amp; (value.contains(&apos;\r&apos;) || value.contains(&apos;\n&apos;))) {
                     throw new IOException(&apos;Line break in HTTP header CSV: &apos; + file.path)
                 }
@@ -1405,7 +1410,7 @@ try {
             state = props.get(key)
             if (state == null) {
                 def conf = new JsonSlurper().parseText(new String(payload.decodeBase64(), &apos;UTF-8&apos;))
-                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !props.get(&apos;PERF_APIS&apos;).any { it.id == conf.id &amp;&amp; it.rate &gt; 0 }) return
+                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !(props.get(&apos;PERF_APIS&apos;)?.any { it.id == conf.id &amp;&amp; it.rate &gt; 0 })) return
                 state = [id: conf.id, patterns: [], header: null, current: []]
                 // Each column is [CSV column, JMeter variable, HTTP header]; body columns keep their own names.
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
@@ -1421,7 +1426,8 @@ try {
                     }
                     def first = fs.getParsedLine(alias, false, true, &apos;,&apos; as char)
                     if (first.length != names.size()) throw new IOException(&apos;Missing or invalid CSV data row: &apos; + path)
-                    return [alias: alias, names: names, columns: columns, next: first, path: path]
+                    def colIdx = columns.collect { [names.indexOf(it[0]), it[1] as String, it[2] as boolean] }
+                    return [alias: alias, colCount: names.size(), columns: colIdx, next: first, path: path]
                 }
                 if (conf.header) state.header = openCsv(conf.header, headerColumns(conf.header), key + &apos;:header&apos;)
                 conf.patterns.findAll { (it.weight as int) &gt; 0 }.eachWithIndex { spec, i -&gt;
@@ -1447,9 +1453,9 @@ try {
             def row = file.next
             if (row != null) file.next = null
             else row = fs.getParsedLine(file.alias as String, true, true, &apos;,&apos; as char)
-            if (row.length != file.names.size()) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
+            if (row.length != (file.colCount as int)) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
             file.columns.each { column -&gt;
-                def value = row[file.names.indexOf(column[0])]
+                def value = row[column[0] as int]
                 if (column[2] &amp;&amp; (value.contains(&apos;\r&apos;) || value.contains(&apos;\n&apos;))) {
                     throw new IOException(&apos;Line break in HTTP header CSV: &apos; + file.path)
                 }
@@ -1720,7 +1726,7 @@ try {
             state = props.get(key)
             if (state == null) {
                 def conf = new JsonSlurper().parseText(new String(payload.decodeBase64(), &apos;UTF-8&apos;))
-                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !props.get(&apos;PERF_APIS&apos;).any { it.id == conf.id &amp;&amp; it.rate &gt; 0 }) return
+                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !(props.get(&apos;PERF_APIS&apos;)?.any { it.id == conf.id &amp;&amp; it.rate &gt; 0 })) return
                 state = [id: conf.id, patterns: [], header: null, current: []]
                 // Each column is [CSV column, JMeter variable, HTTP header]; body columns keep their own names.
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
@@ -1736,7 +1742,8 @@ try {
                     }
                     def first = fs.getParsedLine(alias, false, true, &apos;,&apos; as char)
                     if (first.length != names.size()) throw new IOException(&apos;Missing or invalid CSV data row: &apos; + path)
-                    return [alias: alias, names: names, columns: columns, next: first, path: path]
+                    def colIdx = columns.collect { [names.indexOf(it[0]), it[1] as String, it[2] as boolean] }
+                    return [alias: alias, colCount: names.size(), columns: colIdx, next: first, path: path]
                 }
                 if (conf.header) state.header = openCsv(conf.header, headerColumns(conf.header), key + &apos;:header&apos;)
                 conf.patterns.findAll { (it.weight as int) &gt; 0 }.eachWithIndex { spec, i -&gt;
@@ -1762,9 +1769,9 @@ try {
             def row = file.next
             if (row != null) file.next = null
             else row = fs.getParsedLine(file.alias as String, true, true, &apos;,&apos; as char)
-            if (row.length != file.names.size()) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
+            if (row.length != (file.colCount as int)) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
             file.columns.each { column -&gt;
-                def value = row[file.names.indexOf(column[0])]
+                def value = row[column[0] as int]
                 if (column[2] &amp;&amp; (value.contains(&apos;\r&apos;) || value.contains(&apos;\n&apos;))) {
                     throw new IOException(&apos;Line break in HTTP header CSV: &apos; + file.path)
                 }
@@ -1912,7 +1919,7 @@ try {
             state = props.get(key)
             if (state == null) {
                 def conf = new JsonSlurper().parseText(new String(payload.decodeBase64(), &apos;UTF-8&apos;))
-                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !props.get(&apos;PERF_APIS&apos;).any { it.id == conf.id &amp;&amp; it.rate &gt; 0 }) return
+                if (parts[0] == &apos;perf-init&apos; &amp;&amp; !(props.get(&apos;PERF_APIS&apos;)?.any { it.id == conf.id &amp;&amp; it.rate &gt; 0 })) return
                 state = [id: conf.id, patterns: [], header: null, current: []]
                 // Each column is [CSV column, JMeter variable, HTTP header]; body columns keep their own names.
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
@@ -1928,7 +1935,8 @@ try {
                     }
                     def first = fs.getParsedLine(alias, false, true, &apos;,&apos; as char)
                     if (first.length != names.size()) throw new IOException(&apos;Missing or invalid CSV data row: &apos; + path)
-                    return [alias: alias, names: names, columns: columns, next: first, path: path]
+                    def colIdx = columns.collect { [names.indexOf(it[0]), it[1] as String, it[2] as boolean] }
+                    return [alias: alias, colCount: names.size(), columns: colIdx, next: first, path: path]
                 }
                 if (conf.header) state.header = openCsv(conf.header, headerColumns(conf.header), key + &apos;:header&apos;)
                 conf.patterns.findAll { (it.weight as int) &gt; 0 }.eachWithIndex { spec, i -&gt;
@@ -1954,9 +1962,9 @@ try {
             def row = file.next
             if (row != null) file.next = null
             else row = fs.getParsedLine(file.alias as String, true, true, &apos;,&apos; as char)
-            if (row.length != file.names.size()) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
+            if (row.length != (file.colCount as int)) throw new IOException(&apos;Invalid CSV column count: &apos; + file.path)
             file.columns.each { column -&gt;
-                def value = row[file.names.indexOf(column[0])]
+                def value = row[column[0] as int]
                 if (column[2] &amp;&amp; (value.contains(&apos;\r&apos;) || value.contains(&apos;\n&apos;))) {
                     throw new IOException(&apos;Line break in HTTP header CSV: &apos; + file.path)
                 }

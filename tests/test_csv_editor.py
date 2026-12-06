@@ -1895,6 +1895,87 @@ $form.Dispose()
             zf.close()
             self.assertEqual(len(names), 8)
 
+    def test_histogram_preview_json_template_unique_rate_and_collision_fixes(self):
+        """整数ヒストグラム・PreviewValue 厳密長・${...} JSON テンプレート・列重み平均ユニーク率・-AutoAdd/-Analyze 衝突保護を検証。"""
+        with workdir() as tmp:
+            data_dir = tmp / 'dist_in'
+            data_dir.mkdir()
+            # 1..5 整数列 + 0..10 整数列（10ビン）+ ${...} JSON テンプレート列 + 厳密 12 文字文字列
+            rows = ['n_small,n_ten,payload']
+            for i in range(1, 551):
+                rows.append('%d,%d,"{""id"": ${USER_ID}}"' % (((i - 1) % 5) + 1, (i - 1) % 11))
+            # 別ファイル: 1列のみ（全て同一値: uniqueRate = 1/20 = 0.05）→ ファイル平均と列平均が異なる
+            (data_dir / 'a.csv').write_bytes(b'\xef\xbb\xbf' + ('\r\n'.join(rows) + '\r\n').encode('utf-8'))
+            (data_dir / 'b.csv').write_bytes(b'\xef\xbb\xbf' + ('const\r\n' + 'SAME\r\n' * 20).encode('utf-8'))
+
+            out_dir_exists = tmp / 'existing_dir'
+            out_dir_exists.mkdir()
+            # -Analyze -OutPath に既存フォルダを指定すると .xlsx を勝手に付けず終了コード 3 で拒否すること
+            c_dir, o_dir = run_ps('-File', EDITOR, '-Analyze', data_dir, '-OutPath', out_dir_exists)
+            self.assertEqual(c_dir, 3, o_dir)
+            self.assertFalse((tmp / 'existing_dir.xlsx').exists())
+
+            # -AutoAdd -OutPath が参照 JMX や -ValuesFile と衝突するとき終了コード 3 で保護すること
+            jmx_f = tmp / 'plan.jmx'
+            jmx_bytes = b'<jmeterTestPlan version="1.2"/>'
+            jmx_f.write_bytes(jmx_bytes)
+            vals_f = tmp / 'vals.txt'
+            vals_bytes = b'A\r\nB\r\n'
+            vals_f.write_bytes(vals_bytes)
+            c_val, o_val = run_ps('-File', EDITOR, '-AutoAdd', data_dir / 'b.csv', '-Column', '1',
+                                  '-Pattern', 'list', '-ValuesFile', vals_f, '-Count', '2', '-OutPath', vals_f)
+            self.assertEqual(c_val, 3, o_val)
+            self.assertEqual(vals_f.read_bytes(), vals_bytes)
+            c_d2, o_d2 = run_ps('-File', EDITOR, '-AutoAdd', data_dir / 'b.csv', '-Column', '1',
+                                '-Pattern', 'seq', '-Count', '2', '-OutPath', out_dir_exists)
+            self.assertEqual(c_d2, 3, o_d2)
+
+            # C# コア検証: BuildHistogram / PreviewValue / ${...} JSON / 列重み AvgUniqueRate / Issue.Where (>5000件) / Jm.Breaks
+            check_json = tmp / 'check_res.json'
+            ps = r'''
+param([string]$Editor, [string]$DataDir, [string]$OutJson)
+$ErrorActionPreference = 'Stop'
+. $Editor
+Initialize-Core
+$exact = [JmCsvEditor.CsvAnalyzer]::PreviewValue('ABCDE', 5)
+$over = [JmCsvEditor.CsvAnalyzer]::PreviewValue('ABCDEF', 5)
+$t1 = New-Object JmCsvEditor.AnalyzeTarget; $t1.FullPath = Join-Path $DataDir 'a.csv'; $t1.RelPath = 'a.csv'; $t1.Settings = New-DefaultSettings
+$t2 = New-Object JmCsvEditor.AnalyzeTarget; $t2.FullPath = Join-Path $DataDir 'b.csv'; $t2.RelPath = 'b.csv'; $t2.Settings = New-DefaultSettings
+$opt = New-Object JmCsvEditor.AnalyzeOptions; $opt.TargetDir = $DataDir; $opt.TopN = 5
+$tl = New-Object 'System.Collections.Generic.List[JmCsvEditor.AnalyzeTarget]'; $tl.Add($t1); $tl.Add($t2)
+$fd = [JmCsvEditor.CsvAnalyzer]::AnalyzeFolder($tl, $opt, $null, $null)
+$fa = $fd.Files[0]
+$smallLabels = @($fa.Columns[0].Histogram | ForEach-Object { $_.Label })
+$h10 = $fa.Columns[1].Histogram
+$h10Last = $h10[$h10.Count - 1].Label
+$iss = New-Object JmCsvEditor.Issue
+for ($i = 1; $i -le 6000; $i++) { $iss.Add($i, 0, $i + 1, 'x') }
+$brk = [JmCsvEditor.Jm]::Breaks("a`r`nb", 0, 2)
+$res = @{
+    exact = $exact; over = $over
+    smallLabels = $smallLabels
+    h10Last = $h10Last
+    jsonInvalid = $fa.Columns[2].JsonInvalidCount
+    avgUnique = [Math]::Round($fd.AvgUniqueRate, 6)
+    expectedColWeighted = [Math]::Round(($fa.Columns[0].UniqueRate + $fa.Columns[1].UniqueRate + $fa.Columns[2].UniqueRate + $fd.Files[1].Columns[0].UniqueRate) / 4.0, 6)
+    whereText = $iss.Where(1)
+    brk = $brk
+}
+[IO.File]::WriteAllText($OutJson, (ConvertTo-Json $res -Depth 4), (New-Object Text.UTF8Encoding($false)))
+'''
+            (tmp / 'unit_chk.ps1').write_bytes(b'\xef\xbb\xbf' + ps.encode('utf-8'))
+            cu, ou = run_ps('-File', tmp / 'unit_chk.ps1', EDITOR, data_dir, check_json)
+            self.assertEqual(cu, 0, ou)
+            r = json.loads(check_json.read_text(encoding='utf-8'))
+            self.assertEqual(r['exact'], 'ABCDE')
+            self.assertEqual(r['over'], 'ABCDE…')
+            self.assertEqual(r['smallLabels'], ['1', '2', '3', '4', '5'])
+            self.assertEqual(r['h10Last'], '9 ～ 10')
+            self.assertEqual(r['jsonInvalid'], 0)
+            self.assertAlmostEqual(r['avgUnique'], r['expectedColWeighted'], places=5)
+            self.assertIn('5,995 行', r['whereText'])
+            self.assertEqual(r['brk'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

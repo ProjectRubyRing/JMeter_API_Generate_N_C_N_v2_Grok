@@ -53,11 +53,16 @@ class Receiver(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = do_TRACE = receive
 
 
+class ReceiverServer(ThreadingHTTPServer):
+    # Ramp-Up や負荷の切替で複数の JMeter スレッドが同時に接続する。
+    request_queue_size = 64
+
+
 @unittest.skipUnless(READY, 'JMETER_HOME（JMeter 5.6.3）と Java が必要です')
 # 生成した JMX を JMeter 5.6.3 で実行し、ローカルの HTTP サーバが受け取ったリクエストと結果ファイルを確かめる
 class JMeterTests(unittest.TestCase):
     def setUp(self):
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Receiver)
+        self.server = ReceiverServer(('127.0.0.1', 0), Receiver)
         self.server.requests = []
         self.base = 'http://127.0.0.1:%d' % self.server.server_port
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

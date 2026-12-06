@@ -167,7 +167,8 @@ function ParseD([string]$s) {
     $t = $s.Trim()
     if ($t.Length -eq 0) { return $null }
     $d = 0.0
-    if ([double]::TryParse($t, [System.Globalization.NumberStyles]::Float, $script:Inv, [ref]$d)) { return $d }
+    if ([double]::TryParse($t, [System.Globalization.NumberStyles]::Float, $script:Inv, [ref]$d) -and
+        -not [double]::IsNaN($d) -and -not [double]::IsInfinity($d)) { return $d }
     return $null
 }
 # 割り算（どちらかが $null、または 0 で割る場合は $null）
@@ -196,8 +197,9 @@ function Get-TextEncoding([string]$path, [long]$limit = 0) {
         if ($n -ge 2 -and $head[0] -eq 0xFE -and $head[1] -eq 0xFF) { return [System.Text.Encoding]::BigEndianUnicode }
         $fs.Position = 0
         $dec = (New-Object System.Text.UTF8Encoding($false, $true)).GetDecoder()
-        $buf = New-Object byte[] 1048576
-        $chars = New-Object char[] 1048580
+        $bufLen = [int][Math]::Min(1048576L, [Math]::Max(4096L, $fs.Length))
+        $buf = New-Object byte[] $bufLen
+        $chars = New-Object char[] ($bufLen + 4)
         [long]$read = 0
         while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
             try { [void]$dec.GetChars($buf, 0, $n, $chars, 0, $false) } catch { return (Get-Cp932) }
@@ -1110,17 +1112,27 @@ function Save-Book($book, [string]$path) {
     $all.Add(@('xl/styles.xml', (Get-StylesXml $styles)))
     $all.Add(@('xl/sharedStrings.xml', $sb.ToString()))
     $ms = New-Object System.IO.MemoryStream
-    $zip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Create, $true)
-    $enc = New-Object System.Text.UTF8Encoding($false)
-    foreach ($p in $all) {
-        $entry = $zip.CreateEntry([string]$p[0], [System.IO.Compression.CompressionLevel]::Optimal)
-        $st = $entry.Open()
-        $bytes = $enc.GetBytes([string]$p[1])
-        $st.Write($bytes, 0, $bytes.Length)
-        $st.Dispose()
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            $enc = New-Object System.Text.UTF8Encoding($false)
+            foreach ($p in $all) {
+                $entry = $zip.CreateEntry([string]$p[0], [System.IO.Compression.CompressionLevel]::Optimal)
+                $st = $entry.Open()
+                try {
+                    $bytes = $enc.GetBytes([string]$p[1])
+                    $st.Write($bytes, 0, $bytes.Length)
+                } finally {
+                    $st.Dispose()
+                }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+        $data = $ms.ToArray()
+    } finally {
+        $ms.Dispose()
     }
-    $zip.Dispose()
-    $data = $ms.ToArray()
     Write-BytesSafe $path $data
     return $data
 }
@@ -1188,6 +1200,106 @@ function Test-JtlHeader([string]$path) {
         return ($t.IndexOf('elapsed') -ge 0 -and $t.IndexOf('timeStamp') -ge 0) -or $t.StartsWith('<?xml') -or $t.StartsWith('<testResults')
     } catch { return $false }
 }
+function Test-ResultSampleFile($file) {
+    return ($file.Extension -eq '.jtl' -or $file.Name -eq 'api_result.log' -or
+        ($file.Extension -eq '.csv' -and $file.Name -notlike 'perf_*' -and (Test-JtlHeader $file.FullName)))
+}
+# JTL 1 行目から区切り文字を引用符対応で判別する（引用フィールド内のカンマや数字での誤検出を防ぐ）
+function Get-JtlDelimiter([string]$head) {
+    $dlm = [char]','
+    $best = 0
+    foreach ($cand in @([char]',', [char]"`t", [char]';', [char]'|')) {
+        $fields = Split-CsvQuoted $head $cand
+        if ($null -eq $fields) { continue }
+        $hasTs = $false; $hasEl = $false
+        for ($fi = 0; $fi -lt $fields.Length; $fi++) {
+            $nm = $fields[$fi].Trim().Trim('"')
+            if ($nm -eq 'timeStamp') { $hasTs = $true }
+            elseif ($nm -eq 'elapsed') { $hasEl = $true }
+        }
+        if ($hasTs -and $hasEl) { return $cand }
+        if ($fields.Length -ge 3) {
+            $f0 = $fields[0].Trim().Trim('"')
+            $f1 = $fields[1].Trim().Trim('"')
+            if ($f1 -match '^\d+$' -and ($f0 -match '^\d+$' -or $f0 -match '^\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{2}:\d{2}')) {
+                return $cand
+            }
+        }
+        if ($fields.Length -gt $best) { $best = $fields.Length; $dlm = $cand }
+    }
+    return $dlm
+}
+# フォルダ指定・JTL の直接指定・選択ダイアログで、集計する実行と付随ファイルをそろえる。
+function Select-ResultFiles($files, $inp, [string]$explicitJtl = '') {
+    $byName = @{}
+    foreach ($f in $files) {
+        if (-not $byName.ContainsKey($f.Name)) { $byName[$f.Name] = $f.FullName }
+    }
+    $inp.JtlAll = $byName['result_all.jtl']
+    $inp.Jtl = $explicitJtl
+    if (-not $inp.Jtl -and -not $inp.ExplicitApiLog) {
+        $inp.Jtl = $byName['result.jtl']
+        if (-not $inp.Jtl) {
+            foreach ($f in $files) {
+                if ($f.Name -match '^perf_summary_(.+)\.csv$') {
+                    $inp.Jtl = $byName[('result_' + $Matches[1] + '.jtl')]
+                    if ($inp.Jtl) { break }
+                }
+            }
+        }
+        if (-not $inp.Jtl) {
+            foreach ($f in $files) {
+                if ($f.Extension -eq '.jtl' -and $f.Name -ne 'result_all.jtl') { $inp.Jtl = $f.FullName; break }
+            }
+        }
+        if (-not $inp.Jtl) {
+            foreach ($f in $files) {
+                if ($f.Extension -eq '.csv' -and $f.Name -notlike 'perf_*' -and (Test-JtlHeader $f.FullName)) { $inp.Jtl = $f.FullName; break }
+            }
+        }
+        if (-not $inp.Jtl) { $inp.Jtl = $inp.JtlAll }
+    }
+
+    $ambiguous = $false
+    $jtlName = [System.IO.Path]::GetFileNameWithoutExtension([string]$inp.Jtl)
+    if ($jtlName -ne 'result_all' -and $jtlName -match '^result_(.+)$') {
+        $inp.RunId = $Matches[1]
+    } elseif ($inp.Jtl) {
+        # 旧来のファイル名に対しては、付随ファイルの RUN ID を一意に決められる場合に限って関連付ける。
+        $namedJtls = @($files | Where-Object { $_.Name -match '^result_(?!all\.jtl$).+\.jtl$' })
+        if ($namedJtls.Count -gt 0) {
+            $ambiguous = $true
+        } else {
+            $ids = @{}
+            foreach ($f in $files) {
+                if ($f.Name -match '^perf_(?:summary|minutely|windows)_(.+)\.csv$' -or $f.Name -match '^perf_(?:plan|report_cmds)_(.+)\.txt$') { $ids[$Matches[1]] = $true }
+            }
+            if ($ids.Count -eq 1) { $inp.RunId = @($ids.Keys)[0] }
+            elseif ($ids.Count -gt 1) { $ambiguous = $true }
+        }
+    }
+    $rid = $inp.RunId
+    if ($rid) {
+        $inp.Summary = $byName[('perf_summary_' + $rid + '.csv')]
+        $inp.Minutely = $byName[('perf_minutely_' + $rid + '.csv')]
+        $inp.Windows = $byName[('perf_windows_' + $rid + '.csv')]
+        $inp.Plan = $byName[('perf_plan_' + $rid + '.txt')]
+        $inp.Cmds = $byName[('perf_report_cmds_' + $rid + '.txt')]
+    } else {
+        $leaf = [System.IO.Path]::GetFileName($inp.Dir)
+        $inp.RunId = if ($leaf) { $leaf } else { 'root' }
+    }
+    $inp.Log = $byName[('jmeter_' + $inp.RunId + '.log')]
+    if (-not $inp.Log) { $inp.Log = $byName['jmeter.log'] }
+    if (-not $inp.Log -and -not $rid -and -not $ambiguous) {
+        foreach ($f in $files) {
+            if ($f.Name -like 'jmeter*.log') { $inp.Log = $f.FullName; break }
+        }
+    }
+    $inp.ApiLog = if ($inp.ExplicitApiLog) { $inp.ExplicitApiLog } else { $byName['api_result.log'] }
+    $inp.ErrXml = $byName['error_detail.xml']
+}
+
 # 結果フォルダの中のファイルを種類（JTL・ログ・perf の集計 CSV・HTML レポートの統計など）ごとに判別する
 function Find-Inputs([string]$inputPath) {
     # フォルダ名の末尾の \ や /（Tab キーの補完で付く）は除く。付いたままだと RUN ID（フォルダ名）が空になり、
@@ -1204,19 +1316,22 @@ function Find-Inputs([string]$inputPath) {
         JtlAll = $null; Notes = New-Object System.Collections.Generic.List[string] }
     $explicitJtl = $null
     if (Test-Path -LiteralPath $full -PathType Leaf) {
-        $explicitJtl = $full
         $inp.Dir = [System.IO.Path]::GetDirectoryName($full)
+        if ([System.IO.Path]::GetFileName($full) -ieq 'api_result.log') {
+            $inp.ExplicitApiLog = $full
+        } else {
+            $explicitJtl = $full
+        }
     } else {
         $inp.Dir = $full
         # 結果ファイルが無いフォルダ（results\ など）は、結果ファイルのある最も新しいサブフォルダを使う
-        $has = @(Get-ChildItem -LiteralPath $full -File -ErrorAction SilentlyContinue | Where-Object {
-                $_.Extension -eq '.jtl' -or $_.Name -like 'perf_summary_*.csv' -or $_.Name -eq 'api_result.log' -or
-                ($_.Extension -eq '.csv' -and $_.Name -notlike 'perf_*' -and (Test-JtlHeader $_.FullName))
-            })
-        if ($has.Count -eq 0) {
+        $has = Get-ChildItem -LiteralPath $full -File -ErrorAction SilentlyContinue |
+            Where-Object { Test-ResultSampleFile $_ } | Select-Object -First 1
+        if (-not $has) {
             $sub = @(Get-ChildItem -LiteralPath $full -Directory -ErrorAction SilentlyContinue | Where-Object {
-                    @(Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.jtl' -or $_.Name -like 'perf_summary_*.csv' }).Count -gt 0
-                } | Sort-Object LastWriteTime -Descending)
+                    $null -ne (Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue |
+                        Where-Object { Test-ResultSampleFile $_ } | Select-Object -First 1)
+                } | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
             if ($sub.Count -gt 0) {
                 $inp.Dir = $sub[0].FullName
                 Write-Info ('結果ファイルのある最も新しいフォルダを使います: ' + $inp.Dir)
@@ -1224,75 +1339,7 @@ function Find-Inputs([string]$inputPath) {
         }
     }
     $files = @(Get-ChildItem -LiteralPath $inp.Dir -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
-    $pick = {
-        param([string]$pattern)
-        $m = @($files | Where-Object { $_.Name -like $pattern })
-        if ($m.Count -gt 0) { return $m[0].FullName }
-        return $null
-    }
-    $pickExact = {
-        param([string]$exactName)
-        $m = @($files | Where-Object { $_.Name -eq $exactName })
-        if ($m.Count -gt 0) { return $m[0].FullName }
-        return $null
-    }
-    # 明示的に指定された result_<RUN_ID>.jtl がある場合は、その RUN_ID の perf ファイル群を優先して紐づける
-    if ($explicitJtl) {
-        $exNm = [System.IO.Path]::GetFileNameWithoutExtension($explicitJtl)
-        if ($exNm.StartsWith('result_') -and $exNm -ne 'result_all') { $inp.RunId = $exNm.Substring(7) }
-    }
-    # perf 構成の集計ファイル（RUN_ID は明示 JTL または perf_summary_<RUN_ID>.csv から）
-    if ($inp.RunId) { $inp.Summary = & $pickExact ('perf_summary_' + $inp.RunId + '.csv') }
-    if (-not $inp.Summary -and -not $explicitJtl) {
-        $inp.Summary = & $pick 'perf_summary_*.csv'
-        if ($inp.Summary) { $inp.RunId = [System.IO.Path]::GetFileNameWithoutExtension($inp.Summary).Substring(13) }
-    }
-    foreach ($pair in @(@('Minutely', 'perf_minutely_'), @('Windows', 'perf_windows_'), @('Plan', 'perf_plan_'), @('Cmds', 'perf_report_cmds_'))) {
-        $ext = '.csv'
-        if ($pair[0] -eq 'Plan' -or $pair[0] -eq 'Cmds') { $ext = '.txt' }
-        $p = $null
-        if ($inp.RunId) { $p = & $pickExact ($pair[1] + $inp.RunId + $ext) }
-        if (-not $p -and -not ($explicitJtl -and $inp.RunId)) { $p = & $pick ($pair[1] + '*' + $ext) }
-        $inp[$pair[0]] = $p
-    }
-    if (-not $inp.RunId) {
-        foreach ($k in @('Windows', 'Plan', 'Minutely')) {
-            if ($inp[$k]) { $nm = [System.IO.Path]::GetFileNameWithoutExtension($inp[$k]); $inp.RunId = $nm.Substring($nm.IndexOf('_', 5) + 1); break }
-        }
-    }
-    if ($inp.Plan -and -not $inp.RunId) { $inp.RunId = [System.IO.Path]::GetFileNameWithoutExtension($inp.Plan).Substring(10) }
-    # JTL: 指定 > result.jtl > result_<RUN_ID>.jtl > その他の *.jtl / JTL 形式の *.csv > result_all.jtl
-    $jtls = @($files | Where-Object { $_.Extension -eq '.jtl' })
-    $csvJtl = @($files | Where-Object { $_.Extension -eq '.csv' -and $_.Name -notlike 'perf_*' } | Where-Object { Test-JtlHeader $_.FullName })
-    $all = @($jtls | Where-Object { $_.Name -eq 'result_all.jtl' })
-    if ($all.Count -gt 0) { $inp.JtlAll = $all[0].FullName }
-    if ($explicitJtl) {
-        $inp.Jtl = $explicitJtl
-    } else {
-        $cand = @($jtls | Where-Object { $_.Name -eq 'result.jtl' })
-        if ($cand.Count -eq 0 -and $inp.RunId) { $cand = @($jtls | Where-Object { $_.Name -eq ('result_' + $inp.RunId + '.jtl') }) }
-        if ($cand.Count -eq 0) { $cand = @($jtls | Where-Object { $_.Name -ne 'result_all.jtl' }) }
-        if ($cand.Count -eq 0) { $cand = $csvJtl }
-        if ($cand.Count -eq 0) { $cand = $all }
-        if ($cand.Count -gt 0) { $inp.Jtl = $cand[0].FullName }
-    }
-    if (-not $inp.RunId -and $inp.Jtl) {
-        $nm = [System.IO.Path]::GetFileNameWithoutExtension($inp.Jtl)
-        if ($nm.StartsWith('result_') -and $nm -ne 'result_all') { $inp.RunId = $nm.Substring(7) }
-    }
-    if (-not $inp.RunId) { $inp.RunId = [System.IO.Path]::GetFileName($inp.Dir) }
-    # ログ・その他
-    $logs = @($files | Where-Object { $_.Name -like 'jmeter*.log' })
-    if ($logs.Count -gt 0) {
-        # jmeter_<RUN_ID>.log（perf 構成の実行スクリプトの -j）→ jmeter.log → 更新日時の新しいもの の順に使う。
-        # 更新日時の新しい順で選ぶと、結果フォルダで後から実行した jmeter -g（perf_report_cmds の区間別 HTML レポートの作成など。
-        # -j を付けないとカレントフォルダに jmeter.log を作る）のログを、試験のログの代わりに読んでしまう
-        $m = @($logs | Where-Object { $_.Name -eq ('jmeter_' + $inp.RunId + '.log') })
-        if ($m.Count -eq 0) { $m = @($logs | Where-Object { $_.Name -eq 'jmeter.log' }) }
-        if ($m.Count -gt 0) { $inp.Log = $m[0].FullName } else { $inp.Log = $logs[0].FullName }
-    }
-    $inp.ApiLog = & $pick 'api_result.log'
-    $inp.ErrXml = & $pick 'error_detail.xml'
+    Select-ResultFiles $files $inp $explicitJtl
     # HTML レポート（statistics.json）: report\ / report_all\ を優先。report_S1_EVAL_ALL などは区間別のレポート
     $dirs = @(Get-ChildItem -LiteralPath $inp.Dir -Directory -ErrorAction SilentlyContinue)
     foreach ($dn in @('report', 'report_all')) {
@@ -1311,10 +1358,13 @@ function Find-Inputs([string]$inputPath) {
         $use = '使用'
         $p = $f.FullName
         if ($p -eq $inp.Jtl) { $kind = 'JTL（全リクエストの結果）' }
-        elseif ($f.Extension -eq '.jtl' -and $f.Name -eq 'result_all.jtl') { $kind = 'JTL（JTL出力 全件のリスナー）'; $use = '未使用（' + [System.IO.Path]::GetFileName([string]$inp.Jtl) + ' と同じ内容のため）' }
+        elseif ($f.Extension -eq '.jtl' -and $f.Name -eq 'result_all.jtl') { $kind = 'JTL（JTL出力 全件のリスナー）'; $use = '未使用（集計の重複を避けるため）' }
         elseif ($f.Extension -eq '.jtl') { $kind = 'JTL'; $use = '未使用（別の JTL を集計）' }
         elseif ($p -eq $inp.Log) { $kind = 'JMeter ログ' }
-        elseif ($f.Name -like 'jmeter*.log') { $kind = 'JMeter ログ'; $use = '未使用（別のログを使用）' }
+        elseif ($f.Name -like 'jmeter*.log') {
+            $kind = 'JMeter ログ'
+            $use = if ($inp.Log) { '未使用（別のログを使用）' } else { '未使用（別の RUN_ID）' }
+        }
         elseif ($p -eq $inp.ApiLog) { $kind = '結果ログ（standard 構成）' }
         elseif ($p -eq $inp.ErrXml) { $kind = 'エラー詳細（XML）' }
         elseif ($p -eq $inp.Summary) { $kind = '集計 CSV（perf 構成）' }
@@ -1322,6 +1372,7 @@ function Find-Inputs([string]$inputPath) {
         elseif ($p -eq $inp.Windows) { $kind = '区間時刻表 CSV（perf 構成）' }
         elseif ($p -eq $inp.Plan) { $kind = '実行計画（perf 構成）' }
         elseif ($p -eq $inp.Cmds) { $kind = '区間別レポート作成コマンド（perf 構成）' }
+        elseif ($f.Name -like 'perf_status_*' -or $f.Name -like 'perf_steady_*' -or $f.Name -like 'perf_stop_*') { $kind = '制御・状態ファイル（perf_manual 構成）'; $use = '未使用（参考）' }
         elseif ($f.Name -like 'perf_*') { $kind = 'perf 構成のファイル'; $use = '未使用（別の RUN_ID）' }
         elseif ($f.Name -like 'debug_requests_*.txt') { $kind = 'デバッグログ（perf 構成）'; $use = '未使用（参考）' }
         elseif ($f.Name -like 'run_summary_*.txt') { $kind = '実行サマリー（perf 構成）'; $use = '未使用（参考）' }
@@ -1451,6 +1502,7 @@ function Read-JMeterLog([string]$path) {
             if ($msg -match 'OutOfMemoryError') { $log.Fatal.Add('OutOfMemoryError（JMeter のメモリ不足）') }
             if ($msg -match 'PERF \[入力エラー\]') { $log.Fatal.Add((OneLine $msg 200)) }
             if ($msg -match 'Uncaught exception') { $log.Fatal.Add('Uncaught exception（JMeter 内部の例外）') }
+            if ($msg -match 'BindException|Address already in use|Too many open files') { $log.Fatal.Add((OneLine $msg 200)) }
         }
     }
     return $log
@@ -1459,7 +1511,7 @@ function Read-JMeterLog([string]$path) {
 # ============================================================================= 入力: 集計データ（JTL などから作る共通の形式）
 function New-Data {
     $D = @{
-        Source = ''; Format = ''; N = 0; Bad = 0; SourceCount = 1
+        Source = ''; Format = ''; N = 0; Bad = 0; SourceCount = 1; UsedApiLog = $false
         Ts = New-Object 'System.Collections.Generic.List[long]'; El = New-Object 'System.Collections.Generic.List[int]'
         Ok = New-Object 'System.Collections.Generic.List[bool]'; Li = New-Object 'System.Collections.Generic.List[int]'
         At = New-Object 'System.Collections.Generic.List[int]'; By = New-Object 'System.Collections.Generic.List[long]'
@@ -1476,11 +1528,12 @@ function New-Data {
         LCnPos = New-Object 'System.Collections.Generic.List[long]'; LFirst = New-Object 'System.Collections.Generic.List[long]'
         LLast = New-Object 'System.Collections.Generic.List[long]'; LApS = New-Object 'System.Collections.Generic.List[long]'
         LApT = New-Object 'System.Collections.Generic.List[long]'; LCodes = New-Object System.Collections.Generic.List[object]
-        Has = @{ Latency = $false; Connect = $false; Threads = $false; Sent = $false; Bytes = $false; Url = $false; Perf = $false; Success = $true }
+        Has = @{ Latency = $false; Connect = $false; Threads = $false; GrpThreads = $false; Sent = $false; Bytes = $false; Url = $false; Perf = $false; Success = $true }
         Errors = New-Object 'System.Collections.Generic.Dictionary[string,object]'; ErrSamples = New-Object System.Collections.Generic.List[object]
         Codes = New-Object 'System.Collections.Generic.Dictionary[string,long]'
         TgIx = New-Object 'System.Collections.Generic.Dictionary[string,int]'; TgNames = New-Object System.Collections.Generic.List[string]
         TgMax = New-Object 'System.Collections.Generic.List[int]'; TgN = New-Object 'System.Collections.Generic.List[long]'
+        TgSrcMax = @{}
         TnIx = New-Object 'System.Collections.Generic.Dictionary[string,int]'
         # スレッド（1 件ごとのスレッドの番号・スレッドの番号 → スレッドグループの番号・送信元（ZIP）ごとのスレッド名 → 番号）。
         # スレッドごとの再接続・遅延の間隔（周期・スパイク分析）に使う。複数 ZIP のマージでは、同じスレッド名でもサーバごとに別のスレッド
@@ -1639,6 +1692,10 @@ function Add-Sample($D, [long]$ts, [int]$el, [string]$lb, [bool]$ok, [string]$co
         $gi = $D.ThTg[$ti]
         $D.TgN[$gi] += 1
         if ($gt -gt $D.TgMax[$gi]) { $D.TgMax[$gi] = $gt }
+        $tgm = $D.TgSrcMax[$srcId]
+        if ($null -eq $tgm) { $tgm = @{}; $D.TgSrcMax[$srcId] = $tgm }
+        $prevM = $tgm[$gi]
+        if ($null -eq $prevM -or $gt -gt [int]$prevM) { $tgm[$gi] = $gt }
     }
     $D.Th.Add($ti)
     $D.N++
@@ -1662,12 +1719,7 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
         if ($null -eq $head) { return }
         if ($head.Length -gt 0 -and $head[0] -eq [char]0xFEFF) { $head = $head.Substring(1) }
         # ※ PowerShell の変数名は大文字・小文字を区別しないため、$D（集計データ）と別の名前を使う
-        $dlm = [char]','
-        $best = 0
-        foreach ($cand in @([char]',', [char]"`t", [char]';', [char]'|')) {
-            $k = $head.Split($cand).Length
-            if ($k -gt $best) { $best = $k; $dlm = $cand }
-        }
+        $dlm = Get-JtlDelimiter $head
         $cols = Split-CsvQuoted $head $dlm
         if ($null -eq $cols) { $cols = $head.Split($dlm) }
         $ix = @{}
@@ -1676,12 +1728,18 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
         if (-not ($ix.ContainsKey('timeStamp') -and $ix.ContainsKey('elapsed'))) {
             # 見出し行が無い JTL（print_field_names=false）。JMeter の既定順。
             # 先頭 13 列（timeStamp ～ allThreads）は URL の有無で変わらない。
-            # 17 列以上は URL あり（以降は sample_variables などで、名前が無いため集計しない）。
-            # 16 列以下は URL なし（本ツールの saveservice url=false、および旧形式の 9 列など末尾が欠ける場合）。
+            # 14 列目は URL が無ければ Latency（非負整数）。非整数（URL・相対パス・null 等）なら URL あり。
+            # 14 列目が空で曖昧な場合のみ、17 列以上かつ 15 列目が整数または空のとき URL ありとみなす。
             # 実在しない列にインデックスを振ると、短い行が「列不足」で全件除外される。
             $withUrl = @('timeStamp', 'elapsed', 'label', 'responseCode', 'responseMessage', 'threadName', 'dataType', 'success', 'failureMessage', 'bytes', 'sentBytes', 'grpThreads', 'allThreads', 'URL', 'Latency', 'IdleTime', 'Connect')
             $noUrl = @('timeStamp', 'elapsed', 'label', 'responseCode', 'responseMessage', 'threadName', 'dataType', 'success', 'failureMessage', 'bytes', 'sentBytes', 'grpThreads', 'allThreads', 'Latency', 'IdleTime', 'Connect')
-            $def = if ($cols.Length -ge 17) { $withUrl } else { $noUrl }
+            $c13 = if ($cols.Length -gt 13) { $cols[13].Trim() } else { '' }
+            $c14 = if ($cols.Length -gt 14) { $cols[14].Trim() } else { '' }
+            $hasUrl = $cols.Length -gt 13 -and (
+                ($c13.Length -gt 0 -and $c13 -notmatch '^\d+$') -or
+                ($cols.Length -ge 17 -and $c13 -eq '' -and ($c14 -eq '' -or $c14 -match '^\d+$'))
+            )
+            $def = if ($hasUrl) { $withUrl } else { $noUrl }
             $ix = @{}
             $nMap = [Math]::Min($def.Length, $cols.Length)
             for ($k = 0; $k -lt $nMap; $k++) { $ix[$def[$k]] = $k }
@@ -1693,7 +1751,7 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
         $iGt = & $gx 'grpThreads'; $iAt = & $gx 'allThreads'; $iUrl = & $gx 'URL'; $iLt = & $gx 'Latency'; $iCn = & $gx 'Connect'
         $iApi = & $gx 'API_ID'; $iCont = & $gx 'CONTAINER'; $iCat = & $gx 'CATEGORY'; $iStg = & $gx 'STAGE_NO'; $iPh = & $gx 'PHASE'
         if ($iLb -lt 0) { throw (New-ToolError ('JTL に label 列がありません: ' + $path)) }
-        $D.Has.Latency = $D.Has.Latency -or ($iLt -ge 0); $D.Has.Connect = $D.Has.Connect -or ($iCn -ge 0); $D.Has.Threads = $D.Has.Threads -or ($iAt -ge 0); $D.Has.Sent = $D.Has.Sent -or ($iSb -ge 0)
+        $D.Has.Latency = $D.Has.Latency -or ($iLt -ge 0); $D.Has.Connect = $D.Has.Connect -or ($iCn -ge 0); $D.Has.Threads = $D.Has.Threads -or ($iAt -ge 0); $D.Has.GrpThreads = $D.Has.GrpThreads -or ($iGt -ge 0); $D.Has.Sent = $D.Has.Sent -or ($iSb -ge 0)
         $D.Has.Bytes = $D.Has.Bytes -or ($iBy -ge 0); $D.Has.Url = $D.Has.Url -or ($iUrl -ge 0); $D.Has.Perf = $D.Has.Perf -or ($iStg -ge 0 -and $iPh -ge 0); $D.Has.Success = $D.Has.Success -and ($iOk -ge 0)
         # 途中で書き込みが止まった行（宣言された必須・数値列が足りない行）は読み込まない
         $minCols = 1
@@ -1703,6 +1761,8 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
         $LN = $D.LN; $LErr = $D.LErr; $LSum = $D.LSum; $LSq = $D.LSq; $LMin = $D.LMin; $LMax = $D.LMax; $LBy = $D.LBy; $LSb = $D.LSb
         $LLt = $D.LLt; $LCn = $D.LCn; $LCnPos = $D.LCnPos; $LFirst = $D.LFirst; $LLast = $D.LLast; $LApS = $D.LApS; $LApT = $D.LApT
         $LCodes = $D.LCodes; $Codes = $D.Codes; $TgN = $D.TgN; $TgMax = $D.TgMax
+        $srcTgMax = $D.TgSrcMax[$srcId]
+        if ($null -eq $srcTgMax) { $srcTgMax = @{}; $D.TgSrcMax[$srcId] = $srcTgMax }
         $ThTg = $D.ThTg
         $thMap = Get-ThreadMap $D $srcId
         $ti = -1
@@ -1796,7 +1856,7 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
                 if ($null -eq $sv0) {
                     $sv0 = 0
                     [void][int]::TryParse($sk0, [ref]$sv0)
-                    if ($sv0 -lt 0) { $sv0 = 0 }
+                    if ($sv0 -lt 0 -or $sv0 -gt 10000) { $sv0 = 0 }
                     $stgMap[$sk0] = $sv0
                 }
                 $sv = [int]$sv0
@@ -1810,11 +1870,15 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
             $ti = -1
             if ($iTn -ge 0 -and $f.Length -gt $iTn) {
                 $tn = $f[$iTn]
-                $ti0 = $thMap[$tn]
-                if ($null -eq $ti0) { $ti = Add-Thread $D $thMap $tn } else { $ti = [int]$ti0 }
-                $gi = $ThTg[$ti]
-                $TgN[$gi] += 1
-                if ($gt -gt $TgMax[$gi]) { $TgMax[$gi] = $gt }
+                if ($tn -ne '') {
+                    $ti0 = $thMap[$tn]
+                    if ($null -eq $ti0) { $ti = Add-Thread $D $thMap $tn } else { $ti = [int]$ti0 }
+                    $gi = $ThTg[$ti]
+                    $TgN[$gi] += 1
+                    if ($gt -gt $TgMax[$gi]) { $TgMax[$gi] = $gt }
+                    $pm0 = $srcTgMax[$gi]
+                    if ($null -eq $pm0 -or $gt -gt [int]$pm0) { $srcTgMax[$gi] = $gt }
+                }
             }
             $bTs[$bn] = $ts; $bEl[$bn] = $el; $bOk[$bn] = $ok; $bLi[$bn] = $li; $bAt[$bn] = $at; $bBy[$bn] = $by; $bSb[$bn] = $sb; $bLt[$bn] = $lt; $bCn[$bn] = $cn
             $bSrc[$bn] = $srcId; $bSt[$bn] = $sv; $bPh[$bn] = $pv; $bTh[$bn] = $ti
@@ -1882,6 +1946,7 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
     $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
     $settings.CheckCharacters = $false
     $settings.IgnoreWhitespace = $true
+    $hasLt = $false; $hasCn = $false; $hasAt = $false; $hasGt = $false; $hasSb = $false; $hasBy = $false; $hasUrl = $false
     $xr = [System.Xml.XmlReader]::Create($path, $settings)
     try {
         $more = $xr.Read()
@@ -1890,14 +1955,24 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
                 $isNonHttp = ($xr.LocalName -ne 'httpSample')
                 $a = @{}
                 foreach ($nm in @('t', 'lt', 'ct', 'ts', 's', 'lb', 'rc', 'rm', 'tn', 'by', 'sby', 'ng', 'na')) { $a[$nm] = $xr.GetAttribute($nm) }
+                if ($null -ne $a.lt) { $hasLt = $true }
+                if ($null -ne $a.ct) { $hasCn = $true }
+                if ($null -ne $a.na) { $hasAt = $true }
+                if ($null -ne $a.ng) { $hasGt = $true }
+                if ($null -ne $a.sby) { $hasSb = $true }
+                if ($null -ne $a.by) { $hasBy = $true }
                 $res.Count++
-                $ts = 0L; [void][long]::TryParse([string]$a.ts, [ref]$ts)
+                $ts = 0L
+                if (-not [long]::TryParse([string]$a.ts, [ref]$ts) -and $a.ts) {
+                    try { $ts = ParseJtlTime ([string]$a.ts) } catch { $ts = 0L }
+                }
                 $el = 0; [void][int]::TryParse([string]$a.t, [ref]$el)
                 $ok = ([string]$a.s -eq 'true')
                 $want = ($res.Details.Count -lt $maxDetail) -or ($null -ne $D -and -not $ok)
                 if ($want) {
                     $doc = New-Object System.Xml.XmlDocument
-                    $doc.Load($xr.ReadSubtree())
+                    $subXr = $xr.ReadSubtree()
+                    try { $doc.Load($subXr) } finally { $subXr.Dispose() }
                     $root = $doc.DocumentElement
                     $fm = New-Object System.Collections.Generic.List[string]
                     foreach ($ar in $root.SelectNodes('assertionResult')) {
@@ -1914,6 +1989,7 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
                     }
                     $get = { param($n) $x = $root.SelectSingleNode($n); if ($x) { return $x.InnerText }; return '' }
                     $url = & $get 'java.net.URL'
+                    if ($url) { $hasUrl = $true }
                     if ($res.Details.Count -lt $maxDetail) {
                         $res.Details.Add(@{ Ts = $ts; El = $el; Ok = $ok; Label = [string]$a.lb; Code = [string]$a.rc; Msg = [string]$a.rm; Thread = [string]$a.tn
                                 Url = $url; Method = (& $get 'method'); Query = (OneLine (& $get 'queryString') 600); ReqHeader = (OneLine (& $get 'requestHeader') 600)
@@ -1955,7 +2031,9 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
     }
     if ($null -ne $D) {
         if (-not $D.Format) { $D.Format = 'XML' } elseif ($D.Format -notlike '*XML*') { $D.Format += ' / XML' }
-        $D.Has.Latency = $true; $D.Has.Connect = $true; $D.Has.Threads = $true; $D.Has.Sent = $true; $D.Has.Bytes = $true; $D.Has.Url = $true
+        $D.Has.Latency = $D.Has.Latency -or $hasLt; $D.Has.Connect = $D.Has.Connect -or $hasCn
+        $D.Has.Threads = $D.Has.Threads -or $hasAt; $D.Has.GrpThreads = $D.Has.GrpThreads -or $hasGt
+        $D.Has.Sent = $D.Has.Sent -or $hasSb; $D.Has.Bytes = $D.Has.Bytes -or $hasBy; $D.Has.Url = $D.Has.Url -or $hasUrl
     }
     return $res
 }
@@ -2010,7 +2088,7 @@ function Read-ApiResultLog([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) 
     }
     if ($null -ne $D) {
         if (-not $D.Format) { $D.Format = '結果ログ' } elseif ($D.Format -notlike '*結果ログ*') { $D.Format += ' / 結果ログ' }
-        $D.Has.Bytes = $true; $D.Has.Url = $true
+        $D.Has.Bytes = $true; $D.Has.Url = $true; $D.UsedApiLog = $true
     }
     return $res
 }
@@ -2211,18 +2289,23 @@ function Get-Analysis($D, $opt) {
     [Array]::Copy($elA, $all, $n)
     [Array]::Sort($all)
     Set-PctStats $T $all 0 $n $pct $limit
-    $A.Sorted = $all
     # ---- API（ラベル）ごと: ラベル番号で並べ替え → ラベルごとの区間を昇順に並べ替えてパーセンタイルを求める
-    $keys = New-Object int[] $n
-    [Array]::Copy($liA, $keys, $n)
-    $vals = New-Object int[] $n
-    [Array]::Copy($elA, $vals, $n)
-    [Array]::Sort($keys, $vals)
+    if ($L -eq 1) {
+        $vals = $all
+    } else {
+        $keys = New-Object int[] $n
+        [Array]::Copy($liA, $keys, $n)
+        $vals = New-Object int[] $n
+        [Array]::Copy($elA, $vals, $n)
+        [Array]::Sort($keys, $vals)
+        $keys = $null
+    }
+    $all = $null
     $pos = 0
     $plan = $opt.Plan
     for ($k = 0; $k -lt $L; $k++) {
         $c = [int]$D.LN[$k]
-        if ($c -gt 1) { [Array]::Sort($vals, $pos, $c) }
+        if ($L -gt 1 -and $c -gt 1) { [Array]::Sort($vals, $pos, $c) }
         $s = New-Stat
         $info = $D.LInfo[$k]
         $s.Ix = $k; $s.Label = $D.Labels[$k]; $s.Info = $info; $s.Codes = $D.LCodes[$k]
@@ -2252,7 +2335,7 @@ function Get-Analysis($D, $opt) {
         $A.Labels.Add($s)
         $pos += $c
     }
-    $A.SortedByLabel = $vals
+    $vals = $null
     # ---- 時系列（集計の間隔は 300 区間以内になるように自動で決める）
     $minTs = $first
     $spanSec = ($A.MaxStart - $minTs) / 1000.0
@@ -2495,7 +2578,7 @@ function Get-StageStats($D, $A, $tsA, $elA, $okA, $liA, $opt) {
     $st = $D.St.ToArray()
     $ph = $D.Ph.ToArray()
     $maxS = [System.Linq.Enumerable]::Max([int[]]$st)
-    if ($maxS -lt 1) { return $null }
+    if ($maxS -lt 1 -or $maxS -gt 10000) { return $null }
     # ※ 変数名は大文字・小文字を区別しないため、配列の大きさ（$Z1）・キーの配列（$KA1）と 1 件の値（$q1）は別の名前にする
     $Z1 = ($maxS + 1) * 8
     $Z2 = ($maxS + 1) * $L
@@ -2503,7 +2586,7 @@ function Get-StageStats($D, $A, $tsA, $elA, $okA, $liA, $opt) {
     $catIx = New-Object int[] $L
     for ($k = 0; $k -lt $L; $k++) {
         $ct = [string]$D.LInfo[$k].Cat
-        if ($ct -eq '背景') { $catIx[$k] = 1 } elseif ($ct -eq '-') { $catIx[$k] = -1 }
+        if ($ct -eq '計測') { $catIx[$k] = 0 } elseif ($ct -eq '背景') { $catIx[$k] = 1 } else { $catIx[$k] = -1 }
     }
     $c1 = New-Object long[] $Z1; $e1 = New-Object long[] $Z1; $s1 = New-Object double[] $Z1; $x1 = New-Object int[] $Z1; $f1 = New-Object long[] $Z1; $l1 = New-Object long[] $Z1
     for ($k = 0; $k -lt $Z1; $k++) { $f1[$k] = [long]::MaxValue }
@@ -2545,15 +2628,14 @@ function Get-StageStats($D, $A, $tsA, $elA, $okA, $liA, $opt) {
         }
     }
     $pctv = [double]$opt.Pct
+    # 集計後にキーの並びは使わない。キーはその場でソートし、応答時間の作業配列は 3 種類の集計で再利用する。
+    $vals = New-Object int[] $n
     $mk = {
         param([int[]]$keys, [long[]]$cnt, [long[]]$errs, [double[]]$sums, [int[]]$mxs, [int]$size)
-        $vals = New-Object int[] $n
         [Array]::Copy($elA, $vals, $n)
-        $kc = New-Object int[] $n
-        [Array]::Copy($keys, $kc, $n)
-        [Array]::Sort($kc, $vals)
-        $pos = 0
-        while ($pos -lt $n -and $kc[$pos] -lt 0) { $pos++ }
+        [Array]::Sort($keys, $vals)
+        # ソートの先頭には、この集計の対象外（キー -1）のサンプルが並ぶ。
+        $pos = $n - [int][System.Linq.Enumerable]::Sum($cnt)
         $res = @{}
         for ($k = 0; $k -lt $size; $k++) {
             $c = [int]$cnt[$k]
@@ -3300,10 +3382,12 @@ function Get-Findings($A, $D, $ctx) {
             } elseif ($null -ne $r.ActualTps -and $null -ne $r.TargetTps) {
                 $act = '目標より多く送信しています。定スループットタイマーの設定・MEAS_MODE（連続実行モードとの重複）を確認してください。'
             }
-            Add-Finding $A '重大' '送信量' $r.Label ('ステージ' + $r.Stage + '（負荷倍率 ' + (N2 $r.Factor) + '）の評価区間で、送信量が目標から ' + (SgnPc $r.Dev) + ' ずれています（目標 ' + (Tps $r.TargetTps) + '・実績 ' + (Tps $r.ActualTps) + '・許容 ±' + $ctx.Tol + '%）。') $act
+            $devDisp = if ($null -ne $r.Dev) { SgnPc $r.Dev } else { '-' }
+            Add-Finding $A '重大' '送信量' $r.Label ('ステージ' + $r.Stage + '（負荷倍率 ' + (N2 $r.Factor) + '）の評価区間で、送信量が目標から ' + $devDisp + ' ずれています（目標 ' + (Tps $r.TargetTps) + '・実績 ' + (Tps $r.ActualTps) + '・許容 ±' + $ctx.Tol + '%）。') $act
         }
         foreach ($r in @($rows | Where-Object { $_.Phase -eq 'EVAL' -and $_.RowType -eq 'SUBTOTAL' -and $_.Judge -eq 'NG' })) {
-            Add-Finding $A '警告' '送信量' $r.Label ('ステージ' + $r.Stage + ' の評価区間で、小計の送信量が目標から ' + (SgnPc $r.Dev) + ' ずれています（目標 ' + (Tps $r.TargetTps) + '・実績 ' + (Tps $r.ActualTps) + '）。') '小計に含まれる API のうち判定 NG の API を確認してください。'
+            $devDisp = if ($null -ne $r.Dev) { SgnPc $r.Dev } else { '-' }
+            Add-Finding $A '警告' '送信量' $r.Label ('ステージ' + $r.Stage + ' の評価区間で、小計の送信量が目標から ' + $devDisp + ' ずれています（目標 ' + (Tps $r.TargetTps) + '・実績 ' + (Tps $r.ActualTps) + '）。') '小計に含まれる API のうち判定 NG の API を確認してください。'
         }
         if ($okc.Count -gt 0 -and $ng.Count -eq 0) {
             Add-Finding $A '情報' '送信量' '全体' ('評価区間の送信量は、判定対象の ' + $okc.Count + ' 件すべてが目標の ±' + $ctx.Tol + '% 以内です。') '-'
@@ -3376,7 +3460,7 @@ function Get-Findings($A, $D, $ctx) {
             if ($top.Count -gt 0) { $txt += '（主なもの: ' + (OneLine $top[0].Msg 120) + '）' }
             Add-Finding $A '警告' '実行環境' 'JMeter' ($txt + '。') 'ログ分析シートでメッセージと説明を確認してください。'
         }
-        foreach ($g in @($log.Groups | Where-Object { $_.Level -eq 'WARN' -and $_.Sev -eq '警告' })) {
+        foreach ($g in @($log.Groups | Where-Object { $_.Level -eq 'WARN' -and ($_.Sev -eq '警告' -or $_.Sev -eq '重大') })) {
             Add-Finding $A '注意' '実行環境' 'JMeter' ('jmeter.log の警告: ' + (OneLine $g.Msg 140) + '（' + (N0 $g.Count) + ' 件）') $g.Advice
         }
         if ($log.Stopped) {
@@ -3576,7 +3660,11 @@ function Get-Points($Rep) {
         return , $pts
     }
     $thr = ''
-    if ($A.MaxThreads -gt 0) { $thr = '最大 ' + (N0 $A.MaxThreads) + ' スレッド・' }
+    if ($D.Has.Threads -and $A.MaxThreads -gt 0) {
+        $thr = '最大 ' + (N0 $A.MaxThreads) + ' スレッド'
+        if ($D.SourceCount -gt 1) { $thr += '（送信元別の区間最大を合算）' }
+        $thr += '・'
+    }
     $pts.Add((DtText $T.First) + ' ～ ' + (DtText $T.LastEnd) + '（' + (DurJa $T.DurSec) + '）に、' + $A.L + ' API・合計 ' + (N0 $T.N) + ' 件のリクエストを実行しました（' + $thr + '平均 ' + (Tps $T.Tps) + '）。')
     if ($T.Err -eq 0) {
         $pts.Add('エラーは 0 件で、すべてのリクエストが成功しました。')
@@ -3607,12 +3695,18 @@ function Get-Points($Rep) {
         $pts.Add('すべての API が ' + $P + '%tile の基準（' + (Ms $lim) + ' 以下）を満たしています。')
     }
     if ($D.Has.Latency -and $T.Avg -gt 0) {
-        $con = [double]$T.AvgCon
-        $wait = [Math]::Max(0, [double]$T.AvgLat - $con)
         $recv = [Math]::Max(0, [double]$T.Avg - [double]$T.AvgLat)
-        $dom = 'サーバの処理待ち'
-        if ($con -ge $wait -and $con -ge $recv) { $dom = '接続の確立' } elseif ($recv -ge $wait) { $dom = '応答の受信' }
-        $pts.Add('応答時間の内訳（平均）は、接続 ' + (Ms $con) + '・サーバの処理待ち（最初の 1 バイトまで）' + (Ms $wait) + '・受信 ' + (Ms $recv) + ' で、' + $dom + 'が大半を占めます。')
+        if ($D.Has.Connect) {
+            $con = [double]$T.AvgCon
+            $wait = [Math]::Max(0, [double]$T.AvgLat - $con)
+            $dom = 'サーバの処理待ち'
+            if ($con -ge $wait -and $con -ge $recv) { $dom = '接続の確立' } elseif ($recv -ge $wait) { $dom = '応答の受信' }
+            $pts.Add('応答時間の内訳（平均）は、接続 ' + (Ms $con) + '・サーバの処理待ち（最初の 1 バイトまで）' + (Ms $wait) + '・受信 ' + (Ms $recv) + ' で、' + $dom + 'が大半を占めます。')
+        } else {
+            $latM = [double]$T.AvgLat
+            $dom = if ($recv -ge $latM) { '応答の受信' } else { '最初の 1 バイトまで（接続＋サーバの処理待ち）' }
+            $pts.Add('応答時間の内訳（平均）は、最初の 1 バイトまで（Latency、Connect 列なしのため接続を含む）' + (Ms $latM) + '・受信 ' + (Ms $recv) + ' で、' + $dom + 'が大半を占めます。')
+        }
     }
     foreach ($r in $A.Thirds) {
         if ($null -eq $r.RtRatio) { continue }
@@ -3640,15 +3734,26 @@ function Get-Points($Rep) {
         if ($ev.Count -gt 0) {
             $ng = @($ev | Where-Object { $_.Judge -eq 'NG' })
             $txt = '送信量の判定（評価区間・API 別）は OK ' + @($ev | Where-Object { $_.Judge -eq 'OK' }).Count + ' 件・NG ' + $ng.Count + ' 件・参考 ' + @($ev | Where-Object { $_.Judge -like '参考*' }).Count + ' 件です'
-            if ($ng.Count -gt 0) { $txt += '（NG: ' + ((@($ng | ForEach-Object { 'ステージ' + $_.Stage + ' ' + $_.ApiId + ' ' + (SgnPc $_.Dev) }) | Select-Object -First 6) -join '、') + '）' }
+            if ($ng.Count -gt 0) { $txt += '（NG: ' + ((@($ng | ForEach-Object { 'ステージ' + $_.Stage + ' ' + $_.ApiId + ' ' + $(if ($null -ne $_.Dev) { SgnPc $_.Dev } else { '-' }) }) | Select-Object -First 6) -join '、') + '）' }
             $pts.Add($txt + '。')
         }
     }
     foreach ($f in $A.Findings) {
         if ($f.Sev -eq '情報' -and ($f.Area -eq 'キャパシティ' -or $f.Area -eq 'データ量' -or ($f.Area -eq '送信量' -and $f.Text -like '目標件数*'))) { $pts.Add($f.Text) }
     }
-    $okc = @($Rep.Checks | Where-Object { $_.Result -eq '一致' }).Count
-    if ($Rep.Checks.Count -gt 0 -and $okc -eq $Rep.Checks.Count) { $pts.Add('集計に使った JTL の件数・エラー件数は、ほかの出力ファイル（' + (($Rep.Checks | ForEach-Object { $_.Other } | Select-Object -Unique) -join '・') + '）と一致しています。') }
+    $evalChecks = @($Rep.Checks | Where-Object { $_.Result -ne '参考' })
+    $okChecks = @($evalChecks | Where-Object { $_.Result -eq '一致' })
+    if ($evalChecks.Count -gt 0 -and $okChecks.Count -eq $evalChecks.Count) {
+        $cntOthers = @($okChecks | Where-Object { $_.Other -ne 'result_all.jtl' } | ForEach-Object { $_.Other } | Select-Object -Unique)
+        $hasSizeOk = (@($okChecks | Where-Object { $_.Other -eq 'result_all.jtl' }).Count -gt 0)
+        if ($cntOthers.Count -gt 0 -and $hasSizeOk) {
+            $pts.Add('集計に使った JTL の件数・エラー件数はほかの出力ファイル（' + ($cntOthers -join '・') + '）と一致し、result_all.jtl ともファイルサイズが一致しています。')
+        } elseif ($cntOthers.Count -gt 0) {
+            $pts.Add('集計に使った JTL の件数・エラー件数は、ほかの出力ファイル（' + ($cntOthers -join '・') + '）と一致しています。')
+        } elseif ($hasSizeOk) {
+            $pts.Add('集計に使った result.jtl は、result_all.jtl とファイルサイズが一致しています。')
+        }
+    }
     return , $pts
 }
 # 判定基準と結果（エラー率・応答時間・perf 構成の送信量）の一覧を作る
@@ -3773,7 +3878,8 @@ function Build-Summary($book, $Rep) {
         $errFlag = ($T.ErrRate * 100 -gt [double]$Rep.Opt.ErrLimit)
         $tiles.Add(@('総リクエスト数', $T.N, 'int', ('件（成功 ' + (N0 ($T.N - $T.Err)) + '・エラー ' + (N0 $T.Err) + '）'), $false, ''))
         $tiles.Add(@('エラー率', $T.ErrRate, 'pct', ('基準 ≦ ' + $Rep.Opt.ErrLimit + '%'), ($errFlag -or $T.Err -gt 0), ''))
-        $tiles.Add(@('スループット（平均）', $T.Tps, 'd2', '件/秒', $false, ''))
+        $tpsDisp = if ($null -eq $T.Tps) { '-' } else { $T.Tps }
+        $tiles.Add(@('スループット（平均）', $tpsDisp, 'd2', '件/秒', $false, ''))
         $tiles.Add(@('Apdex', $T.Apdex, 'd3', ((Get-ApdexRating $T.Apdex) + '（T=' + $D.ApdexT + ' ms）'), ($T.Apdex -lt 0.85), ''))
         $tiles.Add(@('平均応答時間', $T.Avg, (MsF $T.Avg), 'ms', $false, ''))
         $tiles.Add(@(($P.ToString() + '%tile 応答時間'), $T.Pct, (MsF $T.Pct), ('ms（基準 ≦ ' + (N0 $lim) + '）'), ($T.Pct -gt $lim), '判定のパーセンタイル応答時間'))
@@ -3900,22 +4006,24 @@ function Build-ApiSheet($book, $Rep) {
         $lat = $s.AvgLat; $con = $s.AvgCon
         if (-not $D.Has.Latency) { $lat = '-' }
         if (-not $D.Has.Connect) { $con = '-' }
-        $tx = $s.TxKBs
+        $tx = $s.TxKBs; $rx = $s.RxKBs; $ab = $s.AvgBytes
         if (-not $D.Has.Sent) { $tx = '-' }
+        if (-not $D.Has.Bytes) { $rx = '-'; $ab = '-' }
         $ap = $s.Apdex
         if ($null -ne $s.Apdex -and $s.Apdex -lt 0.85) { $ap = Cv $s.Apdex 'w' }
         $cm = $jg[1]
         if ($jg[0] -ne 'OK') { $cm = Cv $jg[1] 'w' }
-        $rows.Add(@($no, $s.Label, $s.Kind, $grp, $s.N, $err, $errR, $s.Avg, $s.Min, $med, $pv[0], $pv[1], $pv[2], $s.Max, $s.Std, $s.Tps, $s.RxKBs, $tx, $s.AvgBytes, $lat, $con, $ap, (JudgeCv $jg[0]), $cm))
+        $rows.Add(@($no, $s.Label, $s.Kind, $grp, $s.N, $err, $errR, $s.Avg, $s.Min, $med, $pv[0], $pv[1], $pv[2], $s.Max, $s.Std, $s.Tps, $rx, $tx, $ab, $lat, $con, $ap, (JudgeCv $jg[0]), $cm))
         $no++
     }
     $T = $A.Total
     if (-not $A.Empty) {
-        $lat = $T.AvgLat; $con = $T.AvgCon; $tx = $T.TxKBs
+        $lat = $T.AvgLat; $con = $T.AvgCon; $tx = $T.TxKBs; $rx = $T.RxKBs; $ab = $T.AvgBytes
         if (-not $D.Has.Latency) { $lat = '-' }
         if (-not $D.Has.Connect) { $con = '-' }
         if (-not $D.Has.Sent) { $tx = '-' }
-        $rows.Add(@{ Style = 'tot'; Values = @('', '全体（合計）', '', '', $T.N, $T.Err, $T.ErrRate, $T.Avg, $T.Min, $T.Med, $T.P90, $T.P95, $T.P99, $T.Max, $T.Std, $T.Tps, $T.RxKBs, $tx, $T.AvgBytes, $lat, $con, $T.Apdex, '', '') })
+        if (-not $D.Has.Bytes) { $rx = '-'; $ab = '-' }
+        $rows.Add(@{ Style = 'tot'; Values = @('', '全体（合計）', '', '', $T.N, $T.Err, $T.ErrRate, $T.Avg, $T.Min, $T.Med, $T.P90, $T.P95, $T.P99, $T.Max, $T.Std, $T.Tps, $rx, $tx, $ab, $lat, $con, $T.Apdex, '', '') })
     }
     $tb = Write-Table $sh $r 2 $cols $rows
     if ($A.Empty) { Add-Toc $sh 'リクエストの記録が無いため、集計値はありません' } else { Add-Toc $sh 'API ごとの件数・エラー率・応答時間（平均・パーセンタイル）・スループット・Apdex・判定' }
@@ -3934,16 +4042,21 @@ function Build-ApiSheet($book, $Rep) {
     if ($D.Has.Latency -and -not $A.Empty) {
         $r = H2 $sh $r '応答時間の内訳（平均）' $last
         Add-Toc $sh '応答時間の内訳（接続・処理待ち・受信）'
-        $r = Note $sh $r '応答時間（elapsed）= 接続（Connect）＋ サーバの処理待ち（Latency − Connect: 送信してから最初の 1 バイトを受け取るまで）＋ 受信（elapsed − Latency: 残りを受け取る時間）。待ちが大きい場合はサーバ側の処理、接続が大きい場合は接続の確立（KeepAlive・TLS）、受信が大きい場合は応答サイズ・帯域が主な要因です。' $last
+        $bdNote = '応答時間（elapsed）= 接続（Connect）＋ サーバの処理待ち（Latency − Connect: 送信してから最初の 1 バイトを受け取るまで）＋ 受信（elapsed − Latency: 残りを受け取る時間）。待ちが大きい場合はサーバ側の処理、接続が大きい場合は接続の確立（KeepAlive・TLS）、受信が大きい場合は応答サイズ・帯域が主な要因です。'
+        if (-not $D.Has.Connect) { $bdNote += '（この JTL に Connect 列は無いため、接続・新規接続は「-」とし、処理待ちには接続の確立を含みます。）' }
+        $r = Note $sh $r $bdNote $last
         $rows = New-Object System.Collections.Generic.List[object]
         $no = 1
         foreach ($s in $labels) {
             if ($s.N -le 0) { continue }
-            $con = [double]$s.AvgCon
-            $wait = [Math]::Max(0, [double]$s.AvgLat - $con)
+            $conNum = if ($D.Has.Connect) { [double]$s.AvgCon } else { 0.0 }
+            $wait = [Math]::Max(0, [double]$s.AvgLat - $conNum)
             $recv = [Math]::Max(0, [double]$s.Avg - [double]$s.AvgLat)
             $tot = [double]$s.Avg
-            $rows.Add(@($no, $s.Label, $con, $wait, $recv, $tot, (Div $con $tot), (Div $wait $tot), (Div $recv $tot), $s.CnRatio))
+            $conDisp = if ($D.Has.Connect) { $conNum } else { '-' }
+            $conPct = if ($D.Has.Connect) { Div $conNum $tot } else { '-' }
+            $cnRat = if ($D.Has.Connect) { $s.CnRatio } else { '-' }
+            $rows.Add(@($no, $s.Label, $conDisp, $wait, $recv, $tot, $conPct, (Div $wait $tot), (Div $recv $tot), $cnRat))
             $no++
         }
         $t2 = Write-Table $sh $r 2 @((Col 'No' 'int' 'c'), (Col 'API（ラベル）' '' '' 1 $true), (Col '接続(ms)' 'd1'), (Col '処理待ち(ms)' 'd1'), (Col '受信(ms)' 'd1'), (Col '平均応答時間(ms)' 'd1'),
@@ -3952,13 +4065,22 @@ function Build-ApiSheet($book, $Rep) {
             $n = [Math]::Min($rows.Count, 30)
             $cats = New-Object System.Collections.Generic.List[string]
             $v1 = New-Object System.Collections.Generic.List[object]; $v2 = New-Object System.Collections.Generic.List[object]; $v3 = New-Object System.Collections.Generic.List[object]
-            for ($k = 0; $k -lt $n; $k++) { $cats.Add([string]$rows[$k][1]); $v1.Add($rows[$k][2]); $v2.Add($rows[$k][3]); $v3.Add($rows[$k][4]) }
+            for ($k = 0; $k -lt $n; $k++) {
+                $cats.Add([string]$rows[$k][1])
+                if ($D.Has.Connect) { $v1.Add($rows[$k][2]) }
+                $v2.Add($rows[$k][3]); $v3.Add($rows[$k][4])
+            }
             $fr = $t2.FirstRow; $lr = $t2.FirstRow + $n - 1
             $h = [Math]::Max(14, $n + 6)
-            Add-Chart $sh 13 $t2.HeaderRow 25 ($t2.HeaderRow + $h) @{ Type = 'barStack'; Title = '応答時間の内訳（平均・ms）'; CatRef = (ARef $sh $fr 3 $lr 3); Cats = $cats.ToArray(); YFmt = '#,##0'
-                Series = @(@{ Name = '接続'; NameRef = (ARef $sh $t2.HeaderRow 4 $t2.HeaderRow 4); Ref = (ARef $sh $fr 4 $lr 4); Values = $v1.ToArray(); Color = $script:CAccent },
-                    @{ Name = '処理待ち'; NameRef = (ARef $sh $t2.HeaderRow 5 $t2.HeaderRow 5); Ref = (ARef $sh $fr 5 $lr 5); Values = $v2.ToArray(); Color = '7D8AA3' },
-                    @{ Name = '受信'; NameRef = (ARef $sh $t2.HeaderRow 6 $t2.HeaderRow 6); Ref = (ARef $sh $fr 6 $lr 6); Values = $v3.ToArray(); Color = 'BFBFBF' }) }
+            $bdSeries = if ($D.Has.Connect) {
+                @(@{ Name = '接続'; NameRef = (ARef $sh $t2.HeaderRow 4 $t2.HeaderRow 4); Ref = (ARef $sh $fr 4 $lr 4); Values = $v1.ToArray(); Color = $script:CAccent },
+                  @{ Name = '処理待ち'; NameRef = (ARef $sh $t2.HeaderRow 5 $t2.HeaderRow 5); Ref = (ARef $sh $fr 5 $lr 5); Values = $v2.ToArray(); Color = '7D8AA3' },
+                  @{ Name = '受信'; NameRef = (ARef $sh $t2.HeaderRow 6 $t2.HeaderRow 6); Ref = (ARef $sh $fr 6 $lr 6); Values = $v3.ToArray(); Color = 'BFBFBF' })
+            } else {
+                @(@{ Name = '処理待ち'; NameRef = (ARef $sh $t2.HeaderRow 5 $t2.HeaderRow 5); Ref = (ARef $sh $fr 5 $lr 5); Values = $v2.ToArray(); Color = '7D8AA3' },
+                  @{ Name = '受信'; NameRef = (ARef $sh $t2.HeaderRow 6 $t2.HeaderRow 6); Ref = (ARef $sh $fr 6 $lr 6); Values = $v3.ToArray(); Color = 'BFBFBF' })
+            }
+            Add-Chart $sh 13 $t2.HeaderRow 25 ($t2.HeaderRow + $h) @{ Type = 'barStack'; Title = '応答時間の内訳（平均・ms）'; CatRef = (ARef $sh $fr 3 $lr 3); Cats = $cats.ToArray(); YFmt = '#,##0'; Series = $bdSeries }
             $r = [Math]::Max($t2.NextRow, $t2.HeaderRow + $h + 2)
         } else { $r = $t2.NextRow }
     }
@@ -3966,6 +4088,9 @@ function Build-ApiSheet($book, $Rep) {
     if ($D.TgNames.Count -gt 0) {
         $r = H2 $sh $r 'スレッドグループ（JTL のスレッド名から集計）' $last
         Add-Toc $sh 'スレッドグループ別のスレッド数・件数'
+        if ($D.SourceCount -gt 1) {
+            $r = Note $sh $r 'マージ出力では、同じスレッドグループ名の「起動したスレッド数（ログ）」および「同時に動いた最大スレッド数」は送信元ごとの最大値を合算しています（送信元ごとに最大値の発生時刻が異なる場合があります）。' $last
+        }
         $rows = New-Object System.Collections.Generic.List[object]
         $plan = @{}
         if ($Rep.Log) { foreach ($tg in $Rep.Log.ThreadGroups) { $plan[$tg.Name] = $tg } }
@@ -3973,8 +4098,19 @@ function Build-ApiSheet($book, $Rep) {
             $nm = $D.TgNames[$k]
             $pl = '-'; $rp = '-'
             if ($plan.ContainsKey($nm)) { $pl = $plan[$nm].Threads; if ($null -ne $plan[$nm].Ramp) { $rp = $plan[$nm].Ramp } }
-            $mx = $D.TgMax[$k]
-            if (-not $D.Has.Threads) { $mx = '-' }
+            $mx = '-'
+            if ($D.Has.GrpThreads) {
+                if ($D.SourceCount -gt 1 -and $D.TgSrcMax.Count -gt 0) {
+                    $sumTg = 0
+                    foreach ($tgm in $D.TgSrcMax.Values) {
+                        $sv0 = $tgm[$k]
+                        if ($null -ne $sv0) { $sumTg += [int]$sv0 }
+                    }
+                    $mx = $sumTg
+                } else {
+                    $mx = $D.TgMax[$k]
+                }
+            }
             $rows.Add(@($nm, $pl, $rp, $mx, $D.TgN[$k]))
         }
         $t3 = Write-Table $sh $r 2 @((Col 'スレッドグループ' '' '' 2 $true), (Col '起動したスレッド数（ログ）' 'int'), (Col 'Ramp-Up(秒)' 'int'), (Col '同時に動いた最大スレッド数' 'int'), (Col '件数' 'int')) $rows
@@ -4003,6 +4139,9 @@ function Build-TimeSeries($book, $Rep) {
     $fourth = 'スレッド数'
     if (-not $D.Has.Threads) { $fourth = '受信量' }
     $desc = 'JTL を ' + $A.BucketSec + ' 秒ごとに集計した推移です（時刻は区間の開始。最初と最後の区間は、実行していた時間でスループットを計算）。グラフで、立ち上がり・定常・終了の様子や、応答時間の増加・エラーの集中・スループットの低下が起きた時刻を確認できます。'
+    if ($D.Has.Threads -and $D.SourceCount -gt 1) {
+        $desc += 'スレッド数は、送信元ごとの区間最大値の合計です。送信元ごとに最大値の発生時刻が異なる場合があります。'
+    }
     # perf 構成の「区間」列の表記（S1 EVAL など）の読み方を示す
     if ($hasPhase) {
         # 区間の種類は、この試験の区間時刻表にあるものだけを挙げる
@@ -4035,7 +4174,10 @@ function Build-TimeSeries($book, $Rep) {
     foreach ($o in $bl) {
         $dt = FromEpoch $o.Start
         $tm = $dt.ToString('HH:mm:ss', $script:Inv)
-        if ($isMulti) { $tm = $dt.ToString('MM/dd HH:mm', $script:Inv) }
+        if ($isMulti) {
+            $tmFmt = if ($A.BucketSec -lt 60) { 'MM/dd HH:mm:ss' } else { 'MM/dd HH:mm' }
+            $tm = $dt.ToString($tmFmt, $script:Inv)
+        }
         $cats.Add($tm)
         $vals = New-Object System.Collections.Generic.List[object]
         $vals.Add($tm); $vals.Add((Hms (($o.Start - $t0) / 1000.0)))
@@ -4166,23 +4308,27 @@ function Get-SpikeSummary($Rep) {
         $kv.Add(@('スパイク', ((N0 $nEv) + ' 回（合計 ' + (N0 $SP.SpikeSeconds) + ' 秒。遅延サンプルの ' + (Pc $SP.SpikeShare 1) + ' がスパイク中。スパイク中の遅延サンプルの平均 ' + (Ms $SP.SpikeSlowAvg) + '・最大 ' + (Ms $SP.SpikeMax) + '）'), ($nEv -ge 3)))
         $t0 = 'スパイクを ' + (N0 $nEv) + ' 回検出しました（合計 ' + (N0 $SP.SpikeSeconds) + ' 秒・遅延サンプルの ' + (Pc $SP.SpikeShare 1) + ' がスパイク中。スパイク中の遅延サンプルの平均 ' + (Ms $SP.SpikeSlowAvg) + '・最大 ' + (Ms $SP.SpikeMax) + '）。'
         if ($null -ne $SP.Period) { $t0 += 'スパイクの間隔は' + (Get-SpikePeriodText $SP) + 'の周期です（間隔 ' + (N0 ($nEv - 1)) + ' 回のうち ' + (N0 $SP.PeriodMatched) + ' 回が周期の 1～4 倍に一致）。' }
-        elseif ($nEv -ge 3) { $t0 += 'スパイクの間隔に明確な周期はありません（間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒）。' }
+        elseif ($nEv -ge 4) { $t0 += 'スパイクの間隔に明確な周期はありません（間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒）。' }
+        elseif ($nEv -eq 3) { $t0 += 'スパイクが 4 回未満のため周期は判断しません（間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒）。' }
         if ($nEv -ge 3 -and $SP.PhaseShare -ge 0.6) {
             $t0 += 'スパイクは毎分 ' + (Sec2 $SP.PhaseSec) + ' 秒前後に起きており（' + (N0 $nEv) + ' 回中 ' + (N0 $SP.PhaseCount) + ' 回）、時刻に同期した定期処理の可能性があります。同じ時刻（毎分 ' + (Sec2 $SP.PhaseSec) + ' 秒前後）に動くサーバ側の処理と突き合わせてください。'
         }
         $notes.Add($t0)
     }
+    if ($nEv -lt 4) {
+        $pMsg = '－（スパイクが 4 回未満のため判断しません'
+        if ($nEv -eq 3 -and $null -ne $SP.IntervalMedian) { $pMsg += '。間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒' }
+        $kv.Add(@('スパイクの周期', ($pMsg + '）'), $false))
+    } elseif ($null -ne $SP.Period) {
+        $kv.Add(@('スパイクの周期', ((Get-SpikePeriodText $SP) + '（間隔 ' + (N0 ($nEv - 1)) + ' 回のうち ' + (N0 $SP.PeriodMatched) + ' 回が周期の 1～4 倍に一致。間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒）'), $true))
+    } else {
+        $pv = '明確な周期はありません（間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒'
+        if ($null -ne $SP.PeriodShare) { $pv += '。最も当てはまる周期でも間隔の ' + (Pc $SP.PeriodShare 0) + ' の一致' }
+        $kv.Add(@('スパイクの周期', ($pv + '）'), $false))
+    }
     if ($nEv -lt 3) {
-        $kv.Add(@('スパイクの周期', '－（スパイクが 3 回未満のため判断しません）', $false))
         $kv.Add(@('スパイクの時刻（毎分の何秒目か）', '－（スパイクが 3 回未満のため判断しません）', $false))
     } else {
-        if ($null -ne $SP.Period) {
-            $kv.Add(@('スパイクの周期', ((Get-SpikePeriodText $SP) + '（間隔 ' + (N0 ($nEv - 1)) + ' 回のうち ' + (N0 $SP.PeriodMatched) + ' 回が周期の 1～4 倍に一致。間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒）'), $true))
-        } else {
-            $pv = '明確な周期はありません（間隔の中央値 ' + (N1 $SP.IntervalMedian) + ' 秒'
-            if ($null -ne $SP.PeriodShare) { $pv += '。最も当てはまる周期でも間隔の ' + (Pc $SP.PeriodShare 0) + ' の一致' }
-            $kv.Add(@('スパイクの周期', ($pv + '）'), $false))
-        }
         if ($SP.PhaseShare -ge 0.6) { $kv.Add(@('スパイクの時刻（毎分の何秒目か）', ('毎分 ' + (Sec2 $SP.PhaseSec) + ' 秒前後（±1 秒）に集中（' + (N0 $nEv) + ' 回中 ' + (N0 $SP.PhaseCount) + ' 回）'), $true)) }
         else { $kv.Add(@('スパイクの時刻（毎分の何秒目か）', ('特定の秒には集中していません（最も多い ' + (Sec2 $SP.PhaseSec) + ' 秒前後でも ' + (N0 $nEv) + ' 回中 ' + (N0 $SP.PhaseCount) + ' 回）'), $false)) }
     }
@@ -4764,7 +4910,10 @@ function Build-LogSheet($book, $Rep) {
     Add-Toc $sh 'jmeter.log の実行環境・ログレベル別の件数・WARN / ERROR の内容と影響'
     $r = H2 $sh $r '実行環境' $last
     $mem = ''
-    if ($log.MaxMem) { $mem = (N0 ($log.MaxMem / 1048576)) + ' MB' }
+    if ($log.MaxMem) {
+        $mem = (N0 ($log.MaxMem / 1048576)) + ' MB'
+        if ($Rep.MergedSources -and $Rep.MergedSources.Count -gt 1) { $mem += '（複数サーバ合算）' }
+    }
     $period = ''
     if ($log.First) { $period = $log.First.ToString('yyyy/MM/dd HH:mm:ss', $script:Inv) + ' ～ ' + $log.Last.ToString('yyyy/MM/dd HH:mm:ss', $script:Inv) }
     $st = ''
@@ -4851,15 +5000,25 @@ function Build-PerfJudge($book, $Rep) {
     $sh = New-Sheet $book '送信量判定'
     $last = 24
     $src = 'perf_summary_' + $Rep.RunId + '.csv'
-    if ($Rep.MergedSources -and $Rep.MergedSources.Count -gt 0 -and $Rep.HasSummary) { $src = '複数 ZIP の perf_summary を統合（小計を再計算）' }
-    elseif (-not $Rep.HasSummary) { $src = 'JTL と実行計画から再計算した参考値（perf_summary が無いため）' }
-    $r = Sheet-Header $sh '送信量の判定（評価区間・API 別）' $Rep.TitleLine ('評価区間（EVAL）ごとに、API 別・小計の送信量（件/秒）が目標の ±' + $Rep.Tol + '% 以内かを判定した結果です（出典: ' + $src + '）。目標(件/秒) = 送信量(件/時) ÷ 3600 × 負荷倍率、差(%) = (実績 − 目標) ÷ 目標 × 100。目標件数が 20 件未満の区間は統計的に少ないため「参考」です。応答時間は perf 構成の集計（1 ms 単位の度数分布）による値です。') $last
+    $rtSource = '応答時間は集計 CSV に記録された値です。'
+    $pctFormat = 'int'
+    if ($Rep.MergedSources -and $Rep.MergedSources.Count -gt 0 -and $Rep.HasSummary) {
+        $src = '複数 ZIP の perf_summary を統合（小計を再計算）'
+        $rtSource = '単一送信元の API 行は集計 CSV の値、複数送信元にまたがる API 行・小計・総合計行は統合 JTL から再計算した値を使用します（JTL に区間列がない場合、パーセンタイルは空欄）。'
+        $pctFormat = 'd1'
+    } elseif (-not $Rep.HasSummary) {
+        $src = 'JTL と実行計画から再計算した参考値（perf_summary が無いため）'
+        if (-not $Rep.Plan) { $src = 'JTL と区間時刻表から再計算した参考値（目標と判定には実行計画が必要です）' }
+        $rtSource = '応答時間は JTL の評価区間の全件から算出しています。'
+        $pctFormat = 'd1'
+    }
+    $r = Sheet-Header $sh '送信量の判定（評価区間・API 別）' $Rep.TitleLine ('評価区間（EVAL）ごとに、API 別・小計の送信量（件/秒）が目標の ±' + $Rep.Tol + '% 以内かを判定した結果です（出典: ' + $src + '）。目標(件/秒) = 送信量(件/時) ÷ 3600 × 負荷倍率、差(%) = (実績 − 目標) ÷ 目標 × 100。目標件数が 20 件未満の区間は統計的に少ないため「参考」です。' + $rtSource) $last
     SetWs $sh 2 @(7, 10.5, 6, 7, 34, 7, 9, 9, 8, 13, 9, 9, 7, 8, 8.5, 8.5, 8.5, 8.5, 8.5, 9, 8, 8, 9)
     $rows0 = $Rep.PerfRows
     if (-not $rows0 -or $rows0.Count -eq 0) { [void](Note $sh $r '送信量の判定に使うデータ（perf_summary・perf_windows）がありません。' $last); Add-Toc $sh '送信量の判定に使うデータが無いため、判定していません'; return }
     $cols = @((Col '種別' '' 'c'), (Col 'API / 集計' '' 'c' 1 $true), (Col '区分' '' 'c'), (Col 'グループ' '' 'c'), (Col '名称' '' '' 1 $true), (Col '負荷倍率' 'd2'), (Col '目標(件/秒)' 'd2'),
         (Col '実績(件/秒)' 'd2'), (Col '差(%)' 'sd2'), (Col '判定' '' 'c' 1 $true), (Col '目標件数' 'd1'), (Col '実績件数' 'int'), (Col 'エラー' 'int'), (Col 'エラー率' 'pct'), (Col '平均(ms)' 'd1'),
-        (Col '90%tile(ms)' 'int'), (Col '95%tile(ms)' 'int'), (Col '99%tile(ms)' 'int'), (Col '最大(ms)' 'int'), (Col '1分値 目標(件)' 'd1'), (Col '1分値 最小(件)' 'int'), (Col '1分値 最大(件)' 'int'),
+        (Col '90%tile(ms)' $pctFormat), (Col '95%tile(ms)' $pctFormat), (Col '99%tile(ms)' $pctFormat), (Col '最大(ms)' 'int'), (Col '1分値 目標(件)' 'd1'), (Col '1分値 最小(件)' 'int'), (Col '1分値 最大(件)' 'int'),
         (Col '1分値 最大乖離(%)' 'd1'))
     $stages = @($rows0 | Where-Object { $_.Phase -eq 'EVAL' } | ForEach-Object { $_.Stage } | Sort-Object -Unique)
     if ($stages.Count -gt 0) { Add-Toc $sh '評価区間ごとの API 別・小計の送信量の判定（目標・実績・差・判定）と応答時間' }
@@ -4867,7 +5026,10 @@ function Build-PerfJudge($book, $Rep) {
     foreach ($sg in $stages) {
         $ev = @($rows0 | Where-Object { $_.Phase -eq 'EVAL' -and $_.Stage -eq $sg })
         $w = $ev[0]
-        $r = H2 $sh $r ('ステージ ' + $sg + '（負荷倍率 ' + (N2 $w.Factor) + '）評価区間 ' + $w.WinStart + ' ～ ' + $w.WinEnd + '（' + (N0 $w.WinSec) + ' 秒）') $last '評価区間ごとの送信量（ステージ別の表）'
+        $facRow = @($ev | Where-Object { $_.RowType -eq 'API' -and $_.Cat -eq '計測' -and $null -ne $_.Factor })
+        if ($facRow.Count -eq 0) { $facRow = @($ev | Where-Object { $null -ne $_.Factor }) }
+        $hdrFac = if ($facRow.Count -gt 0) { $facRow[0].Factor } else { $w.Factor }
+        $r = H2 $sh $r ('ステージ ' + $sg + '（負荷倍率 ' + (N2 $hdrFac) + '）評価区間 ' + $w.WinStart + ' ～ ' + $w.WinEnd + '（' + (N0 $w.WinSec) + ' 秒）') $last '評価区間ごとの送信量（ステージ別の表）'
         $rows = New-Object System.Collections.Generic.List[object]
         foreach ($x in @($ev | Where-Object { $_.RowType -eq 'API' }) + @($ev | Where-Object { $_.RowType -ne 'API' })) {
             $isSub = ($x.RowType -ne 'API')
@@ -4903,7 +5065,7 @@ function Build-PerfJudge($book, $Rep) {
             $rows.Add(@($x.Stage, $ph, $x.WinStart, $x.WinEnd, $x.WinSec, $x.TargetTps, $x.ActualTps, $x.Dev, $x.Judge, $x.Err, $erp, $x.Avg, $x.P90))
         }
         $tb = Write-Table $sh $r 2 @((Col 'ステージ' 'int' 'c'), (Col '区間' '' 'c' 2 $true), (Col '開始' '' 'c' 2), (Col '終了' '' 'c' 2), (Col '秒' 'int'), (Col '目標(件/秒)' 'd2'), (Col '実績(件/秒)' 'd2'),
-            (Col '差(%)' 'sd2'), (Col '判定' '' 'c' 2 $true), (Col 'エラー' 'int'), (Col 'エラー率' 'pct'), (Col '平均(ms)' 'd1'), (Col '90%tile(ms)' 'int')) $rows
+            (Col '差(%)' 'sd2'), (Col '判定' '' 'c' 2 $true), (Col 'エラー' 'int'), (Col 'エラー率' 'pct'), (Col '平均(ms)' 'd1'), (Col '90%tile(ms)' $pctFormat)) $rows
         $r = $tb.NextRow
         [void](Note $sh ($r - 1) 'RAMP（立ち上がり）・TRANS（段階間の増加）は負荷を変えている途中、SETTLE（安定待ち）は定常の先頭のため、送信量の判定の対象外です。目標は区間の平均の負荷倍率による目安です。' $last)
     }
@@ -4936,12 +5098,21 @@ function Build-PerfStage($book, $Rep) {
         else {
             $ar = @($evalRows | Where-Object { $_.Stage -eq $s -and $_.RowType -eq 'API' })
             if ($ar.Count -gt 0) {
-                $tgt = 0.0; $act = 0.0; $hasAct = $false
-                foreach ($x in $ar) { if ($null -ne $x.TargetTps) { $tgt += $x.TargetTps }; if ($null -ne $x.ActualTps) { $act += $x.ActualTps; $hasAct = $true } }
+                $tgt = 0.0; $act = 0.0; $tgtCntSum = 0.0; $hasTgtCnt = $false; $hasAct = $false
+                foreach ($x in $ar) {
+                    if ($null -ne $x.TargetTps) { $tgt += $x.TargetTps }
+                    if ($null -ne $x.TargetCount) { $tgtCntSum += [double]$x.TargetCount; $hasTgtCnt = $true }
+                    if ($null -ne $x.ActualTps) { $act += $x.ActualTps; $hasAct = $true }
+                }
                 $mRow = @($ar | Where-Object { $_.Cat -ne '背景' })
                 $fac = if ($mRow.Count -gt 0) { $mRow[0].Factor } else { $ar[0].Factor }
                 if (-not $hasAct) { $act = $null }
-                elseif ($tgt -gt 0) { $dev = ($act - $tgt) / $tgt * 100; if ([Math]::Abs($dev) -le $Rep.Tol) { $jd = 'OK' } else { $jd = 'NG' } }
+                elseif ($tgt -gt 0) {
+                    $dev = ($act - $tgt) / $tgt * 100
+                    if ($hasTgtCnt -and $tgtCntSum -lt 20) { $jd = '参考（目標件数20件未満）' }
+                    elseif ([Math]::Abs($dev) -le $Rep.Tol) { $jd = 'OK' }
+                    else { $jd = 'NG' }
+                }
             }
         }
         if ($null -eq $fac -and $Rep.Windows) { foreach ($w in $Rep.Windows) { if ($w.Stage -eq $s -and $w.Phase -eq 'EVAL') { $fac = $w.Fm0 } } }
@@ -4978,59 +5149,70 @@ function Build-PerfStage($book, $Rep) {
         $r += 18
     }
     # ---- API 別 × ステージ別
-    Add-Toc $sh 'API 別のステージ別の応答時間・スループット'
-    $labels = Sort-Labels $A
-    foreach ($kind in @('pct', 'tps')) {
-        if ($kind -eq 'pct') { $r = H2 $sh $r ('API 別の ' + $P + '%tile 応答時間（評価区間・ステージ別・ms）') $last 'API 別の判定のパーセンタイル応答時間（評価区間・ステージ別）' } else { $r = H2 $sh $r 'API 別のスループット（評価区間・ステージ別・実績 件/秒）' $last }
-        $cols = New-Object System.Collections.Generic.List[object]
-        $cols.Add((Col 'API（ラベル）' '' '' 3 $true))
-        foreach ($s in $stages) { $cols.Add((Col ('S' + $s) 'd1' '' 1 $false 'ステージごとの列')) }
-        if ($kind -eq 'pct') { $cols.Add((Col '変化率（値のある最後÷最初）' 'x2')) } else { $cols.Add((Col '目標に対する割合（最後）' 'pct1')) }
-        $rows = New-Object System.Collections.Generic.List[object]
-        foreach ($sx in $labels) {
-            $vals = New-Object System.Collections.Generic.List[object]
-            $vals.Add($sx.Label)
-            $firstV = $null; $lastV = $null; $finalV = $null; $nV = 0
-            $lastS = $stages[$stages.Count - 1]
-            foreach ($s in $stages) {
-                $x = $st.Label[$s * $st.L + $sx.Ix]
-                $v = $null
-                if ($x) {
-                    if ($kind -eq 'pct') { $v = $x.Pct } else {
-                        $win = $null
-                        if ($Rep.Windows) { foreach ($w in $Rep.Windows) { if ($w.Stage -eq $s -and $w.Phase -eq 'EVAL') { $win = $w.Sec } } }
-                        if (-not $win) {
-                            $prS = @($evalRows | Where-Object { $_.Stage -eq $s -and $_.RowType -eq 'API' -and $_.Label -eq $sx.Label -and $null -ne $_.WinSec -and $_.WinSec -gt 0 })
-                            if ($prS.Count -gt 0) { $win = $prS[0].WinSec }
-                        }
-                        if ($win -and $win -gt 0) { $v = $x.N / [double]$win }
-                    }
-                }
-                if ($null -eq $firstV) { $firstV = $v }
-                if ($null -ne $v) { $lastV = $v; $nV++ }
-                if ($s -eq $lastS) { $finalV = $v }
-                $vals.Add($v)
+    if ($stages.Count -ge 1) {
+        Add-Toc $sh 'API 別のステージ別の応答時間・スループット'
+        $labels = Sort-Labels $A
+        $evalApiMap = @{}
+        foreach ($er0 in $evalRows) {
+            if ($er0.RowType -eq 'API') {
+                $ek = [string]$er0.Stage + '|' + [string]$er0.Label
+                if (-not $evalApiMap.ContainsKey($ek)) { $evalApiMap[$ek] = $er0 }
             }
-            if ($kind -eq 'pct') {
-                # 変化率は、値のあるステージが 2 つ以上ある場合だけ（1 つだけでは比べられない）
-                $ch = $null
-                if ($nV -ge 2 -and $null -ne $firstV -and $firstV -gt 0 -and $null -ne $lastV) { $ch = $lastV / $firstV }
-                if ($null -ne $ch -and $ch -ge 1.5) { $ch = Cv $ch 'w' }
-                $vals.Add($ch)
-            } else {
-                $ratio = $null
-                $pr = @($evalRows | Where-Object { $_.Stage -eq $lastS -and $_.RowType -eq 'API' -and $_.Label -eq $sx.Label })
-                if ($pr.Count -gt 0 -and $null -ne $pr[0].TargetTps -and $pr[0].TargetTps -gt 0) {
-                    $useV = if ($null -ne $finalV) { $finalV } elseif ($null -ne $pr[0].ActualTps) { [double]$pr[0].ActualTps } else { $null }
-                    if ($null -ne $useV) { $ratio = $useV / $pr[0].TargetTps }
-                }
-                if ($null -ne $ratio -and [Math]::Abs($ratio - 1) * 100 -gt $Rep.Tol -and $pr[0].Judge -eq 'NG') { $ratio = Cv $ratio 'wb' }
-                $vals.Add($ratio)
-            }
-            $rows.Add($vals.ToArray())
         }
-        $tb = Write-Table $sh $r 2 $cols $rows
-        $r = $tb.NextRow
+        $evalWinSec = @{}
+        if ($Rep.Windows) { foreach ($w in $Rep.Windows) { if ($w.Phase -eq 'EVAL') { $evalWinSec[[int]$w.Stage] = $w.Sec } } }
+        foreach ($kind in @('pct', 'tps')) {
+            if ($kind -eq 'pct') { $r = H2 $sh $r ('API 別の ' + $P + '%tile 応答時間（評価区間・ステージ別・ms）') $last 'API 別の判定のパーセンタイル応答時間（評価区間・ステージ別）' } else { $r = H2 $sh $r 'API 別のスループット（評価区間・ステージ別・実績 件/秒）' $last }
+            $cols = New-Object System.Collections.Generic.List[object]
+            $cols.Add((Col 'API（ラベル）' '' '' 3 $true))
+            $colFmt = if ($kind -eq 'pct') { 'd1' } else { 'd2' }
+            foreach ($s in $stages) { $cols.Add((Col ('S' + $s) $colFmt '' 1 $false 'ステージごとの列')) }
+            if ($kind -eq 'pct') { $cols.Add((Col '変化率（値のある最後÷最初）' 'x2')) } else { $cols.Add((Col '目標に対する割合（最後）' 'pct1')) }
+            $rows = New-Object System.Collections.Generic.List[object]
+            $lastS = $stages[$stages.Count - 1]
+            foreach ($sx in $labels) {
+                $vals = New-Object System.Collections.Generic.List[object]
+                $vals.Add($sx.Label)
+                $firstV = $null; $lastV = $null; $finalV = $null; $nV = 0
+                foreach ($s in $stages) {
+                    $x = $st.Label[$s * $st.L + $sx.Ix]
+                    $v = $null
+                    if ($x) {
+                        if ($kind -eq 'pct') { $v = $x.Pct } else {
+                            $win = $evalWinSec[$s]
+                            if (-not $win) {
+                                $prS = $evalApiMap[([string]$s + '|' + $sx.Label)]
+                                if ($prS -and $null -ne $prS.WinSec -and $prS.WinSec -gt 0) { $win = $prS.WinSec }
+                            }
+                            if ($win -and $win -gt 0) { $v = $x.N / [double]$win }
+                        }
+                    }
+                    if ($null -eq $firstV) { $firstV = $v }
+                    if ($null -ne $v) { $lastV = $v; $nV++ }
+                    if ($s -eq $lastS) { $finalV = $v }
+                    $vals.Add($v)
+                }
+                if ($kind -eq 'pct') {
+                    # 変化率は、値のあるステージが 2 つ以上ある場合だけ（1 つだけでは比べられない）
+                    $ch = $null
+                    if ($nV -ge 2 -and $null -ne $firstV -and $firstV -gt 0 -and $null -ne $lastV) { $ch = $lastV / $firstV }
+                    if ($null -ne $ch -and $ch -ge 1.5) { $ch = Cv $ch 'w' }
+                    $vals.Add($ch)
+                } else {
+                    $ratio = $null
+                    $pr0 = $evalApiMap[([string]$lastS + '|' + $sx.Label)]
+                    if ($pr0 -and $null -ne $pr0.TargetTps -and $pr0.TargetTps -gt 0) {
+                        $useV = if ($null -ne $finalV) { $finalV } elseif ($null -ne $pr0.ActualTps) { [double]$pr0.ActualTps } else { $null }
+                        if ($null -ne $useV) { $ratio = $useV / $pr0.TargetTps }
+                    }
+                    if ($null -ne $ratio -and [Math]::Abs($ratio - 1) * 100 -gt $Rep.Tol -and $pr0.Judge -eq 'NG') { $ratio = Cv $ratio 'wb' }
+                    $vals.Add($ratio)
+                }
+                $rows.Add($vals.ToArray())
+            }
+            $tb = Write-Table $sh $r 2 $cols $rows
+            $r = $tb.NextRow
+        }
     }
     # ---- 区間別（JTL）
     $r = H2 $sh $r '区間別の結果（JTL の STAGE_NO・PHASE 列から集計）' $last
@@ -5489,27 +5671,35 @@ function Complete-ReportBook($ctx) {
         $big = @($A.Labels | Where-Object { $_.N -gt 20000 }).Count
         if ($big -gt 0) { $checks.Add(@{ Item = 'HTML レポートのパーセンタイル'; A = '全件で算出'; B = '直近 20,000 件'; Result = '参考'; Note = ('件数が 20,000 件を超える API（' + $big + ' 件）は、HTML レポートのパーセンタイルが直近 20,000 件だけで計算されるため、本レポートの値と異なります。'); Other = 'HTML レポート' }) }
     }
-    if ($apiLog -and $D.Source -ne 'api_result.log' -and $D.Source -notlike '*api_result.log*' -and -not $A.Empty) {
+    if ($apiLog -and -not $D.UsedApiLog -and -not $A.Empty) {
         $res = '一致'
         if ($apiLog.Total -ne $A.Total.N -or $apiLog.Ng -ne $A.Total.Err) { $res = '差あり' }
         $checks.Add(@{ Item = 'JTL と結果ログ（api_result.log）の件数・失敗件数'; A = ((N0 $A.Total.N) + ' / ' + (N0 $A.Total.Err)); B = ((N0 $apiLog.Total) + ' / ' + (N0 $apiLog.Ng)); Result = $res; Note = '結果ログ出力（JSR223 Listener）が記録した件数。'; Other = '結果ログ' })
     }
     if ($summary -and $A.Stage) {
-        $jtlEval = 0L
-        foreach ($k in $A.Stage.Phase.Keys) { if (($k % 8) -eq 3) { $jtlEval += $A.Stage.Phase[$k].N } }
-        $sumEval = 0.0
-        foreach ($pr in $summary) { if ($pr.Phase -eq 'EVAL' -and $pr.ApiId -eq 'TOTAL' -and $null -ne $pr.ActualCount) { $sumEval += $pr.ActualCount } }
-        $res = '一致'
-        if ([long]$sumEval -ne $jtlEval) { $res = '差あり' }
-        $checks.Add(@{ Item = 'JTL と集計 CSV（perf_summary）の評価区間の件数'; A = (N0 $jtlEval); B = (N0 $sumEval); Result = $res; Note = 'perf 構成のリスナーが数えた評価区間（EVAL）の件数（総合計）。'; Other = '集計 CSV' })
+        $evalRows = @($summary | Where-Object { $_.Phase -eq 'EVAL' })
+        $totals = @($evalRows | Where-Object { $_.ApiId -eq 'TOTAL' -and $null -ne $_.ActualCount })
+        $stages = @($evalRows | ForEach-Object { $_.Stage } | Sort-Object -Unique)
+        $totalStages = @($totals | ForEach-Object { $_.Stage } | Sort-Object -Unique)
+        # 総合計行の欠損や重複がある場合、欠損分を 0 件と見なすと誤った照合結果になる。
+        if ($stages.Count -gt 0 -and $totals.Count -eq $stages.Count -and $totalStages.Count -eq $stages.Count) {
+            $jtlEval = 0L
+            foreach ($k in $A.Stage.Phase.Keys) { if (($k % 8) -eq 3) { $jtlEval += $A.Stage.Phase[$k].N } }
+            $sumEval = 0.0
+            foreach ($pr in $totals) { $sumEval += $pr.ActualCount }
+            $res = '一致'
+            if ([long]$sumEval -ne $jtlEval) { $res = '差あり' }
+            $checks.Add(@{ Item = 'JTL と集計 CSV（perf_summary）の評価区間の件数'; A = (N0 $jtlEval); B = (N0 $sumEval); Result = $res; Note = 'perf 構成のリスナーが数えた評価区間（EVAL）の件数（総合計）。'; Other = '集計 CSV' })
+        }
     }
-    if (-not $hasMerged -and $inp.JtlAll -and $inp.Jtl -and $inp.JtlAll -ne $inp.Jtl -and ((Test-XmlFile $inp.Jtl) -eq (Test-XmlFile $inp.JtlAll))) {
+    if (-not $hasMerged -and $inp.JtlAll -and [System.IO.Path]::GetFileName([string]$inp.Jtl) -eq 'result.jtl' -and
+        ((Test-XmlFile $inp.Jtl) -eq (Test-XmlFile $inp.JtlAll))) {
         # 同じ形式（CSV 同士など）の場合だけ比べる（-l を XML にした場合は result_all.jtl だけ CSV になる）
         $s1 = (Get-Item -LiteralPath $inp.Jtl).Length
         $s2 = (Get-Item -LiteralPath $inp.JtlAll).Length
         $res = '一致'
         if ($s1 -ne $s2) { $res = '差あり' }
-        $checks.Add(@{ Item = 'result.jtl と result_all.jtl の大きさ（バイト）'; A = (N0 $s1); B = (N0 $s2); Result = $res; Note = '同じ内容（行の順番だけ異なる）のため、result_all.jtl は集計に使用していません。'; Other = 'result_all.jtl' })
+        $checks.Add(@{ Item = 'result.jtl と result_all.jtl の大きさ（バイト）'; A = (N0 $s1); B = (N0 $s2); Result = $res; Note = '比較対象はファイルサイズです。集計の重複を避けるため result_all.jtl は使用していません。'; Other = 'result_all.jtl' })
     }
     # ---- 問題点・総合判定
     $fctx = @{ Opt = $opt; IsPerf = $isPerf; PerfRows = $perfRows; HasSummary = [bool]$summary; RunId = $inp.RunId; Tol = $tol; Plan = $plan; Log = $log; Checks = $checks; Windows = $windows }
@@ -5530,7 +5720,12 @@ function Complete-ReportBook($ctx) {
     $struct = 'standard 構成（API テスト）'
     if ($isPerf) { $struct = 'perf 構成（性能・キャパシティ試験）' }
     $period = ''
-    if (-not $A.Empty) { $period = (DtText $A.Total.First) + ' ～ ' + (FromEpoch $A.Total.LastEnd).ToString('HH:mm:ss', $script:Inv) }
+    if (-not $A.Empty) {
+        $startDate = FromEpoch $A.Total.First
+        $endDate = FromEpoch $A.Total.LastEnd
+        $endFormat = if ($startDate.Date -eq $endDate.Date) { 'HH:mm:ss' } else { 'yyyy/MM/dd HH:mm:ss' }
+        $period = (DtText $A.Total.First) + ' ～ ' + $endDate.ToString($endFormat, $script:Inv)
+    }
     $now = (Get-Date).ToString('yyyy/MM/dd HH:mm', $script:Inv)
     $titleLine = 'テストプラン: ' + $planName + ' ／ ' + $struct + ' ／ RUN ID: ' + $inp.RunId
     if ($period) { $titleLine += ' ／ 実行: ' + $period }
@@ -5557,11 +5752,17 @@ function Complete-ReportBook($ctx) {
     $ov.Add(@('RUN ID', $inp.RunId)); $ov.Add(@('負荷の条件', $load))
     if (-not $A.Empty) {
         $ov.Add(@('開始日時', (DtText $A.Total.First))); $ov.Add(@('終了日時', (DtText $A.Total.LastEnd)))
-        $ov.Add(@('実行時間', ((DurJa $A.Total.DurSec) + '（' + (Hms $A.Total.DurSec) + '）'))); $ov.Add(@('同時に動いた最大スレッド数', (N0 $A.MaxThreads)))
+        $ov.Add(@('実行時間', ((DurJa $A.Total.DurSec) + '（' + (Hms $A.Total.DurSec) + '）')))
+        $threadsText = '-'
+        if ($D.Has.Threads) {
+            $threadsText = N0 $A.MaxThreads
+            if ($hasMerged) { $threadsText += '（送信元別の区間最大を合算）' }
+        }
+        $ov.Add(@('同時に動いた最大スレッド数', $threadsText))
         $ov.Add(@('総リクエスト数', ((N0 $A.Total.N) + ' 件'))); $ov.Add(@('API 数（ラベル数）', ([string]$A.L)))
     }
     if ($log) { $ov.Add(@('JMeter / Java', ($log.Version + ' / ' + $log.Java))); $ov.Add(@('実行したホスト', ($log.Host + '（' + $log.Os + '）'))) }
-    $ov.Add(@('接続先', $target)); $ov.Add(@('集計した JTL', ($D.Source + '（' + $D.Format + '）')))
+    $ov.Add(@('接続先', $target)); $ov.Add(@('集計データ', ($D.Source + '（' + $D.Format + '）')))
     if ($hasMerged) {
         $zipNames = @($mergedSources | ForEach-Object { $_.FileName })
         $zipDisp = [string]$mergedSources.Count + ' 件（' + (($zipNames | Select-Object -First 5) -join ', ')
@@ -5716,6 +5917,9 @@ function Expand-ResultZipSafe([string]$zipPath, [string]$destDir) {
             if ($normRel.EndsWith('\')) { continue }
             $cleanRel = $normRel.TrimStart('\')
             if (-not $cleanRel) { continue }
+            if ($cleanRel.IndexOf(':') -ge 0) {
+                throw (New-ToolError ('ZIP 内に不正なパス（ドライブ文字・代替ストリーム）が含まれています: ' + $rawName + ' (' + [System.IO.Path]::GetFileName($fullZip) + ')'))
+            }
             $target = [System.IO.Path]::GetFullPath((Join-Path $destDir $cleanRel))
             if (-not $target.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {
                 throw (New-ToolError ('ZIP 内に不正なパス（ディレクトリトラバーサル）が含まれています: ' + $rawName + ' (' + [System.IO.Path]::GetFileName($fullZip) + ')'))
@@ -5744,10 +5948,7 @@ function Expand-ResultZipSafe([string]$zipPath, [string]$destDir) {
         $cur = $queue.Dequeue()
         $d = [string]$cur[0]; $depth = [int]$cur[1]
         $files = @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)
-        $hasData = @($files | Where-Object {
-            $_.Extension -ieq '.jtl' -or $_.Name -ieq 'api_result.log' -or
-            ($_.Extension -ieq '.csv' -and $_.Name -notlike 'perf_*' -and (Test-JtlHeader $_.FullName))
-        }).Count -gt 0
+        $hasData = $files | Where-Object { Test-ResultSampleFile $_ } | Select-Object -First 1
         if ($hasData) { return $d }
         if ($depth -ge 8) { continue }
         $subs = @(Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
@@ -5826,14 +6027,11 @@ function Inspect-ResultZip([string]$zipPath) {
             }
             $jtlE = $null; $apiLogE = $null; $logE = $null; $errXmlE = $null; $statsE = $null
             $sumE = $null; $minE = $null; $winE = $null; $planE = $null; $cmdsE = $null
+            $byLeaf = @{}
             foreach ($it in $entries) {
                 $lf = $it.Leaf
-                if ($lf -like 'perf_summary_*.csv' -and -not $sumE) { $sumE = $it }
-                elseif ($lf -like 'perf_minutely_*.csv' -and -not $minE) { $minE = $it }
-                elseif ($lf -like 'perf_windows_*.csv' -and -not $winE) { $winE = $it }
-                elseif ($lf -like 'perf_plan_*.txt' -and -not $planE) { $planE = $it }
-                elseif ($lf -like 'perf_report_cmds_*.txt' -and -not $cmdsE) { $cmdsE = $it }
-                elseif ($lf -ieq 'api_result.log' -and -not $apiLogE) { $apiLogE = $it }
+                if (-not $byLeaf.ContainsKey($lf)) { $byLeaf[$lf] = $it }
+                if ($lf -ieq 'api_result.log' -and -not $apiLogE) { $apiLogE = $it }
                 elseif ($lf -ieq 'error_detail.xml' -and -not $errXmlE) { $errXmlE = $it }
                 elseif ($lf -ieq 'statistics.json') {
                     $parentNm = [System.IO.Path]::GetFileName($it.Dir)
@@ -5841,19 +6039,22 @@ function Inspect-ResultZip([string]$zipPath) {
                     elseif (-not $statsE -and $parentNm -notlike 'report_S*') { $statsE = $it }
                 }
             }
-            # RUN ID の推定
-            $runId = ''
-            if ($sumE) { $runId = [System.IO.Path]::GetFileNameWithoutExtension($sumE.Leaf).Substring(13) }
-            elseif ($planE) { $runId = [System.IO.Path]::GetFileNameWithoutExtension($planE.Leaf).Substring(10) }
-            elseif ($winE) { $runId = [System.IO.Path]::GetFileNameWithoutExtension($winE.Leaf).Substring(13) }
-            # JTL 選択
+            # JTL 選択（Select-ResultFiles と同じ優先順位）
             $jtls = @($entries | Where-Object { [System.IO.Path]::GetExtension($_.Leaf) -ieq '.jtl' })
             if ($jtls.Count -gt 0) {
-                $m = @($jtls | Where-Object { $_.Leaf -ieq 'result.jtl' })
-                if ($m.Count -eq 0 -and $runId) { $m = @($jtls | Where-Object { $_.Leaf -ieq ('result_' + $runId + '.jtl') }) }
-                if ($m.Count -eq 0) { $m = @($jtls | Where-Object { $_.Leaf -ine 'result_all.jtl' }) }
-                if ($m.Count -eq 0) { $m = $jtls }
-                $jtlE = $m[0]
+                $jtlE = $byLeaf['result.jtl']
+                if (-not $jtlE) {
+                    foreach ($it in $entries) {
+                        if ($it.Leaf -match '^perf_summary_(.+)\.csv$') {
+                            $jtlE = $byLeaf[('result_' + $Matches[1] + '.jtl')]
+                            if ($jtlE) { break }
+                        }
+                    }
+                }
+                if (-not $jtlE) {
+                    $m = @($jtls | Where-Object { $_.Leaf -ine 'result_all.jtl' })
+                    $jtlE = if ($m.Count -gt 0) { $m[0] } else { $jtls[0] }
+                }
             }
             if (-not $jtlE) {
                 $csvJ = @($entries | Where-Object { [System.IO.Path]::GetExtension($_.Leaf) -ieq '.csv' -and $_.Leaf -notlike 'perf_*' })
@@ -5866,19 +6067,45 @@ function Inspect-ResultZip([string]$zipPath) {
                 $baseObj.Error = 'JTL または api_result.log が含まれていません'
                 return $baseObj
             }
-            if (-not $runId -and $jtlE) {
+            # RUN ID と付随 perf ファイルの対応付け（別 RUN_ID の混在を防ぐ）
+            $runId = ''
+            $ambigZip = $false
+            if ($jtlE) {
                 $st0 = [System.IO.Path]::GetFileNameWithoutExtension($jtlE.Leaf)
-                if ($st0.StartsWith('result_') -and $st0 -ne 'result_all') { $runId = $st0.Substring(7) }
-                elseif ($jtlE.Dir) { $runId = [System.IO.Path]::GetFileName($jtlE.Dir) }
+                if ($st0 -ine 'result_all' -and $st0 -match '^result_(.+)$') {
+                    $runId = $Matches[1]
+                } else {
+                    $namedJ = @($jtls | Where-Object { $_.Leaf -match '^result_(?!all\.jtl$).+\.jtl$' })
+                    if ($namedJ.Count -gt 0) {
+                        $ambigZip = $true
+                    } else {
+                        $ids = @{}
+                        foreach ($it in $entries) {
+                            if ($it.Leaf -match '^perf_(?:summary|minutely|windows)_(.+)\.csv$' -or $it.Leaf -match '^perf_(?:plan|report_cmds)_(.+)\.txt$') { $ids[$Matches[1]] = $true }
+                        }
+                        if ($ids.Count -eq 1) { $runId = @($ids.Keys)[0] }
+                        elseif ($ids.Count -gt 1) { $ambigZip = $true }
+                    }
+                }
             }
-            if (-not $runId) { $runId = [System.IO.Path]::GetFileNameWithoutExtension($fullZip) }
+            $matchedRid = $runId
+            if ($matchedRid) {
+                $sumE = $byLeaf[('perf_summary_' + $matchedRid + '.csv')]
+                $minE = $byLeaf[('perf_minutely_' + $matchedRid + '.csv')]
+                $winE = $byLeaf[('perf_windows_' + $matchedRid + '.csv')]
+                $planE = $byLeaf[('perf_plan_' + $matchedRid + '.txt')]
+                $cmdsE = $byLeaf[('perf_report_cmds_' + $matchedRid + '.txt')]
+            } else {
+                if ($jtlE -and $jtlE.Dir) { $runId = [System.IO.Path]::GetFileName($jtlE.Dir) }
+                if (-not $runId) { $runId = [System.IO.Path]::GetFileNameWithoutExtension($fullZip) }
+            }
             $baseObj.RunId = $runId
             # jmeter*.log
-            $logs = @($entries | Where-Object { $_.Leaf -like 'jmeter*.log' })
-            if ($logs.Count -gt 0) {
-                $ml = @($logs | Where-Object { $_.Leaf -ieq ('jmeter_' + $runId + '.log') })
-                if ($ml.Count -eq 0) { $ml = @($logs | Where-Object { $_.Leaf -ieq 'jmeter.log' }) }
-                $logE = if ($ml.Count -gt 0) { $ml[0] } else { $logs[0] }
+            $logE = $byLeaf[('jmeter_' + $runId + '.log')]
+            if (-not $logE) { $logE = $byLeaf['jmeter.log'] }
+            if (-not $logE -and -not $matchedRid -and -not $ambigZip) {
+                $logs = @($entries | Where-Object { $_.Leaf -like 'jmeter*.log' })
+                if ($logs.Count -gt 0) { $logE = $logs[0] }
             }
             # メタデータ読み取り
             $hasPerfJtl = $false
@@ -6422,54 +6649,215 @@ function Merge-PerfSummaries($summaryLists, $D, $mergedWindows, $mergedMinutely,
         }
     }
     if ($apiRowsRaw.Count -eq 0) { return $null }
-    # JTL サンプルを (Stage, Phase, GroupKey) 別に 1 パスで集約して正確なパーセンタイル・応答時間を算出する
-    $validSp = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-    foreach ($r in $apiRowsRaw) { [void]$validSp.Add(([string]$r.Stage + '|' + [string]$r.Phase)) }
-    $jtlAgg = @{}
-    $addAgg = {
-        param([string]$k, [int]$el, [int]$lt, [int]$cn, [bool]$ok)
-        $g = $jtlAgg[$k]
-        if ($null -eq $g) {
-            $g = @{ Els = (New-Object 'System.Collections.Generic.List[int]'); N = 0L; Err = 0L; SumEl = 0.0; SumLat = 0.0; SumCon = 0.0; Min = [int]::MaxValue; Max = 0 }
-            $jtlAgg[$k] = $g
-        }
-        $g.Els.Add($el); $g.N++; if (-not $ok) { $g.Err++ }
-        $g.SumEl += $el; $g.SumLat += $lt; $g.SumCon += $cn
-        if ($el -lt $g.Min) { $g.Min = $el }
-        if ($el -gt $g.Max) { $g.Max = $el }
-    }
+    # JTL サンプルを整数キー配列 + Array.Sort で高速に集約し、正確なパーセンタイル・応答時間を算出する
+    # （1 件ごとのスクリプトブロック呼び出し・文字列結合・List.Add を避ける）
+    $jtlStats = @{}
     if ($D -and $D.Has.Perf -and $D.N -gt 0) {
-        $n = [int]$D.N
-        for ($i = 0; $i -lt $n; $i++) {
-            $st = $D.St[$i]; $phI = $D.Ph[$i]
-            if ($st -le 0 -or $phI -le 0 -or $phI -ge $script:PhaseNames.Length) { continue }
-            $phNm = $script:PhaseNames[$phI]
-            $sp = [string]$st + '|' + $phNm
-            if (-not $validSp.Contains($sp)) { continue }
-            $li = $D.Li[$i]; $el = $D.El[$i]; $lt = $D.Lt[$i]; $cn = $D.Cn[$i]; $ok = $D.Ok[$i]
-            $inf = $D.LInfo[$li]; $lb = $D.Labels[$li]
-            & $addAgg ($sp + '|API|' + $lb) $el $lt $cn $ok
-            & $addAgg ($sp + '|TOTAL') $el $lt $cn $ok
-            if ($inf.Cat -eq '計測') { & $addAgg ($sp + '|SUB_M') $el $lt $cn $ok }
-            elseif ($inf.Cat -eq '背景') {
-                & $addAgg ($sp + '|SUB_B') $el $lt $cn $ok
-                if ($inf.Cont) { & $addAgg ($sp + '|SUB_B_' + $inf.Cont) $el $lt $cn $ok }
+        $phIxMap = @{ 'RAMP' = 1; 'SETTLE' = 2; 'EVAL' = 3; 'TRANS' = 4; 'END' = 5; 'OTHER' = 6 }
+        $spKeyToIx = @{}
+        $spKeysList = New-Object System.Collections.Generic.List[string]
+        $spPairs = New-Object System.Collections.Generic.List[object]
+        $apiOcc = @{}
+        $maxValidSt = 0
+        foreach ($r in $apiRowsRaw) {
+            $stg0 = [int]$r.Stage; $ph0 = [string]$r.Phase
+            $sp = [string]$stg0 + '|' + $ph0
+            $phi = $phIxMap[$ph0]
+            if ($stg0 -ge 1 -and $stg0 -le 10000 -and $null -ne $phi) {
+                if (-not $spKeyToIx.ContainsKey($sp)) {
+                    $spKeyToIx[$sp] = $spKeysList.Count
+                    $spKeysList.Add($sp)
+                    $spPairs.Add(@($stg0, [int]$phi))
+                    if ($stg0 -gt $maxValidSt) { $maxValidSt = $stg0 }
+                }
             }
-            if ($inf.Cont) { & $addAgg ($sp + '|CONT_' + $inf.Cont) $el $lt $cn $ok }
+            $ak0 = $sp + '|' + [string]$r.Label
+            $prevOcc = $apiOcc[$ak0]
+            $apiOcc[$ak0] = if ($null -eq $prevOcc) { 1 } else { [int]$prevOcc + 1 }
+        }
+        $S = $spKeysList.Count
+        if ($S -gt 0) {
+            $spLut = New-Object int[] (($maxValidSt + 1) * 8)
+            for ($k = 0; $k -lt $spLut.Length; $k++) { $spLut[$k] = -1 }
+            for ($si = 0; $si -lt $S; $si++) {
+                $pr = $spPairs[$si]
+                $spLut[($pr[0] * 8 + $pr[1])] = $si
+            }
+            $L = $D.Labels.Count
+            $lbCat = New-Object int[] $L
+            $lbCont = New-Object int[] $L
+            $contMap = @{}
+            $contNames = New-Object System.Collections.Generic.List[string]
+            for ($li = 0; $li -lt $L; $li++) {
+                $inf = $D.LInfo[$li]
+                $ct = [string]$inf.Cat
+                $lbCat[$li] = if ($ct -eq '計測') { 0 } elseif ($ct -eq '背景') { 1 } else { -1 }
+                $cnm = [string]$inf.Cont
+                if ($cnm -and $cnm -ne '-') {
+                    $ci0 = $contMap[$cnm]
+                    if ($null -eq $ci0) {
+                        $ci0 = $contNames.Count
+                        $contMap[$cnm] = $ci0
+                        $contNames.Add($cnm)
+                    }
+                    $lbCont[$li] = [int]$ci0
+                } else {
+                    $lbCont[$li] = -1
+                }
+            }
+            $C = $contNames.Count
+            # 複数送信元にまたがる API 行だけ API 単位の JTL 再計算を行う
+            $splitNames = New-Object System.Collections.Generic.List[string]
+            $splitLut = $null
+            foreach ($ak0 in $apiOcc.Keys) {
+                if ([int]$apiOcc[$ak0] -gt 1) {
+                    $p1 = $ak0.IndexOf('|'); $p2 = $ak0.IndexOf('|', $p1 + 1)
+                    $sp0 = $ak0.Substring(0, $p2); $lb0 = $ak0.Substring($p2 + 1)
+                    $si0 = $spKeyToIx[$sp0]
+                    $li0 = 0
+                    if ($null -ne $si0 -and $D.LabelIx.TryGetValue($lb0, [ref]$li0)) {
+                        if ($null -eq $splitLut) {
+                            $splitLut = New-Object int[] ($S * $L)
+                            for ($k = 0; $k -lt $splitLut.Length; $k++) { $splitLut[$k] = -1 }
+                        }
+                        $splitLut[([int]$si0 * $L + $li0)] = $splitNames.Count
+                        $splitNames.Add($sp0 + '|API|' + $lb0)
+                    }
+                }
+            }
+            $A_cnt = $splitNames.Count
+            $zTot = $S; $zCat = $S * 2; $zCont = $S * $C
+            $nTot = New-Object long[] $zTot; $sElT = New-Object double[] $zTot; $sLtT = New-Object double[] $zTot; $sCnT = New-Object double[] $zTot
+            $mnT = New-Object int[] $zTot; $mxT = New-Object int[] $zTot
+            for ($k = 0; $k -lt $zTot; $k++) { $mnT[$k] = [int]::MaxValue }
+            $nCat = New-Object long[] $zCat; $sElC = New-Object double[] $zCat; $sLtC = New-Object double[] $zCat; $sCnC = New-Object double[] $zCat
+            $mnC = New-Object int[] $zCat; $mxC = New-Object int[] $zCat
+            for ($k = 0; $k -lt $zCat; $k++) { $mnC[$k] = [int]::MaxValue }
+            $nSB = $null; $sElSB = $null; $sLtSB = $null; $sCnSB = $null; $mnSB = $null; $mxSB = $null
+            $nCG = $null; $sElCG = $null; $sLtCG = $null; $sCnCG = $null; $mnCG = $null; $mxCG = $null
+            if ($C -gt 0) {
+                $nSB = New-Object long[] $zCont; $sElSB = New-Object double[] $zCont; $sLtSB = New-Object double[] $zCont; $sCnSB = New-Object double[] $zCont
+                $mnSB = New-Object int[] $zCont; $mxSB = New-Object int[] $zCont
+                $nCG = New-Object long[] $zCont; $sElCG = New-Object double[] $zCont; $sLtCG = New-Object double[] $zCont; $sCnCG = New-Object double[] $zCont
+                $mnCG = New-Object int[] $zCont; $mxCG = New-Object int[] $zCont
+                for ($k = 0; $k -lt $zCont; $k++) { $mnSB[$k] = [int]::MaxValue; $mnCG[$k] = [int]::MaxValue }
+            }
+            $nSp = $null; $sElS = $null; $sLtS = $null; $sCnS = $null; $mnS = $null; $mxS = $null
+            if ($A_cnt -gt 0) {
+                $nSp = New-Object long[] $A_cnt; $sElS = New-Object double[] $A_cnt; $sLtS = New-Object double[] $A_cnt; $sCnS = New-Object double[] $A_cnt
+                $mnS = New-Object int[] $A_cnt; $mxS = New-Object int[] $A_cnt
+                for ($k = 0; $k -lt $A_cnt; $k++) { $mnS[$k] = [int]::MaxValue }
+            }
+            $n = [int]$D.N
+            $stA = $D.St.ToArray(); $phA = $D.Ph.ToArray(); $liA = $D.Li.ToArray()
+            $elA = $D.El.ToArray(); $ltA = $D.Lt.ToArray(); $cnA = $D.Cn.ToArray()
+            $kTot = New-Object int[] $n
+            $kCat = New-Object int[] $n
+            $kSB = if ($C -gt 0) { New-Object int[] $n } else { $null }
+            $kCG = if ($C -gt 0) { New-Object int[] $n } else { $null }
+            $kSp = if ($A_cnt -gt 0) { New-Object int[] $n } else { $null }
+            $elF = New-Object int[] $n
+            $m = 0
+            for ($i = 0; $i -lt $n; $i++) {
+                $sv = $stA[$i]; $pv = $phA[$i]
+                if ($sv -lt 1 -or $sv -gt $maxValidSt -or $pv -lt 1 -or $pv -ge 7) { continue }
+                $si = $spLut[($sv * 8 + $pv)]
+                if ($si -lt 0) { continue }
+                $li = $liA[$i]; $el = $elA[$i]; $lt = $ltA[$i]; $cn = $cnA[$i]
+                $elF[$m] = $el
+                $kTot[$m] = $si
+                $nTot[$si]++; $sElT[$si] += $el; $sLtT[$si] += $lt; $sCnT[$si] += $cn
+                if ($el -lt $mnT[$si]) { $mnT[$si] = $el }
+                if ($el -gt $mxT[$si]) { $mxT[$si] = $el }
+                $catI = $lbCat[$li]
+                if ($catI -ge 0) {
+                    $qi = $si * 2 + $catI
+                    $kCat[$m] = $qi
+                    $nCat[$qi]++; $sElC[$qi] += $el; $sLtC[$qi] += $lt; $sCnC[$qi] += $cn
+                    if ($el -lt $mnC[$qi]) { $mnC[$qi] = $el }
+                    if ($el -gt $mxC[$qi]) { $mxC[$qi] = $el }
+                } else { $kCat[$m] = -1 }
+                if ($C -gt 0) {
+                    $ci = $lbCont[$li]
+                    if ($ci -ge 0) {
+                        $gi = $si * $C + $ci
+                        $kCG[$m] = $gi
+                        $nCG[$gi]++; $sElCG[$gi] += $el; $sLtCG[$gi] += $lt; $sCnCG[$gi] += $cn
+                        if ($el -lt $mnCG[$gi]) { $mnCG[$gi] = $el }
+                        if ($el -gt $mxCG[$gi]) { $mxCG[$gi] = $el }
+                        if ($catI -eq 1) {
+                            $kSB[$m] = $gi
+                            $nSB[$gi]++; $sElSB[$gi] += $el; $sLtSB[$gi] += $lt; $sCnSB[$gi] += $cn
+                            if ($el -lt $mnSB[$gi]) { $mnSB[$gi] = $el }
+                            if ($el -gt $mxSB[$gi]) { $mxSB[$gi] = $el }
+                        } else { $kSB[$m] = -1 }
+                    } else { $kCG[$m] = -1; $kSB[$m] = -1 }
+                }
+                if ($A_cnt -gt 0) {
+                    $ai = $splitLut[($si * $L + $li)]
+                    $kSp[$m] = $ai
+                    if ($ai -ge 0) {
+                        $nSp[$ai]++; $sElS[$ai] += $el; $sLtS[$ai] += $lt; $sCnS[$ai] += $cn
+                        if ($el -lt $mnS[$ai]) { $mnS[$ai] = $el }
+                        if ($el -gt $mxS[$ai]) { $mxS[$ai] = $el }
+                    }
+                }
+                $m++
+            }
+            $stA = $null; $phA = $null; $liA = $null; $elA = $null; $ltA = $null; $cnA = $null
+            if ($m -gt 0) {
+                $vals = New-Object int[] $m
+                $fillStats = {
+                    param([int[]]$keys, [long[]]$cnt, [double[]]$sumE, [double[]]$sumL, [double[]]$sumC, [int[]]$mn, [int[]]$mx, [string[]]$names)
+                    [Array]::Copy($elF, 0, $vals, 0, $m)
+                    [Array]::Sort($keys, $vals, 0, $m)
+                    $pos = $m - [int][System.Linq.Enumerable]::Sum($cnt)
+                    for ($k = 0; $k -lt $names.Length; $k++) {
+                        $c = [int]$cnt[$k]
+                        if ($c -le 0) { continue }
+                        if ($c -gt 1) { [Array]::Sort($vals, $pos, $c) }
+                        $jtlStats[$names[$k]] = @{
+                            Avg = ($sumE[$k] / $c); Min = [double]$mn[$k]; Max = [double]$mx[$k]
+                            P50 = (PctOf $vals $pos $c 50); P90 = (PctOf $vals $pos $c 90)
+                            P95 = (PctOf $vals $pos $c 95); P99 = (PctOf $vals $pos $c 99)
+                            AvgLat = ($sumL[$k] / $c); AvgCon = ($sumC[$k] / $c)
+                        }
+                        $pos += $c
+                    }
+                }
+                $totNm = New-Object string[] $zTot
+                $catNm = New-Object string[] $zCat
+                for ($si = 0; $si -lt $S; $si++) {
+                    $sp0 = $spKeysList[$si]
+                    $totNm[$si] = $sp0 + '|TOTAL'
+                    $catNm[$si * 2] = $sp0 + '|SUB_M'
+                    $catNm[$si * 2 + 1] = $sp0 + '|SUB_B'
+                }
+                & $fillStats $kTot $nTot $sElT $sLtT $sCnT $mnT $mxT $totNm
+                & $fillStats $kCat $nCat $sElC $sLtC $sCnC $mnC $mxC $catNm
+                if ($C -gt 0) {
+                    $sbNm = New-Object string[] $zCont
+                    $cgNm = New-Object string[] $zCont
+                    for ($si = 0; $si -lt $S; $si++) {
+                        $sp0 = $spKeysList[$si]
+                        for ($ci = 0; $ci -lt $C; $ci++) {
+                            $cnm = $contNames[$ci]
+                            $sbNm[$si * $C + $ci] = $sp0 + '|SUB_B_' + $cnm
+                            $cgNm[$si * $C + $ci] = $sp0 + '|CONT_' + $cnm
+                        }
+                    }
+                    & $fillStats $kSB $nSB $sElSB $sLtSB $sCnSB $mnSB $mxSB $sbNm
+                    & $fillStats $kCG $nCG $sElCG $sLtCG $sCnCG $mnCG $mxCG $cgNm
+                }
+                if ($A_cnt -gt 0) {
+                    & $fillStats $kSp $nSp $sElS $sLtS $sCnS $mnS $mxS ($splitNames.ToArray())
+                }
+            }
         }
     }
     $calcAggStats = {
         param([string]$k)
-        $g = $jtlAgg[$k]
-        if ($null -eq $g -or $g.N -le 0) { return $null }
-        $arr = $g.Els.ToArray()
-        [Array]::Sort($arr)
-        $c = $arr.Length
-        return @{
-            Avg = ($g.SumEl / $c); Min = [double]$g.Min; Max = [double]$g.Max
-            P50 = (PctOf $arr 0 $c 50); P90 = (PctOf $arr 0 $c 90); P95 = (PctOf $arr 0 $c 95); P99 = (PctOf $arr 0 $c 99)
-            AvgLat = ($g.SumLat / $c); AvgCon = ($g.SumCon / $c)
-        }
+        return $jtlStats[$k]
     }
     # 1 分値（mergedMinutely）から評価区間の PER_MIN_* を算出する補助
     $calcPm = {
@@ -6607,9 +6995,9 @@ function Merge-PerfSummaries($summaryLists, $D, $mergedWindows, $mergedMinutely,
         # ---- 小計（Z01 と同じ構成: SUB_M / SUB_B_<cont> / SUB_B / CONT_<cont> / TOTAL）を再計算
         $mApis = @($apiOut | Where-Object { $_.Cat -eq '計測' })
         $bApis = @($apiOut | Where-Object { $_.Cat -eq '背景' })
-        $bConts = @($bApis | Where-Object { $_.Cont } | ForEach-Object { $_.Cont } | Sort-Object -Unique)
-        $allConts = @($apiOut | Where-Object { $_.Cont } | ForEach-Object { $_.Cont } | Sort-Object -Unique)
-        $oneCont = { param($arr) $u = @($arr | Where-Object { $_.Cont } | ForEach-Object { $_.Cont } | Select-Object -Unique); if ($u.Count -eq 1) { return $u[0] }; return '-' }
+        $bConts = @($bApis | Where-Object { $_.Cont -and $_.Cont -ne '-' } | ForEach-Object { $_.Cont } | Sort-Object -Unique)
+        $allConts = @($apiOut | Where-Object { $_.Cont -and $_.Cont -ne '-' } | ForEach-Object { $_.Cont } | Sort-Object -Unique)
+        $oneCont = { param($arr) $u = @($arr | Where-Object { $_.Cont -and $_.Cont -ne '-' } | ForEach-Object { $_.Cont } | Select-Object -Unique); if ($u.Count -eq 1) { return $u[0] }; return '-' }
         $fmVal = if ($mw -and $null -ne $mw.Fm0) { ($mw.Fm0 + $mw.Fm1) / 2.0 } elseif ($mApis.Count -gt 0) { $mApis[0].Factor } else { $null }
         $fbVal = if ($mw -and $null -ne $mw.Fb0) { ($mw.Fb0 + $mw.Fb1) / 2.0 } elseif ($bApis.Count -gt 0) { $bApis[0].Factor } else { $null }
         $subSpecs = New-Object System.Collections.Generic.List[object]
@@ -6882,7 +7270,12 @@ function Invoke-MergedZipReport([string[]]$ZipPaths, [string]$TargetOut = $OutFi
         if ($propsMerged.ContainsKey('TOLERANCE_PCT')) { $tv = ParseD $propsMerged['TOLERANCE_PCT']; if ($null -ne $tv) { $tol = $tv } }
         if ($log) { foreach ($line in $log.Perf) { if ($line -match '許容 ±([0-9.]+)%') { $tol = [double]::Parse($Matches[1], $script:Inv); break } } }
         $minutely = Merge-PerfMinutely $minutelyLists $plan $D $summaryLists
-        $summary = Merge-PerfSummaries $summaryLists $D $windows $minutely $tol
+        $summary = $null
+        if ($summaryLists.Count -eq $expanded.Count -and $summaryLists.Count -gt 0) {
+            $summary = Merge-PerfSummaries $summaryLists $D $windows $minutely $tol
+        } elseif ($summaryLists.Count -gt 0) {
+            Write-Warn ('一部の ZIP（' + $summaryLists.Count + ' / ' + $expanded.Count + ' 件）にのみ perf_summary が含まれているため、件数不整合を防ぐため統合 JTL から再計算します。')
+        }
         $errDetails = Merge-ErrorDetails $errXmlItems $apiLogItems 50
         $stats = Merge-Statistics $statsList $expanded.Count
         $mergedApiLog = $null
@@ -6968,19 +7361,19 @@ $script:ItemDescs = @(
     # ---- サマリー
     @('サマリー', '*', '総合判定', '合格 / 要確認 / 不合格', '問題点の重要度から決まる試験結果の結論です。重大が 1 件以上 → 不合格、警告が 1 件以上 → 要確認、それ以外 → 合格。', '不合格・要確認の場合は、「判定基準と結果」の NG と「問題点・リスクと推奨対応」の重大・警告を確認します。', '注意・情報の問題点は総合判定に影響しません。'),
     @('サマリー', '*', '判定の理由', '－', '総合判定の理由です。NG になった判定項目、問題点の件数（重大・警告・注意）、主要な数値（総リクエスト数・エラー率・{P}%tile・スループット・実行時間）を表示します。', '', ''),
-    @('サマリー', '*', 'テストプラン', '－', 'テストプランの名前です。-Title の指定 → JMX の TestPlan の名前（jmeter.log の Loading file の JMX、または結果フォルダの 1～2 つ上の JMX）→ JMX のファイル名 → RUN ID の順に決めます。', '', ''),
-    @('サマリー', '*', '構成', '－', 'standard 構成（API テスト）/ perf 構成（性能・キャパシティ試験）です。JTL の perf 構成の列（STAGE_NO など）と、perf_summary・perf_plan・perf_windows の有無で判別します。', '', ''),
+    @('サマリー', '*', 'テストプラン', '－', 'テストプランの名前です。-Title の指定 → JMX の TestPlan の名前（jmeter.log の Loading file の JMX。一時 JMX 名 .run_<RUN_ID>__ は元の名前に復元、または結果フォルダの 1～2 つ上の JMX）→ JMX のファイル名 → RUN ID の順に決めます。', '', ''),
+    @('サマリー', '*', '構成', '－', 'standard 構成（API テスト）/ perf 構成（性能・キャパシティ試験）です。JTL の perf 構成の列（STAGE_NO など）と、perf_summary・perf_minutely・perf_plan・perf_windows の有無で判別します。', '', ''),
     @('サマリー', '*', 'RUN ID', '－', '結果フォルダの名前（perf 構成は RUN_ID）です。レポートのファイル名にも使います。', '', ''),
     @('サマリー', '*', '負荷の条件', '－', 'standard 構成: -J で指定したスレッド数・Ramp-Up・ループ・実行時間（jmeter.log の Setting JMeter property）、無ければスレッドグループの起動数。perf 構成: 実行計画（perf_plan）のパターンと負荷倍率。', '', 'jmeter.log・perf_plan が無い場合は「-」です。'),
     @('サマリー', '*', '開始日時', '日時', '最初のリクエストの開始時刻（JTL の timeStamp の最小値）です。', '', ''),
     @('サマリー', '*', '終了日時', '日時', '最後のリクエストの終了時刻（timeStamp + elapsed の最大値）です。', '', ''),
     @('サマリー', '*', '実行時間', '時間', '終了日時 − 開始日時です。', '', ''),
-    @('サマリー', '*', '同時に動いた最大スレッド数', 'スレッド', 'JTL の allThreads 列（その時点で動いていた全スレッドの数）の最大値です。', '計画したスレッド数に達しているかを確認します。', 'allThreads 列が無い JTL では 0 です。'),
+    @('サマリー', '*', '同時に動いた最大スレッド数', 'スレッド', 'JTL の allThreads 列の最大値です。マージ出力では、送信元別の区間最大値を合算した値のうち、最大の区間の値です。', '計画したスレッド数に達しているかを確認します。', 'allThreads 列が無い場合は「-」です。マージ出力では送信元ごとに最大値の発生時刻が異なる場合があります。'),
     @('サマリー', '*', '総リクエスト数', '件', '集計したリクエストの件数（JTL の行数。1 行 = 1 リクエスト）です。主要指標では成功・エラーの内訳も表示します。', '', ''),
     @('サマリー', '*', 'API 数（ラベル数）', '個', 'JTL のラベル（label 列）の種類の数です。', '', ''),
     @('サマリー', '*', 'JMeter / Java', '－', 'jmeter.log の JMeter のバージョンと java.version です。', '', ''),
     @('サマリー', '*', '接続先', '－', '-J の値と -q のプロパティファイル（perf 構成は props の *_env.properties）の、名前が HOST で終わるプロパティの値（先頭の 4 つ）です。', '', 'プロパティで接続先を指定していない場合は「-」です。'),
-    @('サマリー', '*', '集計した JTL', '－', 'このレポートの集計に使った JTL のファイル名と形式（CSV / XML）です。JTL が無い場合は結果ログ（api_result.log）です。', '', '結果ログから集計した場合は、Latency・Connect・スレッド数がありません。'),
+    @('サマリー', '*', '集計データ', '－', '集計に使用したファイル名と形式です。JTL が無い場合は結果ログ（api_result.log）、マージ出力では ZIP とその中の集計ファイルを示します。', '', '結果ログから集計した場合は、Latency・Connect・スレッド数がありません。'),
     @('サマリー', '*', '結果フォルダ', '－', '読み込んだ結果フォルダのパスです。', '', ''),
     @('サマリー', '*', 'マージ元 ZIP', '－', 'このレポートの統合元となった実行結果 ZIP ファイルの数とファイル名です（各 ZIP の詳細は試験情報シートの「マージ元 ZIP 一覧」を参照）。', '', ''),
     @('サマリー', '*', 'スループット（平均）', '件/秒', '総リクエスト数 ÷ 実行時間（最初のリクエストの開始から最後のリクエストの終了まで）です。', '', 'Ramp-Up・終了時の減少を含む平均です。定常状態の値は時系列シートで確認します。'),
@@ -6998,12 +7391,12 @@ $script:ItemDescs = @(
     @('サマリー', '判定基準と結果', '応答時間のパーセンタイル（API 別の最大）', 'ms', 'API ごとの {P}%tile のうち最も大きい値です。基準 ≦ {RT} ms。', '超えると NG、基準の 80%（{RT80} ms）を超えると注意です。補足に最も遅い API を表示します。', ''),
     @('サマリー', '判定基準と結果', '応答時間の基準を超えた API', '件', '{P}%tile が {RT} ms を超えた API の数です。', '1 件以上で NG です。', ''),
     @('サマリー', '判定基準と結果', '送信量（評価区間・API 別）', '件', '評価区間ごと・API ごとの送信量の判定（目標 ±{TOL}%）の件数（NG / OK / 参考）です。', 'NG が 1 件以上で NG です。', 'perf_summary が無い場合は JTL から再計算した参考値です。目標件数が 20 件未満の区間は「参考」です。'),
-    @('サマリー', '判定基準と結果', 'JMeter ログのエラー', '件', 'jmeter.log の ERROR・WARN の行数です。', 'メモリ不足・入力エラーなど結果に影響する重大なエラーがあると NG、ERROR があれば注意です。', ''),
+    @('サマリー', '判定基準と結果', 'JMeter ログのエラー', '件', 'jmeter.log の FATAL・ERROR・WARN の行数です。', 'FATAL やメモリ不足・入力エラーなど結果に影響する重大なエラーがあると NG、ERROR があれば注意です。', ''),
     @('サマリー', '判定基準と結果', '応答時間の安定性（前半→後半）', '%', '定常状態（standard 構成: スレッド数が最大の 90% 以上の区間、perf 構成: 評価区間ごと）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間を比べた変化率です。', '20% 以上（かつ 30 ms 以上）増えると注意です。', '定常状態が 60 秒未満の場合は評価しません（－）。'),
     @('サマリー', '判定基準と結果', 'Apdex（全体）', '0～1', '全リクエストの Apdex（満足 {T} ms 以下・許容 {F} ms 以下）です。', '0.85（良い）未満で注意です。', ''),
-    @('サマリー', '*', 'ポイント（番号付きの文）', '－', '数値から読み取れることを文章にしたものです。実行の概要、エラーの有無と主な種類、応答時間の要約、最も遅い・速い API、基準を超えた API、応答時間の内訳、前半・後半の変化、Apdex、（perf 構成）送信量の判定・段階増加の結果、データの照合の結果のうち、この結果に当てはまるものを表示します。', '試験結果の要約として、報告書にそのまま使えます。', ''),
+    @('サマリー', '*', 'ポイント（番号付きの文）', '－', '数値から読み取れることを文章にしたものです。実行の概要、エラーの有無と主な種類、応答時間の要約、最も遅い・速い API、基準を超えた API、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、（perf 構成）送信量の判定・段階増加の結果、データの照合の結果のうち、この結果に当てはまるものを表示します。', '試験結果の要約として、報告書にそのまま使えます。', ''),
     @('サマリー', '*', '重要度', '重大 / 警告 / 注意', '重大 = 基準を満たしていない（不合格の要因）、警告 = 結果の妥当性や品質に影響する可能性がある（要確認の要因）、注意 = 傾向として確認を推奨。', '重大・警告から順に対応します。', ''),
-    @('サマリー', '*', '観点', '－', '問題点の分野（エラー・応答時間・送信量・スループット・ログ・実行・データなど）です。', '', ''),
+    @('サマリー', '*', '観点', '－', '問題点の分野（エラー・応答時間・ばらつき・突出・安定性・接続・Apdex・送信量・送信量の安定性・スレッド数・キャパシティ・スパイク・周期・実行・実行環境・データなど）です。', '', ''),
     @('サマリー', '*', '対象', '－', '問題点の対象（API のラベル・全体・ファイル名など）です。', '', ''),
     @('サマリー', '*', '内容（根拠の数値）', '－', '検出した問題点と、その根拠の数値です。', '', ''),
     @('サマリー', '*', '推奨される対応', '－', '原因を調べる手順・確認すること・対策です。', '', ''),
@@ -7024,15 +7417,15 @@ $script:ItemDescs = @(
     @('API別統計', '*', '応答時間の内訳（平均・ms）', 'ms', 'API ごとの接続・処理待ち・受信の積み上げ横棒グラフ（先頭の 30 API）です。', '遅い原因が接続・サーバの処理・受信のどれかを切り分けます。', ''),
     @('API別統計', '*', '起動したスレッド数（ログ）', 'スレッド', 'jmeter.log の「Starting N threads for group」の N です。', '', 'jmeter.log が無い場合は「-」です。'),
     @('API別統計', '*', 'Ramp-Up(秒)', '秒', 'jmeter.log に出力された、そのスレッドグループの Ramp-Up の秒数です。', '', 'jmeter.log が無い場合は「-」です。'),
-    @('API別統計', '*', '同時に動いた最大スレッド数', 'スレッド', 'JTL の grpThreads 列（そのスレッドグループで動いていたスレッドの数）の最大値です。', '起動したスレッド数に達しているかを確認します。', 'grpThreads 列が無い JTL では「-」です。'),
+    @('API別統計', '*', '同時に動いた最大スレッド数', 'スレッド', 'JTL の grpThreads 列（そのスレッドグループで動いていたスレッドの数）の最大値です。マージ出力では、同じスレッドグループ名の送信元ごとの最大値を合算します。', '起動したスレッド数に達しているかを確認します。', 'grpThreads 列が無い JTL では「-」です。マージ出力では送信元ごとに最大値の発生時刻が異なる場合があります。'),
     @('API別統計', 'スレッドグループ', '件数', '件', 'そのスレッドグループが送ったリクエストの件数です。', '', ''),
     # ---- 時系列
     @('時系列', '*', 'スループット（件/秒）', '件/秒', '集計表のスループットの折れ線グラフです。', '立ち上がり・定常・終了の形と、スループットが下がった時刻を確認します。', ''),
     @('時系列', '*', '応答時間（ms）', 'ms', '集計表の平均と 90%tile の折れ線グラフです。', '応答時間が増えた時刻を、同じ時刻のサーバ側のログ・リソースの監視結果と突き合わせます。', ''),
     @('時系列', '*', 'エラー件数', '件', '区間ごとのエラーの件数の縦棒グラフです。', 'エラーが特定の時刻に集中していないかを確認します。', ''),
-    @('時系列', '*', '同時に動いているスレッド数', 'スレッド', '区間内の allThreads の最大値の折れ線グラフです。', '計画どおりにスレッド数が増減しているかを確認します。', ''),
+    @('時系列', '*', '同時に動いているスレッド数', 'スレッド', '区間内の allThreads の最大値の折れ線グラフです。マージ出力では、送信元ごとの区間最大値の合計です。', '計画どおりにスレッド数が増減しているかを確認します。', 'マージ出力では送信元ごとに最大値の発生時刻が異なる場合があります。'),
     @('時系列', '*', '受信量（KB/秒）', 'KB/秒', '集計表の受信量の折れ線グラフです（JTL にスレッド数の列が無いため、スレッド数の代わりに表示）。', '', ''),
-    @('時系列', '*', '時刻', '時刻', '区間の開始時刻です（時刻の区切りに合わせる。日をまたぐ場合は 月/日 時:分）。', '', ''),
+    @('時系列', '*', '時刻', '時刻', '区間の開始時刻です（時刻の区切りに合わせる。日をまたぐ場合は、60 秒未満の間隔は 月/日 時:分:秒、60 秒以上は 月/日 時:分）。', '', ''),
     @('時系列', '*', '経過', '時:分:秒', '最初のリクエストからの経過時間です。', '', ''),
     @('時系列', '*', '区間', '－', 'perf 構成の区間です（S + ステージの番号と区間の種類。例: S1 EVAL）。区間時刻表（perf_windows）で、時系列の区間の中間の時刻が属する区間を表示します。', '', ''),
     @('時系列', '*', '件数', '件', '区間内に送信を開始したリクエストの件数です。', '', ''),
@@ -7041,7 +7434,7 @@ $script:ItemDescs = @(
     @('時系列', '*', '90%tile(ms)', 'ms', '区間内のリクエストの 90%tile です。', '', '件数の少ない区間では、値が大きく振れます。'),
     @('時系列', '*', '95%tile(ms)', 'ms', '区間内のリクエストの 95%tile です。', '', '件数の少ない区間では、値が大きく振れます。'),
     @('時系列', '*', '最大(ms)', 'ms', '区間内のリクエストの応答時間の最大値です。', '', ''),
-    @('時系列', '*', 'スレッド数', 'スレッド', '区間内の allThreads の最大値（同時に動いていたスレッドの数）です。', '', ''),
+    @('時系列', '*', 'スレッド数', 'スレッド', '区間内の allThreads の最大値です。マージ出力では、送信元ごとの区間最大値の合計です。', '', 'マージ出力では送信元ごとに最大値の発生時刻が異なる場合があります。'),
     @('時系列', '*', '受信(KB/秒)', 'KB/秒', '区間内の受信バイト数 ÷ 1,024 ÷ 区間の秒数です。', '', ''),
     @('時系列', '*', '送信(KB/秒)', 'KB/秒', '区間内の送信バイト数 ÷ 1,024 ÷ 区間の秒数です。', '', ''),
     @('時系列', '*', '平均Connect(ms)', 'ms', '区間内のリクエストの Connect の平均です。', '', ''),
@@ -7078,7 +7471,7 @@ $script:ItemDescs = @(
     @('エラー分析', '*', '応答時間(ms)', 'ms', 'そのリクエストの応答時間です。', 'タイムアウトのエラーは、タイムアウトの設定値に近い値になります。', ''),
     @('エラー分析', '*', 'URL', '－', 'リクエストの URL（JTL の URL 列）です。', '', ''),
     @('エラー分析', 'エラーの詳細', '発生日時', '日時', 'エラーになったリクエストの開始日時です。', '', '先頭の 50 件だけを表示します。全文は error_detail.xml（JMeter の「結果ツリー」で開けます）または api_result.log を参照します。'),
-    @('エラー分析', '*', 'リクエスト', '－', '送信したリクエスト（メソッド・URL・ヘッダなど。error_detail.xml の内容、または結果ログの [REQUEST]）です。', '', ''),
+    @('エラー分析', '*', 'リクエスト', '－', '送信したリクエスト（メソッドと URL。error_detail.xml の method・URL、または結果ログの [REQUEST]）です。', '', ''),
     @('エラー分析', '*', '送信した内容（先頭）', '－', 'リクエストの本文・クエリの先頭の部分です。', '', ''),
     @('エラー分析', '*', '応答本文（先頭）', '－', 'レスポンスの本文の先頭の部分です。', 'エラー画面・エラーメッセージの内容から原因を調べます。', ''),
     @('エラー分析', '*', '検証の結果', '－', '失敗した検証（アサーション）の名前とメッセージです。', '', ''),
@@ -7088,14 +7481,14 @@ $script:ItemDescs = @(
     @('ログ分析', '*', 'Java のバージョン', '－', 'jmeter.log の java.version です。', '', ''),
     @('ログ分析', '*', 'OS', '－', 'jmeter.log の os.name です。', '', ''),
     @('ログ分析', '*', 'CPU 数（Available Processors）', '個', 'JMeter を実行したマシンの CPU（論理プロセッサ）の数です。', '', ''),
-    @('ログ分析', '*', '最大ヒープ（Max memory）', 'MB', 'JMeter（Java）が使える最大のメモリです。', '', '大量のスレッド・大きな応答で不足すると OutOfMemoryError になり、結果が不正確になります。'),
+    @('ログ分析', '*', '最大ヒープ（Max memory）', 'MB', 'JMeter（Java）が使える最大のメモリです。マージ出力では各サーバの値を合算して表示します。', '', '大量のスレッド・大きな応答で不足すると OutOfMemoryError になり、結果が不正確になります。'),
     @('ログ分析', '*', 'ログの文字コード（file.encoding）', '－', 'JMeter の既定の文字コードです（Windows の日本語環境は MS932）。', '', ''),
     @('ログ分析', '*', 'JMX（Loading file）', '－', '実行した JMX のパスです。', '', ''),
     @('ログ分析', '*', 'ログの期間', '日時', 'ログの最初の行と最後の行の時刻です。', '', ''),
     @('ログ分析', '*', '全スレッドグループの起動', '日時', 'すべてのスレッドグループを起動した時刻（All thread groups have been started）です。', '', ''),
     @('ログ分析', '*', 'テスト終了の通知', '日時', 'テストの終了をリスナーに通知した時刻（Notifying test listeners of end of test）です。', '', '空欄の場合は、テストが最後まで終わっていない可能性があります。'),
-    @('ログ分析', '*', 'レベル', '－', 'ログのレベル（ERROR / WARN / INFO / DEBUG）です。', '', ''),
-    @('ログ分析', 'ログレベル別', '件数', '行', 'そのレベルのログの行数です（スタックトレースなどの続きの行は数えません）。', 'ERROR が 1 件以上あれば太字の警告色です。', ''),
+    @('ログ分析', '*', 'レベル', '－', 'ログのレベル（FATAL / ERROR / WARN / INFO / DEBUG。FATAL は 1 件以上ある場合に表示）です。', '', ''),
+    @('ログ分析', 'ログレベル別', '件数', '行', 'そのレベルのログの行数です（スタックトレースなどの続きの行は数えません）。', 'FATAL・ERROR が 1 件以上あれば太字の警告色です。', ''),
     @('ログ分析', '*', '重要度', '重大 / 警告 / 注意 / 情報', 'よく出るメッセージの知識から付けた、結果への影響の大きさです（結果に影響しない WARN は「情報」）。', '「重大」「警告」のメッセージから確認します。', ''),
     @('ログ分析', '*', 'ロガー', '－', 'ログを出力した JMeter のクラス（o.a.j.〜 など）です。', '', ''),
     @('ログ分析', '*', 'メッセージ（例）', '－', '同じ種類のメッセージ（数字の違いは同じとみなす）の例です。', '', ''),
@@ -7116,13 +7509,13 @@ $script:ItemDescs = @(
     @('ログ分析', '*', 'テスト終了のログの行', '－', 'standard 構成の「テスト終了処理」がログに出力した行（合計・成功・失敗の件数など）です。', '', ''),
     # ---- 送信量判定（perf 構成）
     @('送信量判定', '*', '種別', '－', 'API = API ごとの行、小計 = 計測 API・背景負荷・総合計の行（塗りのある行）です。', '', ''),
-    @('送信量判定', '*', 'API / 集計', '－', 'API の番号（API01 など）、または小計の ID（SUB_M = 計測 API の計、SUB_B = 背景負荷の計、SUB_B_<グループ> = 背景負荷のグループ別の計、TOTAL = 総合計）です。', '', ''),
+    @('送信量判定', '*', 'API / 集計', '－', 'API の番号（API01 など）、または小計の ID（SUB_M = 計測 API の計、SUB_B = 背景負荷の計、SUB_B_<グループ> = 背景負荷のグループ別の計、CONT_<グループ> = グループ計（計測+背景）、TOTAL = 総合計）です。', '', ''),
     @('送信量判定', '*', '区分', '－', '計測 / 背景です。', '', ''),
     @('送信量判定', '*', '名称', '－', 'API のラベル、または小計の名前です。', '', ''),
     @('送信量判定', '評価区間ごと', '判定', 'OK / NG / 参考', '差が ±{TOL}% 以内なら OK、超えると NG です。目標件数が 20 件未満の区間は統計的に少ないため「参考」です。', 'NG の API は、サマリーの問題点に推奨される対応（スレッド数・送信間隔の見直しなど）を表示します。', ''),
     @('送信量判定', '*', '目標件数', '件', '目標(件/秒) × 評価区間の秒数です。', '', ''),
     @('送信量判定', '*', '実績件数', '件', '評価区間に送信を開始した件数です。', '', ''),
-    @('送信量判定', '*', @('平均(ms)', '90%tile(ms)', '95%tile(ms)', '99%tile(ms)', '最大(ms)'), 'ms', '区間の応答時間です（perf_summary の値: perf 構成の集計が 1 ms 単位の度数分布から求めた値。perf_summary が無い場合は JTL から再計算した値）。', '', 'JTL の全件から求める API別統計シート・ステージ別シートの値と、わずかに異なることがあります。'),
+    @('送信量判定', '*', @('平均(ms)', '90%tile(ms)', '95%tile(ms)', '99%tile(ms)', '最大(ms)'), 'ms', '区間の応答時間です。通常は perf_summary の値（1 ms 単位の度数分布・整数）、マージ出力では単一送信元 API は perf_summary・複数送信元 API と小計／総合計は統合 JTL からの再計算値（小数第 1 位まで）、perf_summary が無い場合は JTL からの再計算値（小数第 1 位まで）です。', '', 'JTL の全件から求める API別統計シート・ステージ別シートの値と、算出方法の違いによりわずかに異なることがあります。'),
     @('送信量判定', '*', '1分値 目標(件)', '件/分', '1 分あたりの目標件数（目標(件/秒) × 60）です。', '', ''),
     @('送信量判定', '*', '1分値 最小(件)', '件/分', '評価区間の 1 分ごとの送信件数の最小値です。', '', ''),
     @('送信量判定', '*', '1分値 最大(件)', '件/分', '評価区間の 1 分ごとの送信件数の最大値です。', '', ''),
@@ -7132,7 +7525,7 @@ $script:ItemDescs = @(
     @('ステージ別', 'ステージ別の結果', 'ステージ', '－', 'S + ステージの番号と、括弧内の負荷倍率です。', '', ''),
     @('ステージ別', 'ステージ別の結果', '目標(件/秒)', '件/秒', 'そのステージの評価区間の目標です（総合計 TOTAL の行の値。無い場合は API 別の目標の合計）。', '', ''),
     @('ステージ別', 'ステージ別の結果', '実績(件/秒)', '件/秒', 'そのステージの評価区間の実績です（総合計 TOTAL の行の値。無い場合は API 別の実績の合計）。', '', ''),
-    @('ステージ別', 'ステージ別の結果', '判定', 'OK / NG / －', 'そのステージの送信量（総合計）の判定です。差が ±{TOL}% 以内なら OK です。', '', ''),
+    @('ステージ別', 'ステージ別の結果', '判定', 'OK / NG / 参考 / －', 'そのステージの送信量（総合計）の判定です。差が ±{TOL}% 以内なら OK、目標件数が 20 件未満の場合は「参考（目標件数20件未満）」です。', '', ''),
     @('ステージ別', 'ステージ別の結果', 'エラー率', '%', 'そのステージの評価区間の全リクエストのエラー率です。', '', ''),
     @('ステージ別', 'ステージ別の結果', '平均(ms)', 'ms', 'そのステージの評価区間の全 API の平均応答時間です（JTL の全件から算出）。', '', ''),
     @('ステージ別', '*', '判定のパーセンタイル 全体', 'ms', 'そのステージの評価区間の全 API の {P}%tile です（JTL の全件から算出）。', '負荷倍率を上げたときの伸び方で、処理能力の余裕（キャパシティ）を判断します。', ''),
@@ -7208,7 +7601,7 @@ $script:ItemDescs = @(
     @('周期・スパイク分析', '判定のまとめ', '遅延サンプルの基準', '－', '遅延サンプル（応答時間の遅いリクエスト）とみなす応答時間の基準です。既定は API ごとに「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」、-SlowThreshold で ms を指定するとすべての API に同じ値を使います。', '各 API の基準の値は「API 別の遅延サンプル」の表の「遅延の基準(ms)」です。', '判定（合格 / 不合格）には使いません。遅延の集中・周期を調べるための区切りです。'),
     @('周期・スパイク分析', '判定のまとめ', '遅延サンプル', '件', '応答時間が遅延サンプルの基準以上のリクエストの件数と、全体に対する割合・平均応答時間です。', '', ''),
     @('周期・スパイク分析', '判定のまとめ', 'スパイク', '回', '遅延サンプルが短い時間に集中した「スパイク」の回数・合計の秒数・スパイク中の遅延サンプルの割合・平均・最大です。スパイクの秒 = 遅延サンプルが 3 件以上・その秒に開始したリクエストの 10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。λ = スパイク以外の時間の遅延の割合 × その秒の件数）の秒。間の 1 秒の空きまでは 1 回のスパイクとします。', '遅延サンプルの大半がスパイク中なら、一部のリクエストがばらばらに遅いのではなく、ある時刻に全体（または一部の API）がまとめて遅くなっています。3 回以上で問題点（注意）に挙げます。', '1 秒ごとに数えるため、時系列シートの間隔や 1 分ごとの集計では見えない短い遅延も検出します。'),
-    @('周期・スパイク分析', '判定のまとめ', 'スパイクの周期', '秒', 'スパイクの山（遅延サンプルが最も多い 1 秒）の間隔から求めた周期です。候補の周期の 1～4 倍 ± 5%（最小 1 秒）に入る間隔が最も多い候補を選び、間隔の 6 割以上が当てはまる場合に周期とします。', '約 60 秒などの一定の周期は、定期的に動く処理（GC・接続プールの検査・監視の収集・バッチ・cron・DB のイベント）や、一定の時間で作り直す接続（JMeter の httpclient4.time_to_live など）の手掛かりです。', 'スパイクが 3 回未満の場合は判断しません。検出できなかったスパイクがあると間隔は周期の 2 倍・3 倍になるため、1～4 倍まで一致とみなします。'),
+    @('周期・スパイク分析', '判定のまとめ', 'スパイクの周期', '秒', 'スパイクの山（遅延サンプルが最も多い 1 秒）の間隔から求めた周期です。候補の周期の 1～4 倍 ± 5%（最小 1 秒）に入る間隔が最も多い候補を選び、間隔の 6 割以上が当てはまる場合に周期とします。', '約 60 秒などの一定の周期は、定期的に動く処理（GC・接続プールの検査・監視の収集・バッチ・cron・DB のイベント）や、一定の時間で作り直す接続（JMeter の httpclient4.time_to_live など）の手掛かりです。', 'スパイクが 4 回未満の場合は判断しません。検出できなかったスパイクがあると間隔は周期の 2 倍・3 倍になるため、1～4 倍まで一致とみなします。'),
     @('周期・スパイク分析', '判定のまとめ', 'スパイクの時刻（毎分の何秒目か）', '秒', 'スパイクの山の時刻の秒（毎分 0～59 秒）が最も集まる 3 秒（前後 1 秒）と、その回数です。6 割以上が集まる場合に「集中」とします。', '毎分同じ秒に起きる場合は、時刻に同期した定期処理（監視の収集・cron・DB のイベント）や、正確に 60 秒ごとに動く処理が疑われます。同じ時刻のサーバ側のログ・メトリクスと突き合わせます。', '時刻は JTL の timeStamp（JMeter を実行したマシンの時計）です。サーバの時計とずれている場合は補正して比べます。'),
     @('周期・スパイク分析', '判定のまとめ', '遅延の主な内訳（増分）', 'ms・%', '遅延サンプルと、同じ API の通常のリクエスト（遅延サンプル以外）の平均応答時間の差（増分）と、その内訳（接続 = Connect・処理待ち = Latency − Connect・受信 = 応答時間 − Latency）です。API ごとの差を遅延サンプルの件数で平均します。', '処理待ちが大半 → サーバ側（AP・DB）の処理の停止・待ち、接続が大半 → 接続の確立（TCP・TLS・名前解決・ロードバランサ）、受信が大半 → 応答の大きさ・帯域・送信の途中の停止。', 'JTL に Latency 列が無い場合は内訳が分かりません。Connect 列が無い場合、処理待ちは接続の確立を含みます。'),
     @('周期・スパイク分析', '判定のまとめ', '新規接続と遅延', '%', '遅延サンプルのうち新規接続（Connect > 0）のリクエストの割合と、全体の新規接続の割合です。', '遅延サンプルの新規接続の割合が全体より大きく偏っている（50% 以上かつ全体の 2 倍以上）場合は、接続の確立が遅延の原因です（問題点（注意））。同じ程度なら、新規接続と遅延は関係ありません。', ''),
@@ -7517,10 +7910,12 @@ function Build-Guide {
     $r++
     $r = H2 $sh $r 'レポートの作り方' $last
     $tb = Guide-Table $sh $r @((Col '実行するコマンド（Windows 11）' '' '' 3 $true), (Col '内容' '' '' 3 $true)) @(
+        @('.\jmeter_report.bat', '引数なしで起動すると、結果フォルダ選択（通常出力）と複数 ZIP マージ出力を切り替えられるダイアログを開きます（-Select でも選択ダイアログを起動可能）。'),
         @('.\jmeter_report.bat -i result\api_test_20261108_170251', 'standard 構成の結果フォルダ（run コマンドの result\JMX名_日時）からレポートを作成します。レポートは結果フォルダに JMeter_Report_<RUN ID>.xlsx として出力し、同じフォルダに、そのレポートに実際に出力した表・グラフ・項目の一覧と説明（出力項目一覧 JMeter_Report_<RUN ID>_Items.xlsx）も出力します。'),
         @('.\jmeter_report.bat -i results\P3_20261108_170305', 'perf 構成の結果フォルダ（実行スクリプトの results\<RUN_ID>）からレポートを作成します。'),
         @('.\jmeter_report.bat -i result', '結果ファイルの無いフォルダを指定すると、その中の最も新しい結果フォルダを使います。'),
         @('.\jmeter_report.bat -i result\...\result.jtl -o C:\work\report.xlsx', 'JTL ファイルを直接指定し、出力先を指定します（ほかのファイルは JTL と同じフォルダから探します）。'),
+        @('.\jmeter_report.bat -MergeZip "srv1.zip,srv2.zip,srv3.zip" -o C:\reports', '分散実行サーバごとの結果 ZIP（2 件以上、同一 ZIP は重複排除）を統合し、単一サーバと同一構成の Excel レポートを出力します（短縮形: -z）。'),
         @('.\jmeter_report.bat -i <結果フォルダ> -Percentile 95 -ResponseTimeLimit 2000 -ErrorRateLimit 0.5', '判定の基準を変更します（既定: 90%tile ≦ 3,000 ms・エラー率 ≦ 1%）。-ApdexSatisfied / -ApdexTolerated（Apdex のしきい値）、-Interval（時系列の集計の間隔・秒）も指定できます。'),
         @('.\jmeter_report.bat -i <結果フォルダ> -Base64', 'レポート・出力項目一覧と一緒に、それぞれの Base64 文字列（<ファイル名>_base64.txt）も出力します。'),
         @('.\jmeter_report.bat -i <結果フォルダ> -SlowThreshold 800', '周期・スパイク分析の遅延サンプルの基準を ms で指定します（既定: API ごとに、応答時間が中央値の 2 倍以上かつ中央値 + 200 ms 以上）。'),
@@ -7574,7 +7969,7 @@ function Build-Guide {
     # ---------------------------------------------------------------- レポートの構成
     $sh = New-Sheet $book 'レポートの構成'
     $last = 7
-    $r = Sheet-Header $sh 'レポートの構成（シートごとの内容）' $sub 'レポートのシートは次の順に並びます。perf 構成の 3 シート（送信量判定・ステージ別・1分値推移）は perf 構成の結果だけに出力します。各シートの表・グラフは、その結果にある内容だけを出力します（例: 応答時間の内訳は JTL に Latency 列がある場合、エラーの種類別・エラーの例はエラーがある場合、summariser・PERF ログは jmeter.log にある場合、実行計画・区間時刻表は perf 構成のファイルがある場合）。サマリーの「シートの構成」と各シートの説明文には、実際に出力した内容だけを表示します。' $last
+    $r = Sheet-Header $sh 'レポートの構成（シートごとの内容）' $sub 'レポートのシートは次の順に並びます。perf 構成の 3 シート（送信量判定・ステージ別・1分値推移）は perf 構成の結果だけに出力します（1分値推移は perf_minutely がある場合のみ）。各シートの表・グラフは、その結果にある内容だけを出力します（例: 応答時間の内訳は JTL に Latency 列がある場合、エラーの種類別・エラーの例はエラーがある場合、summariser・PERF ログは jmeter.log にある場合、実行計画・区間時刻表は perf 構成のファイルがある場合）。サマリーの「シートの構成」と各シートの説明文には、実際に出力した内容だけを表示します。' $last
     SetWs $sh 2 @(14, 12, 40, 30, 44, 8)
     $tb = Guide-Table $sh $r @((Col 'シート' '' '' 1 $true), (Col '対象の構成' '' 'c' 1 $true), (Col '内容' '' '' 1 $true), (Col '主な入力ファイル' '' '' 1 $true), (Col '見るポイント' '' '' 2 $true)) @(
         @('サマリー', '両方', '総合判定（合格 / 要確認 / 不合格）と判定の理由、試験の概要、主要指標（8 つのタイル）、判定基準と結果、ポイント（数値から読み取れること）、問題点・リスクと推奨対応、API 別の結果（概要）、シートの構成（リンク）。', 'すべて', '総合判定 → 判定基準と結果の NG → 問題点の「重大」「警告」の順に確認します。ポイントは試験の要約として報告書にそのまま使えます。'),
@@ -7612,9 +8007,9 @@ function Build-Guide {
         @(14, '平均受信サイズ', 'Avg. Bytes', 'バイト', 'bytes の合計 ÷ 件数。', '1 回の応答の大きさ。', 'エラーの応答（エラー画面・短いメッセージ）では小さくなるなど、異常の手掛かりになります。', ''),
         @(15, '平均 Latency', 'Latency 列', 'ms', '送信を始めてから応答の最初の 1 バイトを受け取るまで（接続の確立を含む）の時間の平均。', 'サーバが処理して返し始めるまでの時間。', '応答時間の大半が Latency なら、サーバ側の処理（AP・DB・外部連携）が主な要因です。', ''),
         @(16, '平均 Connect', 'Connect 列', 'ms', 'TCP の接続（https は TLS のハンドシェイクを含む）の確立にかかった時間の平均。接続を再利用（KeepAlive）したリクエストは 0。', '接続を作るコスト。', '平均 50 ms 以上かつ応答時間の 20% 以上で注意（KeepAlive・TLS・ロードバランサを確認）。', ''),
-        @(17, '応答時間の内訳（接続・処理待ち・受信）', '-', 'ms・%', '接続 = Connect、処理待ち = Latency − Connect、受信 = elapsed − Latency（それぞれ平均）。割合は平均応答時間に対する比率。', 'どこで時間がかかっているか。', '処理待ちが大きい → サーバ、接続が大きい → 接続の確立、受信が大きい → 応答サイズ・帯域。', 'Latency・Connect 列が無い JTL（結果ログから集計した場合など）は表示しません。'),
-        @(18, '新規接続の割合', '-', '%', 'Connect > 0 のリクエストの件数 ÷ 件数。', '接続を新しく作ったリクエストの割合。', 'KeepAlive で接続を再利用する場合は小さいのが普通です。大きい場合は接続が再利用されていません。', ''),
-        @(19, 'スレッド数（同時に動いているスレッド数）', 'allThreads / grpThreads 列', 'スレッド', 'そのリクエストの時点で動いていた全スレッドの数（allThreads）。時系列は区間内の最大値、スレッドグループ別は grpThreads の最大値。', '同時に負荷をかけていた仮想ユーザーの数。', '計画どおりのスレッド数に達しているか（API別統計の「スレッドグループ」）を確認します。', ''),
+        @(17, '応答時間の内訳（接続・処理待ち・受信）', '-', 'ms・%', '接続 = Connect、処理待ち = Latency − Connect、受信 = elapsed − Latency（それぞれ平均）。割合は平均応答時間に対する比率。', 'どこで時間がかかっているか。', '処理待ちが大きい → サーバ、接続が大きい → 接続の確立、受信が大きい → 応答サイズ・帯域。', 'Latency 列が無い JTL（結果ログから集計した場合など）は表示しません。Connect 列が無い場合、接続は「-」となり処理待ちに接続を含みます。'),
+        @(18, '新規接続の割合', '-', '%', 'Connect > 0 のリクエストの件数 ÷ 件数。', '接続を新しく作ったリクエストの割合。', 'KeepAlive で接続を再利用する場合は小さいのが普通です。大きい場合は接続が再利用されていません。', 'Connect 列が無い JTL では「-」です。'),
+        @(19, 'スレッド数（同時に動いているスレッド数）', 'allThreads / grpThreads 列', 'スレッド', 'そのリクエストの時点で動いていた全スレッドの数（allThreads）。時系列は区間内の最大値、スレッドグループ別は grpThreads の最大値。マージ出力では送信元ごとの最大値を合算します。', '同時に負荷をかけていた仮想ユーザーの数。', '計画どおりのスレッド数に達しているか（API別統計の「スレッドグループ」）を確認します。', '該当列が無い JTL では「-」です。マージ出力では送信元ごとに最大値の発生時刻が異なる場合があります。'),
         @(20, 'Apdex', 'Apdex', '0～1', '（満足の件数 + 許容の件数 ÷ 2）÷ 件数。満足 = 成功かつ T 以下、許容 = 成功かつ T を超え F 以下、不満 = F を超える、またはエラー。T・F の既定は 500 / 1,500 ms（JMeter の既定値。perf 構成の props と同じ。jmeter.log のプロパティ・-q のファイルに値があればその値）。', '利用者の満足度を 1 つの数値にしたもの（1.00 が最高）。', '0.94 以上 = 非常に良い / 0.85 以上 = 良い / 0.70 以上 = 普通 / 0.50 以上 = 悪い / 0.50 未満 = 許容できない。0.85 未満で注意、0.70 未満で警告。', 'T・F は -ApdexSatisfied / -ApdexTolerated で変更できます。'),
         @(21, '前半・後半の変化率', '-', '%', '定常状態（standard: スレッド数が最大の 90% 以上の区間、perf: 評価区間ごと）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間（件数で重み付け）・スループットを比べた変化率。', '時間とともに悪化していないか（劣化の兆候）。全体に加えて API ごとにも比べ、遅くなった API を特定します（サマリーのポイント・問題点）。', '平均応答時間が 20% 以上（かつ 30 ms 以上）増えたら警告。スループットが 20% 以上下がったら注意（standard）。', '定常状態が 60 秒未満、または区間が 6 つ未満の場合は評価しません。'),
         @(22, 'エラーの集中', '-', '件', '時系列の区間で、全体の 10% の時間（連続する区間）に入るエラーの件数の最大値。', '特定の時刻だけに起きた障害の検出。', 'エラーが 10 件以上あり、その 50% 以上が 10% の時間に集まっている場合に注意（時刻を表示）。', ''),
@@ -7622,7 +8017,7 @@ function Build-Guide {
         @(24, '判定（API 別）', '-', 'OK / 注意 / NG', 'NG: エラー率が基準超過、またはパーセンタイルが基準超過（perf 構成は送信量の NG を含む）。注意: エラーあり・基準の 80% 超・ばらつき大・Apdex 0.85 未満。OK: それ以外。', 'API ごとの結論。コメント列に理由を表示します。', '', '件数 30 件未満の API はコメントに「参考値」と表示します。'),
         @(25, '遅延サンプル', '-', '件・%', 'API ごとに、応答時間が「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」のリクエスト（-SlowThreshold で ms を指定するとすべての API に同じ値）。', '周期・スパイク分析で、遅延の集中・周期・内訳を調べる対象のリクエスト。', '判定（合格 / 不合格）には使いません。', '基準は API ごとの中央値から決めるため、もともと遅い API と速い API を同じように扱えます。'),
         @(26, 'スパイク', '-', '回・秒', '1 秒ごとに、その秒に開始したリクエストのうち遅延サンプルが 3 件以上・10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。λ = スパイク以外の時間の遅延の割合 × その秒の件数）の秒をスパイクの秒とし、間の 1 秒の空きまでをつないだもの。山 = スパイクの中で遅延サンプルが最も多い 1 秒。', '短い時間に、全体（または一部の API）がまとめて遅くなった時間。', '3 回以上で注意（R28）。遅延サンプルの大半がスパイク中なら、遅延は時刻に集中しています。', '1 秒単位で数えるため、時系列シートの間隔・HTML レポートの 1 分ごとの集計では見えない短い遅延も検出します。'),
-        @(27, 'スパイクの周期・時刻（毎分の何秒目か）', '-', '秒', '周期 = スパイクの山の間隔が、候補の周期の 1～4 倍 ± 5%（最小 1 秒）に入る数が最も多い候補（間隔の 6 割以上が当てはまる場合）。時刻 = 山の時刻の秒（毎分 0～59 秒）が最も集まる 3 秒（6 割以上で集中）。', '定期的に動く処理（GC・接続プールの検査・監視の収集・バッチ・cron・DB のイベント）や、一定の時間で作り直す接続の手掛かり。', '同じ周期・時刻のサーバ側の処理を、ログ・メトリクスで探します。', '時刻は JMeter を実行したマシンの時計です。サーバの時計とずれている場合は補正して比べます。'),
+        @(27, 'スパイクの周期・時刻（毎分の何秒目か）', '-', '秒', '周期 = スパイクの山の間隔が、候補の周期の 1～4 倍 ± 5%（最小 1 秒）に入る数が最も多い候補（スパイク 4 回以上、間隔の 6 割以上が当てはまる場合）。時刻 = 山の時刻の秒（毎分 0～59 秒）が最も集まる 3 秒（スパイク 3 回以上、6 割以上で集中）。', '定期的に動く処理（GC・接続プールの検査・監視の収集・バッチ・cron・DB のイベント）や、一定の時間で作り直す接続の手掛かり。', '同じ周期・時刻のサーバ側の処理を、ログ・メトリクスで探します。', '時刻は JMeter を実行したマシンの時計です。サーバの時計とずれている場合は補正して比べます。'),
         @(28, '遅延の内訳（増分）', '-', 'ms', '遅延サンプルと、同じ API の通常のリクエストの平均の差を、接続（Connect）・処理待ち（Latency − Connect）・受信（elapsed − Latency）に分けたもの（API ごとの差を遅延サンプルの件数で平均）。', '遅延がどこで起きたか。処理待ち → サーバ側、接続 → 接続の確立、受信 → 応答の受信。', '新規接続（Connect > 0）が遅延サンプルに偏っている場合は、接続の確立が原因です（R29）。', 'Latency 列が無い JTL では内訳が分かりません。Connect 列が無い場合、処理待ちは接続を含みます。'),
         @(29, 'リクエストの開始の空白', '-', 'ms', '連続して開始した 2 つのリクエストの間隔の最大（送信元ごと）。スパイクの 1 秒前～1 秒後と、通常の秒（最大 200 秒）の中央値を比べる。', 'JMeter（負荷をかける側）が一時停止すると、すべてのスレッドが新しいリクエストを開始できず、開始の空白が大きくなります。', '300 ms 以上かつ通常の 4 倍以上がスパイクの半数以上（2 回以上）で、JMeter 側の一時停止の兆候（R30）。', 'スレッドの使用率が 50% を超える（多くのスレッドが応答待ち）場合は、サーバの遅延でも開始が止まるため判断しません。'))
     $sh.PrintRows = '$5:$5'
@@ -7659,11 +8054,11 @@ function Build-Guide {
         @('R17', '送信量の安定性（perf）', '1 分値の最大乖離 > 20%（目標 1 件/秒以上・判定が NG でない API）', (Cv '注意' 'w'), '（固定）', '応答時間の一時的な増加やエラーで送信が滞っていないか、時系列シートで確認します。'),
         @('R18', 'スレッド数（perf）', '判定 OK でも、平均応答時間 ≧ そのステージの 1 スレッドの送信間隔 × 80%（perf_plan の最大倍率時の間隔 × 最大の負荷倍率 ÷ そのステージの負荷倍率）', (Cv '注意' 'w'), '（固定）', 'これ以上遅くなると目標の件数を送れなくなります。APIxx_THREADS でスレッド数に余裕を持たせます。'),
         @('R19', 'キャパシティ（perf）', '段階増加で、最後のステージの X%tile ≧ 最初のステージ × 1.5（計測 API の小計。無い場合は総合計）', (Cv '警告' 'w'), '-Percentile', 'ボトルネック（CPU・DB の接続数・スレッドプール・外部 API）を特定し、基準を満たす最大の負荷倍率を確認します。'),
-        @('R20', '実行（perf）', '実際の実行時間 < 計画の総実行時間（perf_plan）× 95%。perf_manual 構成では、定常稼働の指示を受け付けずに終了した（評価区間が無い）場合も', (Cv '警告' 'w'), '-', 'jmeter.log で停止の理由を確認します。停止後の区間の結果は判定に使いません。perf_manual 構成は、立ち上がりを確認してから定常稼働の指示（run … steady）を出して再実行します。'),
-        @('R21', '実行環境', 'jmeter.log に重大なエラー（OutOfMemoryError・PERF [入力エラー]・Uncaught exception）', (Cv '重大' 'wb'), '-', '結果が欠けている可能性があります。原因を取り除いてから再実行します。'),
+        @('R20', '実行（perf）', '実際の実行時間 < 計画の総実行時間（perf_plan）× 95% − 5 秒。perf_manual 構成では、定常稼働の指示を受け付けずに終了した（評価区間が無い）場合も', (Cv '警告' 'w'), '-', 'jmeter.log で停止の理由を確認します。停止後の区間の結果は判定に使いません。perf_manual 構成は、立ち上がりを確認してから定常稼働の指示（run … steady）を出して再実行します。'),
+        @('R21', '実行環境', 'jmeter.log に FATAL ログ、または重大なエラー（OutOfMemoryError・PERF [入力エラー]・Uncaught exception・BindException / Address already in use / Too many open files）', (Cv '重大' 'wb'), '-', '結果が欠けている可能性があります。原因を取り除いてから再実行します。'),
         @('R22', '実行環境', 'jmeter.log に ERROR がある', (Cv '警告' 'w'), '-', 'ログ分析シートでメッセージと説明を確認します。'),
         @('R23', '実行環境', 'jmeter.log の WARN のうち、影響があり得る種類（スクリプトエラー・停止・ファイルなし・PERF [警告] など）', (Cv '注意' 'w'), '-', 'ログ分析シートの「説明・影響」を確認します。'),
-        @('R24', 'データ', 'JTL と HTML レポート・結果ログ・perf_summary の件数が一致しない', (Cv '注意' 'w'), '-', '集計に使ったファイルが同じ実行のものか確認します。'),
+        @('R24', 'データ', 'JTL と HTML レポート・結果ログ・perf_summary の件数、または result.jtl と result_all.jtl のファイルサイズが一致しない', (Cv '注意' 'w'), '-', '集計に使ったファイルが同じ実行のものか確認します。'),
         @('R25', 'データ', 'perf 構成で集計 CSV（perf_summary）が無い', (Cv '警告' 'w'), '-', '強制終了していないか確認します（送信量の判定は JTL から再計算した参考値になります）。'),
         @('R26', 'データ', 'JTL に読み込めない行がある', (Cv '注意' 'w'), '-', 'JMeter の強制終了・ディスク容量不足を確認します。'),
         @('R27', 'データ', 'リクエストの記録が 0 件', (Cv '重大' 'wb'), '-', 'テストが実行されていないか、開始前に停止しています。ログ分析シートを確認します。'),
@@ -7709,13 +8104,14 @@ function Build-Guide {
         @('サマリー', '総合判定', '総合判定・判定の理由', '合格 / 要確認 / 不合格（判定ロジックシート）。理由には、NG の判定項目・問題点の件数（重大・警告・注意）・主要な数値を表示します。'),
         @('サマリー', '試験の概要', 'テストプラン・構成・RUN ID・負荷の条件', 'テストプラン名は JMX の TestPlan の名前（jmeter.log の Loading file のパス、または結果フォルダの 1～2 つ上の JMX から取得。-Title で指定可）。負荷の条件は -J のプロパティ（THREADS・RAMP_UP・LOOPS・DURATION）または perf_plan のパターン。'),
         @('サマリー', '試験の概要', '開始日時・終了日時・実行時間', '最初のリクエストの開始時刻・最後のリクエストの終了時刻と、その差。'),
-        @('サマリー', '試験の概要', '同時に動いた最大スレッド数・総リクエスト数・API 数', '基本指標 No.19・No.1。API 数は JTL のラベルの種類の数。'),
-        @('サマリー', '試験の概要', 'JMeter / Java・実行したホスト・接続先', 'jmeter.log の Version・java.version・IP/Name・os.name と、-J の *HOST のプロパティ。'),
+        @('サマリー', '試験の概要', '同時に動いた最大スレッド数・総リクエスト数・API 数', '基本指標 No.19・No.1（allThreads 列が無い場合は「-」、マージ出力では送信元別の区間最大を合算）。API 数は JTL のラベルの種類の数。'),
+        @('サマリー', '試験の概要', 'JMeter / Java・実行したホスト・接続先・集計データ・結果フォルダ・マージ元 ZIP', 'jmeter.log の Version・java.version・IP/Name・os.name、-J の *HOST プロパティ、集計に使用したファイルと形式（集計データ）、結果フォルダ、マージ出力時の元 ZIP 一覧。'),
         @('サマリー', '主要指標', '8 つのタイル', '総リクエスト数・エラー率・スループット（平均）・Apdex・平均応答時間・判定のパーセンタイル・99%tile（判定が 99%tile の場合は 95%tile）・最大応答時間。基準を超えた値はバーガンディで表示します。'),
         @('サマリー', '判定基準と結果', '判定項目・基準・実績・判定・補足', 'エラー率（全体）、応答時間のパーセンタイル（API 別の最大）、基準を超えた API の数、送信量（perf）、JMeter ログのエラー、応答時間の安定性、Apdex。判定は OK / 注意 / NG / －（評価なし）。'),
-        @('サマリー', 'ポイント', '番号付きの文', '実行の概要、エラーの有無と主な種類、応答時間の要約、最も遅い・速い API、基準を超えた API、応答時間の内訳、前半・後半の変化、Apdex、送信量の判定（perf）、段階増加の結果（perf）、データの照合の結果を、数値とともに文章にしたもの。'),
+        @('サマリー', 'ポイント', '番号付きの文', '実行の概要、エラーの有無と主な種類、応答時間の要約、最も遅い・速い API、基準を超えた API、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、送信量の判定（perf）、段階増加の結果（perf）、データの照合の結果を、数値とともに文章にしたもの。'),
         @('サマリー', '問題点・リスクと推奨対応', '重要度・観点・対象・内容・推奨される対応', '判定ロジックの条件に該当した問題点（重大・警告・注意）。内容に根拠の数値を、推奨される対応に確認すべきこと・対策を示します。'),
         @('サマリー', 'API 別の結果（概要）', 'API・件数・エラー率・平均・パーセンタイル・最大・件/秒・Apdex・判定', 'API別統計シートの要約（先頭の 40 API）。'),
+        @('サマリー', 'シートの構成', 'シート・内容', 'このレポートに実際に出力したシートへのリンクと内容。'),
         @('API別統計', 'API 別の統計', 'No・API（ラベル）', 'JTL の label（HTTP リクエストの名前）。ラベルの名前順に並べています。'),
         @('API別統計', 'API 別の統計', '区分', 'perf 構成: 計測 / 背景（JTL の CATEGORY 列）。standard 構成: HTTP / HTTP 以外（URL が無いサンプル = JSR223 など）。'),
         @('API別統計', 'API 別の統計', 'スレッドグループ / 集計グループ', 'standard 構成: スレッド名からスレッド番号を除いた名前。perf 構成: 集計グループ（JTL の CONTAINER 列）。'),
@@ -7751,9 +8147,9 @@ function Build-Guide {
         @('エラー分析', 'エラーの種類別', '応答コード・応答メッセージ・検証メッセージ', 'JTL の responseCode・responseMessage・failureMessage（失敗した最初の検証のメッセージ）。数字だけが違うメッセージは同じ種類にまとめます。'),
         @('エラー分析', 'エラーの種類別', '件数・エラー中の割合・発生した API・最初 / 最後の発生', 'その種類のエラーの件数、全エラーに対する割合、件数の多い API（上位 3 つ）、最初と最後の発生時刻。'),
         @('エラー分析', 'API 別のエラー件数', '分類ごとの列', 'API ごと・分類ごとのエラーの件数。'),
-        @('エラー分析', '応答コードの内訳', '応答コードごとの列', 'API ごとの応答コード（HTTP ステータス）の件数（多い順に 9 種類 + その他）。2xx・3xx 以外は警告色。'),
+        @('エラー分析', '応答コードの内訳', '応答コードごとの列', 'API ごとの応答コード（HTTP ステータス）の件数（多い順に 10 種類 + その他）。2xx・3xx 以外は警告色。'),
         @('エラー分析', 'エラーの例・エラーの詳細', '発生日時・API・応答コード・リクエスト・送信した内容・応答本文・検証の結果', 'JTL の先頭 100 件と、error_detail.xml（無い場合は api_result.log）の先頭 50 件。本文は先頭の 600 文字。'),
-        @('送信量判定', '評価区間ごとの表', '種別～1 分値 最大乖離', 'perf構成の指標シートを参照（perf_summary の各列）。'),
+        @('送信量判定', '評価区間ごとの表', '種別～1 分値 最大乖離', 'perf構成の指標シートを参照（通常は perf_summary の各列・パーセンタイルは整数。マージ出力や perf_summary 欠損時は JTL からの再計算を含み小数第 1 位まで表示）。'),
         @('送信量判定', '評価区間以外の区間', 'ステージ・区間・目標・実績・差・判定・エラー・平均・90%tile', 'RAMP・SETTLE・TRANS・END の総合計（参考）。'),
         @('ステージ別', 'ステージ別の結果', '負荷倍率・目標・実績・差・判定', '総合計（TOTAL）の行の値。perf_summary が無い場合は API 別の合計。'),
         @('ステージ別', 'ステージ別の結果', 'エラー率・平均・パーセンタイル（全体・計測 API・背景負荷）・99%tile・最大', '評価区間の JTL の全件から算出した値（基本指標の算出方法）。'),
@@ -7762,10 +8158,11 @@ function Build-Guide {
         @('1分値推移', '1 分ごとの送信件数', '分・開始時刻・ステージ・区間・API ごと・小計', 'perf構成の指標シートの「1 分ごとの送信件数」。'),
         @('1分値推移', '1 分値の安定性', '対象の分数・平均・最小・最大・標準偏差・変動係数', 'perf構成の指標シートの「1 分値の安定性」。'),
         @('ログ分析', '実行環境', 'JMeter・Java・OS・ホスト・CPU 数・最大ヒープ・文字コード・JMX・ログの期間', 'jmeter.log の起動時の情報。'),
-        @('ログ分析', 'ログレベル別の件数', 'ERROR・WARN・INFO・DEBUG', 'レベルごとの行数（スタックトレースなどの続きの行は数えません）。'),
+        @('ログ分析', 'ログレベル別の件数', 'FATAL・ERROR・WARN・INFO・DEBUG', 'レベルごとの行数（FATAL は 1 件以上ある場合に表示。スタックトレースなどの続きの行は数えません）。'),
         @('ログ分析', 'WARN / ERROR', 'レベル・重要度・ロガー・メッセージ・件数・最初・最後・説明・影響', '同じ種類のメッセージ（数字の違いは同じとみなす）をまとめたもの。重要度と説明・影響は、よく出るメッセージの知識から付けています（結果に影響しない WARN は「情報」）。'),
         @('ログ分析', 'summariser', '時刻・件数・区間・件/秒・平均・最小・最大・エラー・エラー率・動作中・開始済み・終了済み', 'JMeter が一定間隔（既定 30 秒）でログに出力する集計（summary +）と合計（summary =）。'),
         @('ログ分析', 'PERF のログ', '-', 'perf 構成のスクリプトがログに出力した、区間の切り替え・評価区間の判定結果・入力の警告とエラー。'),
+        @('試験情報', 'マージ元 ZIP 一覧', 'ZIP ファイル・RUN ID・送信対象・件数・エラー・サイズ・更新日時・ZIP パス', '複数 ZIP マージ出力（-MergeZip）時のみ表示。統合元サーバの追跡に使用します。'),
         @('試験情報', '入力ファイル', '種類・ファイル・サイズ・更新日時・使い方・件数', '結果フォルダのファイルと、レポートでの使い方（使用 / 未使用の理由）。'),
         @('試験情報', 'データの照合', 'JTL・ほかのファイル・結果・説明', 'JTL の件数・エラー件数と、HTML レポート（statistics.json）・結果ログ・perf_summary の件数の比較。差あり は問題点 R24。'),
         @('試験情報', 'このレポートの判定基準', '項目・値・変更方法', 'このレポートで使った基準の値と、変更するパラメータ。'),
@@ -7778,8 +8175,8 @@ function Build-Guide {
     SetWs $sh 2 @(26, 30, 22, 40, 48, 8)
     $tb = Guide-Table $sh $r @((Col 'ファイル' '' '' 1 $true), (Col '出力する構成・要素' '' '' 1 $true), (Col '形式・文字コード' '' '' 1 $true), (Col 'このレポートでの使い方' '' '' 1 $true), (Col '主な内容' '' '' 2 $true)) @(
         @('result.jtl', 'standard 構成（run コマンドの -l）', 'CSV（UTF-8。1 行目は列名）', '集計の元データ（全リクエスト）。最優先で使います。', 'timeStamp, elapsed, label, responseCode, responseMessage, threadName, dataType, success, failureMessage, bytes, sentBytes, grpThreads, allThreads, URL, Latency, IdleTime, Connect。検証メッセージには改行を含む場合があります（引用符で囲まれた複数行のフィールドに対応）。'),
-        @('result_all.jtl', 'standard 構成（[任意] JTL出力 全件。RESULT_DIR）', 'CSV（result.jtl と同じ）', 'result.jtl が無い場合に使います。result.jtl と同じ内容（行の順番だけ異なる）のため、両方あっても二重に集計しません。', '同上。'),
-        @('result_<RUN_ID>.jtl', 'perf 構成（実行スクリプトの -l）', 'CSV（UTF-8。props の設定で URL 列なし）', '集計の元データ。STAGE_NO・PHASE 列でステージ別・区間別に集計します。', '上の列（URL を除く）+ "API_ID","CONTAINER","CATEGORY","STAGE_NO","PHASE","TARGET_FACTOR"（props の sample_variables）。'),
+        @('result_all.jtl', 'standard 構成（[任意] JTL出力 全件。RESULT_DIR）', 'CSV（result.jtl と同じ）', 'result.jtl が無い場合に使います。集計の重複を避けるため、result.jtl がある場合は使用しません（同形式ならファイルサイズのみ照合）。', '同上。'),
+        @('result_<RUN_ID>.jtl', 'perf 構成（実行スクリプトの -l）', 'CSV（UTF-8。props の設定で URL 列なし。見出し無し・タブ / ; / | 区切りにも対応）', '集計の元データ。同じ RUN ID の perf_* ファイル・jmeter_<RUN_ID>.log と組み合わせて集計します。', '上の列（URL を除く）+ "API_ID","CONTAINER","CATEGORY","STAGE_NO","PHASE","TARGET_FACTOR"（props の sample_variables）。'),
         @('*.jtl（XML 形式）・*.csv（JTL 形式）', 'jmeter.save.saveservice.output_format=xml にした場合・-l に .csv を指定した場合', 'XML / CSV', '集計の元データとして読み込みます。', 'XML: httpSample / sample 要素の属性（t, lt, ct, ts, s, lb, rc, rm, tn, by, sby, ng, na）。'),
         @('api_result.log', 'standard 構成（[任意] 結果ログ出力。RESULT_DIR）', 'タブ区切り（UTF-8）', '件数・失敗件数の照合、エラーのリクエスト・レスポンスの内容（error_detail.xml が無い場合）、JTL が無い場合の元データ（Latency・Connect・スレッド数なし）。', '日時・結果（OK / NG）・ステータス・応答時間ms・受信バイト・ラベル・リクエスト・スレッド・メッセージ。NG の行の後に [REQUEST] / [RESPONSE] の行。最後に「# ==== テスト終了: 合計= 成功= 失敗= 経過秒=」。'),
         @('error_detail.xml', 'standard / perf 構成（[任意] エラー詳細出力 XML。RESULT_DIR）', 'XML（UTF-8）', 'エラーの詳細（リクエスト・レスポンス・検証の結果）。強制終了で閉じタグが無い場合も、読めたところまで使います。', 'httpSample 要素（失敗したリクエストだけ）と、assertionResult・requestHeader・responseHeader・responseData・method・queryString・java.net.URL。'),
@@ -7940,12 +8337,7 @@ function Peek-JtlInfo([string]$path) {
                 }
                 return $info
             }
-            $dlm = [char]','
-            $best = 0
-            foreach ($cand in @([char]',', [char]"`t", [char]';', [char]'|')) {
-                $cnt = $firstLine.Split($cand).Length
-                if ($cnt -gt $best) { $best = $cnt; $dlm = $cand }
-            }
+            $dlm = Get-JtlDelimiter $firstLine
             $cols = Split-CsvQuoted $firstLine $dlm
             if ($null -eq $cols) { $cols = $firstLine.Split($dlm) }
             $ix = @{}
@@ -8060,66 +8452,20 @@ function Read-JmxInfoSafe([string]$jmxPath, [string]$resultDir) {
 function Inspect-CandidateDir([string]$dir, [string]$rootDir) {
     $files = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
     if ($files.Count -eq 0) { return $null }
-    $jtls = @($files | Where-Object { $_.Extension -eq '.jtl' })
-    $csvJtls = @($files | Where-Object { $_.Extension -eq '.csv' -and $_.Name -notlike 'perf_*' -and (Test-JtlHeader $_.FullName) })
-    $apiLogs = @($files | Where-Object { $_.Name -eq 'api_result.log' })
-    if ($jtls.Count -eq 0 -and $csvJtls.Count -eq 0 -and $apiLogs.Count -eq 0) { return $null }
-
-    $pick = {
-        param([string]$pattern)
-        $m = @($files | Where-Object { $_.Name -like $pattern })
-        if ($m.Count -gt 0) { return $m[0].FullName }
-        return $null
-    }
-    $summary = & $pick 'perf_summary_*.csv'
-    $runId = ''
-    if ($summary) { $runId = [System.IO.Path]::GetFileNameWithoutExtension($summary).Substring(13) }
-    $runPat = if ($runId) { $runId } else { '*' }
-    $minutely = & $pick ('perf_minutely_' + $runPat + '.csv')
-    if (-not $minutely) { $minutely = & $pick 'perf_minutely_*.csv' }
-    $windows = & $pick ('perf_windows_' + $runPat + '.csv')
-    if (-not $windows) { $windows = & $pick 'perf_windows_*.csv' }
-    $plan = & $pick ('perf_plan_' + $runPat + '.txt')
-    if (-not $plan) { $plan = & $pick 'perf_plan_*.txt' }
-    $cmds = & $pick ('perf_report_cmds_' + $runPat + '.txt')
-    if (-not $cmds) { $cmds = & $pick 'perf_report_cmds_*.txt' }
-    if (-not $runId) {
-        foreach ($p in @($windows, $plan, $minutely)) {
-            if ($p) {
-                $nm = [System.IO.Path]::GetFileNameWithoutExtension($p)
-                $ix = $nm.IndexOf('_', 5)
-                if ($ix -ge 0 -and $ix + 1 -lt $nm.Length) { $runId = $nm.Substring($ix + 1); break }
-            }
-        }
-    }
-    # JTL 優先順位（Find-Inputs と一致）
-    $allJtl = @($jtls | Where-Object { $_.Name -eq 'result_all.jtl' })
-    $candJtl = @($jtls | Where-Object { $_.Name -eq 'result.jtl' })
-    if ($candJtl.Count -eq 0 -and $runId) { $candJtl = @($jtls | Where-Object { $_.Name -eq ('result_' + $runId + '.jtl') }) }
-    if ($candJtl.Count -eq 0) { $candJtl = @($jtls | Where-Object { $_.Name -ne 'result_all.jtl' }) }
-    if ($candJtl.Count -eq 0) { $candJtl = $csvJtls }
-    if ($candJtl.Count -eq 0) { $candJtl = $allJtl }
-    $primaryJtl = if ($candJtl.Count -gt 0) { $candJtl[0] } else { $null }
-    $apiLog = if ($apiLogs.Count -gt 0) { $apiLogs[0] } else { $null }
-    $primarySource = if ($primaryJtl) { $primaryJtl } else { $apiLog }
-
-    if (-not $runId -and $primaryJtl) {
-        $nm = [System.IO.Path]::GetFileNameWithoutExtension($primaryJtl.FullName)
-        if ($nm.StartsWith('result_') -and $nm -ne 'result_all') { $runId = $nm.Substring(7) }
-    }
     $dirNorm = $dir.TrimEnd('\', '/')
     if (-not $dirNorm -or $dirNorm -match '^[A-Za-z]:$') { $dirNorm = $dir }
     $leafName = [System.IO.Path]::GetFileName($dirNorm)
-    if (-not $runId) { $runId = $leafName }
-
-    $logs = @($files | Where-Object { $_.Name -like 'jmeter*.log' })
-    $logPath = $null
-    if ($logs.Count -gt 0) {
-        $ml = @($logs | Where-Object { $_.Name -eq ('jmeter_' + $runId + '.log') })
-        if ($ml.Count -eq 0) { $ml = @($logs | Where-Object { $_.Name -eq 'jmeter.log' }) }
-        $logPath = if ($ml.Count -gt 0) { $ml[0].FullName } else { $logs[0].FullName }
-    }
-    $errXml = & $pick 'error_detail.xml'
+    $inp = @{ Dir = $dirNorm; RunId = '' }
+    Select-ResultFiles $files $inp
+    if (-not $inp.Jtl -and -not $inp.ApiLog) { return $null }
+    $fileByPath = @{}
+    foreach ($fi0 in $files) { $fileByPath[$fi0.FullName] = $fi0 }
+    $primaryJtl = if ($inp.Jtl) { $fileByPath[$inp.Jtl] } else { $null }
+    $apiLog = if ($inp.ApiLog) { $fileByPath[$inp.ApiLog] } else { $null }
+    $primarySource = if ($primaryJtl) { $primaryJtl } else { $apiLog }
+    $runId = $inp.RunId
+    $summary = $inp.Summary; $minutely = $inp.Minutely; $windows = $inp.Windows; $plan = $inp.Plan; $cmds = $inp.Cmds
+    $logPath = $inp.Log; $errXml = $inp.ErrXml
     $statsPath = $null
     foreach ($dn in @('report', 'report_all')) {
         $sp = Join-Path (Join-Path $dirNorm $dn) 'statistics.json'
