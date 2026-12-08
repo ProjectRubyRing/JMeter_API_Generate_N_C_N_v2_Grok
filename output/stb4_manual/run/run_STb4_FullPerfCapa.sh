@@ -77,6 +77,7 @@ usage() {
   echo "  --no-steady-console : 定常稼働の指示待ちになったときに steady 実行用の別コンソールを自動起動しない（PERF_NO_STEADY_CONSOLE=1 でも同じ）"
   echo "  --steady-summary-only : 定常稼働移行後は JMeter CLI 標準のサマリー表示のみにする（PERF_STEADY_SUMMARY_ONLY=1 / -JSTEADY_SUMMARY_ONLY=true でも同じ）"
   echo "  -JSEND_ONLY=条件 : 送信対象の絞り込み（条件 = API番号 / 集計グループ / M = 計測 / B = 背景 / 集計グループ:負荷区分。カンマ区切り。未指定 = すべての API）"
+  echo "  -JHEADER_DATA_DIR=フォルダ : User-ID などの可変ヘッダ CSV を、定義のファイル名のままこのフォルダから一斉に読む"
   echo "  例: $0 p1    $0 steady    $0 status    $0 p1 --plan    $0 p0 --debug    $0 p1 --no-warmup"
 }
 
@@ -743,7 +744,7 @@ say() { printf '%s\n' "$*"; SUMMARY="${SUMMARY}$*"$'\n'; }
 #         SEND = 送信対象の絞り込み（SEND_ONLY）を指定した場合の説明 / DATA = 送信する API のデータファイル）
 #   S[名前] = 値の指定元（env / p0～p3 = props/ のファイル（PERF_PL = パターンのファイルの p0～p3）、-q = 追加のファイル、
 #             -J = 実行時の指定、JMX = JMX の既定値）
-PLAN_OUT="$(PERF_JOVR="$JOVR" PERF_PL="p${RP#P}" PERF_SSO_OPT="$STEADY_SUMMARY_ONLY_OPT" awk -v q="'" '
+PLAN_OUT="$(PERF_JOVR="$JOVR" PERF_PL="p${RP#P}" PERF_SSO_OPT="$STEADY_SUMMARY_ONLY_OPT" PERF_BASE="$BASE_DIR" awk -v q="'" '
 function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
 function isnum(s) { return (s ~ /^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$/) }
 function numv(k, d,   x) {
@@ -759,7 +760,91 @@ function calcth(rate, maxf, rt,   c) {
   return (c > tmin) ? c : tmin
 }
 # 値の表示:「名前=値 [指定元]」（値が空・未指定の場合は「名前 未指定のため既定値」）
-function datafile(k) { if ((k in P) && P[k] != "" && !(k in ZERO)) print "#@DATA=" k "\t" P[k] }
+function headerpath(k,   p, dir, name) {
+  p = P[k]
+  dir = rawv("HEADER_DATA_DIR")
+  gsub(/\\/, "/", dir)
+  sub(/[ \t\r]+$/, "", dir)
+  sub(/^[ \t\r]+/, "", dir)
+  sub(/\/+$/, "", dir)
+  if (dir != "" && k ~ /_HEADER_FILE(_[0-9]+)?$/) {
+    name = p
+    gsub(/\\/, "/", name)
+    sub(/^.*\//, "", name)
+    if (name != "") p = dir "/" name
+  }
+  return p
+}
+function datafile(k) { if ((k in P) && P[k] != "" && !(k in ZERO)) print "#@DATA=" k "\t" headerpath(k) }
+
+function csvat(line, idx,   i, n, c, fld, inq, col) {
+  n = length(line); fld = ""; inq = 0; col = 1
+  for (i = 1; i <= n; i++) {
+    c = substr(line, i, 1)
+    if (inq) {
+      if (c == "\"") {
+        if (substr(line, i + 1, 1) == "\"") { fld = fld "\""; i++ }
+        else inq = 0
+      } else fld = fld c
+    } else if (c == "\"") inq = 1
+    else if (c == ",") {
+      if (col == idx) return fld
+      col++; fld = ""
+    } else fld = fld c
+  }
+  if (col == idx) return fld
+  return ""
+}
+function csvtrim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+function useridbit(path,   full, base, hdr, line, i, n, name, col, val) {
+  full = path
+  gsub(/\\/, "/", full)
+  if (full !~ /^\// && full !~ /^[A-Za-z]:/) {
+    base = ENVIRON["PERF_BASE"]
+    gsub(/\\/, "/", base)
+    sub(/\/$/, "", base)
+    if (base != "") full = base "/" full
+  }
+  if ((getline hdr < full) <= 0) { close(full); return "（ファイルがありません: " path "）" }
+  sub(/^\xef\xbb\xbf/, "", hdr)
+  sub(/\r$/, "", hdr)
+  if ((getline line < full) <= 0) { close(full); return "（データ行がありません: " path "）" }
+  close(full)
+  sub(/\r$/, "", line)
+  col = 0
+  n = 0
+  for (i = 1; i <= 40; i++) {
+    name = csvtrim(csvat(hdr, i))
+    if (name == "" && i > 1 && csvat(hdr, i) == "") break
+    n = i
+    if (name == "User-ID") { col = i; break }
+  }
+  if (col > 0) return csvtrim(csvat(line, col)) "（" path "）"
+  name = csvtrim(csvat(hdr, 1))
+  val = csvtrim(csvat(line, 1))
+  if (name == "") return "（データ行がありません: " path "）"
+  return "（列なし " name "=" val ": " path "）"
+}
+function useridline(id,   parts, hk, bit, n, a, b, list, tmp, na, nb) {
+  parts = ""
+  n = 0
+  for (hk in P) if (hk == id "_HEADER_FILE" || hk ~ ("^" id "_HEADER_FILE_[0-9]+$")) list[++n] = hk
+  for (a = 1; a <= n; a++) for (b = a + 1; b <= n; b++) {
+    na = list[a]; sub(/^.*_HEADER_FILE_/, "", na); na = na + 0
+    nb = list[b]; sub(/^.*_HEADER_FILE_/, "", nb); nb = nb + 0
+    if (list[a] == id "_HEADER_FILE") na = 0
+    if (list[b] == id "_HEADER_FILE") nb = 0
+    if (nb < na) { tmp = list[a]; list[a] = list[b]; list[b] = tmp }
+  }
+  for (a = 1; a <= n; a++) {
+    hk = list[a]
+    if (P[hk] == "" || (hk in ZERO)) continue
+    bit = useridbit(headerpath(hk))
+    parts = (parts == "") ? bit : parts " / " bit
+  }
+  if (parts == "") return "         User-ID: （可変ヘッダ CSV なし）"
+  return "         User-ID: " parts
+}
 function rawv(k) { return (k in P) ? trim(P[k]) : "" }
 function pref(k) { return (rawv(k) == "") ? k " 未指定のため既定値" : k "=" rawv(k) " [" S[k] "]" }
 # 数値を小数 4 桁までで表示する（末尾の 0 と小数点は付けない。例: 3 / 1.2 / 1.25）
@@ -1116,6 +1201,7 @@ END {
     fmx = (ACAT[i] == "M") ? maxfm : maxfb
     ths = (ATH[i] > 0) ? ATH[i] "" : ((AMODE[i] == "M00で実行") ? "M00で実行(" thchain ")" : "0（" AMODE[i] "）")
     printf "  %-6s 100%%=%10.4f件/s(%9.0f件/時)  最大倍率時=%10.4f件/s  スレッド=%s[%s]  %s\n", AID[i], r, ART[i], r * fmx, ths, AMODE[i], ALAB[i]
+    print useridline(AID[i])
   }
   if (measmode == "chain" && thchain > 0) printf "  M00（連続実行モード）スレッド=%d  1反復で %s を順に送信\n", thchain, chainids
   # API 別のスレッド数と、その決め方（自動 = リトルの法則による算出: 計算式と、使った設定値・指定元 / 手動 = APIxx_THREADS の値）
@@ -1173,6 +1259,7 @@ END {
       printf "  %s = %s%s%s\n", k, ((pk in P) && P[pk] != "") ? P[pk] "://" : "", P[k], ((ok in P) && P[ok] != "") ? ":" P[ok] : ""
     }
   }
+  if (rawv("HEADER_DATA_DIR") != "") print "可変ヘッダのフォルダ: " rawv("HEADER_DATA_DIR") " [" S["HEADER_DATA_DIR"] "]（User-ID などのヘッダ CSV は、定義のファイル名のままこのフォルダから読みます）"
   for (i = 1; i <= na; i++) {
     if (!AEN[i] || ART[i] <= 0) continue
     datafile(AID[i] "_HEADER_FILE")

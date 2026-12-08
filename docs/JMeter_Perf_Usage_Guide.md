@@ -314,7 +314,7 @@ perf 構成にするには、設定 `jmx_structure` を `perf` にします。�
 
 - 生成時に `threads` などの使わない設定が既定値と違う場合や、`throughput_timer` / `debug_sampler` が ON の場合は、「perf 構成では使いません」と案内が表示されます（エラーにはなりません）。
 - 数値の設定が数値でない・範囲外の場合は、警告を表示して既定値を使います。`perf_rate_per_hour` は整数で記入してください（小数は既定値に戻ります）。
-- API ごとにリクエストごとに変わるヘッダや複数パターンのリクエストボディを比率で送り分けたい場合は、Excel の「ヘッダデータ」「入力パターン」シート（CSV の場合は `入力ファイル名_headers.csv` / `_patterns.csv`）も併用できます（`APIxx_HEADER_FILE` / `APIxx_DATA_FILE_1`～`N` として `props/JMX名_env.properties` に出力されます）。「入力パターン」の「ヘッダデータファイル」列を使うと、User-ID などの可変ヘッダも送信量比率ごとのデータファイルで管理できます（データファイルと同じ CSV なら同じ行から、別の CSV なら `APIxx_HEADER_FILE_1`～`N` として出力）。両シートの「指定文字列」「開始番号」「終了番号」列を記入すると、generate がヘッダの CSV を作るときに、その値を連番（例: `USER` / `0001` / `1000` → `USER0001`～`USER1000` の 1,000 行。最大 100,000 行）で書き出します（既にある CSV は変更しません。STb4 の記入例は User-ID を連番で作成）。
+- API ごとにリクエストごとに変わるヘッダや複数パターンのリクエストボディを比率で送り分けたい場合は、Excel の「ヘッダデータ」「入力パターン」シート（CSV の場合は `入力ファイル名_headers.csv` / `_patterns.csv`）も併用できます（`APIxx_HEADER_FILE` / `APIxx_DATA_FILE_1`～`N` として `props/JMX名_env.properties` に出力されます）。「入力パターン」の「ヘッダデータファイル」列を使うと、User-ID などの可変ヘッダも送信量比率ごとのデータファイルで管理できます（データファイルと同じ CSV なら同じ行から、別の CSV なら `APIxx_HEADER_FILE_1`～`N` として出力）。両シートの「指定文字列」「開始番号」「終了番号」列を記入すると、generate がヘッダの CSV を作るときに、その値を連番（例: `USER` / `0001` / `1000` → `USER0001`～`USER1000` の 1,000 行。最大 100,000 行）で書き出します（既にある CSV は変更しません。STb4 の記入例は User-ID を連番で作成）。実行時に User-ID などの可変ヘッダ CSV をフォルダごと切り替える場合は `-JHEADER_DATA_DIR=フォルダ` を 1 つ指定します（ファイル名は定義のパスのまま。11.2 の `HEADER_DATA_DIR`）。
 
 ### 5.2 API一覧の perf 用の列
 
@@ -1021,6 +1021,7 @@ API ごと:
 | `APIxx_HEADER_FILE` | ヘッダデータ設定の値 | API ごとの可変ヘッダ CSV のパス。ヘッダデータを指定した API のみ |
 | `APIxx_DATA_FILE_1`～`N` | 入力パターン設定の値 | API ごとの複数ボディ CSV のパス（比率振り分け）。入力パターンを指定した API のみ |
 | `APIxx_HEADER_FILE_1`～`N` | 入力パターン設定の値 | 入力パターンごとの可変ヘッダ CSV のパス（そのパターンを選んだときに読む）。ヘッダデータファイルにデータファイルと別の CSV を指定したパターンのみ（パターンが 1 つの場合は `APIxx_HEADER_FILE`） |
+| `HEADER_DATA_DIR` | （空欄） | User-ID などの可変ヘッダ CSV のフォルダを一斉に切り替える。`APIxx_HEADER_FILE` と `APIxx_HEADER_FILE_1`～`N` のファイル名は api_definition のパスのまま、フォルダだけをこの値に置き換える（相対パスは JMX のフォルダ基準。`\` と `/` のどちらでも可）。空欄 = 定義のパスのまま。実行スクリプトの追加オプション `-JHEADER_DATA_DIR=data/user_b`。データファイルと同じ CSV に入れたヘッダは対象外（`APIxx_DATA_FILE` のまま）。実行計画の「API別 送信量とスレッド数」では、各 API の次の行に、読むヘッダ CSV のパスと先頭の User-ID を表示する |
 | `SEND_ONLY` | （空欄） | 送信対象の絞り込み（空欄 = すべての API。条件に当てはまる API だけを送信・集計する。11.5） |
 
 接続先・データ・出力:
@@ -1120,7 +1121,7 @@ S01 は試験の開始時にプロパティを検証します。**エラー** �
 | 接続先 | `PROTOCOL` / `HOST` / `PORT`（URL にホスト名を書いた場合）、`CONNECT_TIMEOUT` / `RESPONSE_TIMEOUT`。**実行する環境の値に置き換えます** |
 | 共通変数 | 設定 `user_variables` の値（`$ { } ( )` を含むものは除く） |
 | アクセストークン | `ACCESS_TOKEN_DIR` / `ACCESS_TOKEN_FILE`（設定した場合） |
-| テストデータ | `CSV_FILE`・`EXCEL_FILE`・`EXCEL_SHEET`（使う設定の場合）、`APIxx_DATA_FILE`、`APIxx_HEADER_FILE`、`APIxx_DATA_FILE_1`～`N`、`APIxx_HEADER_FILE_1`～`N` |
+| テストデータ | `CSV_FILE`・`EXCEL_FILE`・`EXCEL_SHEET`（使う設定の場合）、`APIxx_DATA_FILE`、`APIxx_HEADER_FILE`、`APIxx_DATA_FILE_1`～`N`、`APIxx_HEADER_FILE_1`～`N`。可変ヘッダ CSV のフォルダを一斉に切り替えるときは実行時の `-JHEADER_DATA_DIR`（11.2。このファイルには既定では書き出さない） |
 | 送信対象 | `#SEND_ONLY=`（コメント。未指定 = すべての API を送信。絞り込むときだけ `#` を外して条件を書く。11.5） |
 | 送信量 | `#APIxx_RATE_PH=…`（コメント。既定値は JMX に内蔵。変えるときだけ `#` を外す） |
 | スレッド数の算出 | `DESIGN_RT_SEC_M` / `DESIGN_RT_SEC_B` / `THREAD_SAFETY` / `THREAD_MIN`、`#APIxx_THREADS=0`・`#M00_THREADS=0`（コメント） |

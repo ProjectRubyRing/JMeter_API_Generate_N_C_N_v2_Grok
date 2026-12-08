@@ -2,7 +2,7 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="STb4_全体パフォキャパ検証（FAST契約管理基盤）" enabled="true">
-      <stringProp name="TestPlan.comments">jmeter_api_tool v1.5.0 で生成（2026-12-06 18:25:54 / 入力: api_definition_stb4.csv）
+      <stringProp name="TestPlan.comments">jmeter_api_tool v1.5.0 で生成（2026-12-08 22:28:45 / 入力: api_definition_stb4.csv）
 性能・キャパシティ試験の構成（perf_manual）: API ごとのスレッドグループで、定スループットタイマーにより API 別の送信量（件/時）を制御します。
 定常稼働への移行は人が判断します: Ramp-Up の後は 1 段目の負荷のまま定常稼働の指示を待ち（最大 STARTUP_WAIT_SEC 秒）、コンソールの [監視] の表示（API 別の Active スレッド数の推移・立ち上がりの判定）で確認して、実行スクリプトの steady で定常稼働（評価区間）を開始します。
 負荷パターン（P0～P3）・負荷倍率・Ramp-Up・定常時間・接続先は、-q（props/STb4_FullPerfCapa_*.properties）/ -J名前=値 で切り替えます（JMX の修正は不要）。
@@ -1414,6 +1414,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -1514,6 +1523,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -1614,6 +1632,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -1714,6 +1741,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -1814,6 +1850,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -1914,6 +1959,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -2014,6 +2068,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -2114,6 +2177,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -2214,6 +2286,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -2314,6 +2395,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -3912,6 +4002,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -4075,6 +4174,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -4237,6 +4345,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -4381,6 +4498,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -4544,6 +4670,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -4707,6 +4842,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -4870,6 +5014,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -5033,6 +5186,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -5196,6 +5358,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -5359,6 +5530,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -5522,6 +5702,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)
@@ -5685,6 +5874,15 @@ try {
                 def headerColumns = { spec -&gt; (0..&lt;spec.names.size()).collect { [spec.names[it], spec.mapping[it], true] } }
                 def openCsv = { spec, List columns, String alias -&gt;
                     def path = props.getProperty(spec.property as String, spec.file as String)
+def headerDir = (props.getProperty(&apos;HEADER_DATA_DIR&apos;, &apos;&apos;) ?: &apos;&apos;).trim()
+if (headerDir &amp;&amp; (spec.property as String) ==~ /.*_HEADER_FILE(_[0-9]+)?$/) {
+    def fileName = (path ?: &apos;&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+    int slash = fileName.lastIndexOf(&apos;/&apos;)
+    def baseName = slash &gt;= 0 ? fileName.substring(slash + 1) : fileName
+    def dirName = headerDir.replace(&apos;\\&apos;, &apos;/&apos;)
+    while (dirName.endsWith(&apos;/&apos;)) dirName = dirName.substring(0, dirName.length() - 1)
+    if (dirName &amp;&amp; baseName) path = dirName + &apos;/&apos; + baseName
+}
                     source = path
                     def line = fs.reserveFile(path, &apos;UTF-8&apos;, alias, true)
                     if (line.startsWith(&apos;\uFEFF&apos;)) line = line.substring(1)

@@ -1420,5 +1420,50 @@ class AuditBugfixTests(unittest.TestCase):
             self.assertEqual(core.cmd_jtl_summary(str(big_jtl)), 3)
 
 
+class HeaderDataDirTests(unittest.TestCase):
+    def test_header_data_dir_replaces_only_header_csv_directories(self):
+        self.assertEqual(core.header_data_dir_path('API03_HEADER_FILE', 'data/API03_headers.csv', 'data/user_b'),
+                         'data/user_b/API03_headers.csv')
+        self.assertEqual(core.header_data_dir_path('API01_HEADER_FILE_2', r'data\two_users.csv', 'data/alt/'),
+                         'data/alt/two_users.csv')
+        self.assertEqual(core.header_data_dir_path('API01_HEADER_FILE', r'C:\data\API01_headers.csv', r'D:\sets\b\\'),
+                         'D:/sets/b/API01_headers.csv')
+        self.assertEqual(core.header_data_dir_path('API01_DATA_FILE', 'data/one.csv', 'data/alt'), 'data/one.csv')
+        self.assertEqual(core.header_data_dir_path('API01_HEADER_FILE', 'data/API01_headers.csv', '  '),
+                         'data/API01_headers.csv')
+        self.assertEqual(core.header_data_dir_path('', 'data/API01_headers.csv', 'data/alt'), 'data/API01_headers.csv')
+
+    def test_check_data_plan_uses_header_data_dir(self):
+        with workdir() as td:
+            rows_p1 = [['User-ID', 'API01_id', 'API01_dt', 'API01_tag'], ['A0001', '1', '2026-11-01', 'X']]
+            rows_p2 = [['API01_id', 'API01_dt', 'API01_tag'], ['1', '2026-11-01', 'X']]
+            rows_p2h = [['User-ID'], ['B0001']]
+            jmx = _make_sample_project(td, rows_p1, rows_p2, rows_p2h)
+            with quiet():
+                base = core.dc_inspect_jmx(str(jmx), [], [], True, '5', 5)
+                switched = core.dc_inspect_jmx(
+                    str(jmx), [], ['HEADER_DATA_DIR=data\\alt\\', 'API01_HEADER_FILE_2=custom/name.csv'], True, '5', 5)
+                blank = core.dc_inspect_jmx(str(jmx), [], ['HEADER_DATA_DIR=   '], True, '5', 5)
+
+            def headers(plan):
+                found = {}
+                for api in plan['apis']:
+                    for pat in api['patterns']:
+                        own = pat.get('header') or {}
+                        if own.get('property', '').endswith('_HEADER_FILE') or '_HEADER_FILE_' in own.get('property', ''):
+                            found[own['property']] = own['raw_path'].replace('\\', '/')
+                        found['body:' + pat['property']] = pat['raw_path'].replace('\\', '/')
+                return found
+
+            base_h = headers(base)
+            self.assertIn('data/p2_h.csv', base_h.values())
+            switched_h = headers(switched)
+            self.assertIn('data/alt/name.csv', switched_h.values())
+            self.assertNotIn('data/p2_h.csv', switched_h.values())
+            self.assertIn('data/p1.csv', switched_h.values())
+            self.assertIn('data/p2.csv', switched_h.values())
+            self.assertEqual(headers(blank), base_h)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1364,6 +1364,87 @@ for ($si = 0; $si -lt $factors.Count; $si++) {
     $prev = $cur
 }
 Say ([string]::Format($Inv, '  想定送信件数（Ramp-Up の終わりに指示した場合の合計・概算）: 約 {0:F0} 件（指示を待つ間は 1 秒あたり 約 {1:F1} 件が加わります） ／ スレッド数の合計: {2}（負荷倍率コントローラの 1 スレッドを含む）', $expect, $waitRate, $sumTh))
+function Get-UserIdBit([string]$path) {
+    $full = $path
+    if ($full -notmatch '^[A-Za-z]:|^/|^\\') {
+        $full = [System.IO.Path]::Combine($baseDir, ($path -replace '/', '\'))
+    } else {
+        $full = $path -replace '/', '\'
+    }
+    if (-not [System.IO.File]::Exists($full)) { return '（ファイルがありません: ' + $path + '）' }
+    $sr = $null
+    try {
+        $sr = New-Object System.IO.StreamReader($full, (New-Object System.Text.UTF8Encoding $false), $true)
+        $hdr = $null
+        $line = $null
+        while ($null -eq $hdr -and -not $sr.EndOfStream) {
+            $t = $sr.ReadLine()
+            if ($t -ne '') { $hdr = $t }
+        }
+        while ($null -eq $line -and -not $sr.EndOfStream) {
+            $t = $sr.ReadLine()
+            if ($t -ne '') { $line = $t }
+        }
+    } catch {
+        return '（読めません: ' + $path + '）'
+    } finally {
+        if ($null -ne $sr) { $sr.Close() }
+    }
+    if ($null -eq $hdr) { return '（ファイルがありません: ' + $path + '）' }
+    if ($hdr.Length -gt 0 -and [int]$hdr[0] -eq 0xFEFF) { $hdr = $hdr.Substring(1) }
+    $cols = Split-CsvLine $hdr
+    $uid = -1
+    for ($i = 0; $i -lt $cols.Length; $i++) {
+        if ($cols[$i].Trim() -eq 'User-ID') { $uid = $i; break }
+    }
+    if ($null -eq $line) { return '（データ行がありません: ' + $path + '）' }
+    $vals = Split-CsvLine $line
+    if ($uid -ge 0) {
+        $val = ''
+        if ($uid -lt $vals.Length) { $val = $vals[$uid].Trim() }
+        return $val + '（' + $path + '）'
+    }
+    $name = ''
+    $val = ''
+    if ($cols.Length -gt 0) { $name = $cols[0].Trim() }
+    if ($vals.Length -gt 0) { $val = $vals[0].Trim() }
+    return '（列なし ' + $name + '=' + $val + ': ' + $path + '）'
+}
+function Format-UserIdLine([string]$apiId) {
+    $dir = ''
+    if ($P.ContainsKey('HEADER_DATA_DIR')) { $dir = ([string]$P['HEADER_DATA_DIR']).Trim().Replace('\', '/') }
+    $dir = $dir.TrimEnd('/')
+    $zero = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($m in [regex]::Matches($jmxText, '(?m)^(API[A-Za-z0-9_]+_(?:DATA|HEADER)_FILE_[0-9]+)=.*?\} \(0\.0%\)')) {
+        [void]$zero.Add($m.Groups[1].Value)
+    }
+    $keys = New-Object System.Collections.Generic.List[string]
+    foreach ($k in @($P.Keys)) {
+        if ($k -eq ($apiId + '_HEADER_FILE') -or $k -match ('^' + [regex]::Escape($apiId) + '_HEADER_FILE_[0-9]+$')) {
+            $keys.Add($k)
+        }
+    }
+    $keys.Sort({ param($x, $y)
+        $nx = 0; $ny = 0
+        if ($x -match '_HEADER_FILE_([0-9]+)$') { $nx = [int]$Matches[1] }
+        if ($y -match '_HEADER_FILE_([0-9]+)$') { $ny = [int]$Matches[1] }
+        return $nx.CompareTo($ny)
+    })
+    $bits = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $keys) {
+        if ($zero.Contains($k)) { continue }
+        $raw = ([string]$P[$k]).Trim()
+        if ($raw -eq '') { continue }
+        $hpath = $raw.Replace('\', '/')
+        if ($dir -ne '' -and $k -match '_HEADER_FILE(_[0-9]+)?$') {
+            $hname = ($hpath -split '/')[-1]
+            if ($hname -ne '') { $hpath = $dir + '/' + $hname }
+        }
+        $bits.Add((Get-UserIdBit $hpath))
+    }
+    if ($bits.Count -eq 0) { return '         User-ID: （可変ヘッダ CSV なし）' }
+    return '         User-ID: ' + [string]::Join(' / ', $bits.ToArray())
+}
 Say '--- API別 送信量とスレッド数 ---'
 foreach ($api in $apis) {
     if ($sendOn -and -not $api.Sel) { continue }
@@ -1375,6 +1456,7 @@ foreach ($api in $apis) {
     else { $ths = '0（' + $api.Mode + '）' }
     Say ([string]::Format($Inv, '  {0,-6} 100%={1,10:F4}件/s({2,9:F0}件/時)  最大倍率時={3,10:F4}件/s  スレッド={4}[{5}]  {6}',
             $api.Id, $r, $api.Rate, ($r * $fmx), $ths, $api.Mode, $api.Label))
+    Say (Format-UserIdLine $api.Id)
 }
 if ($measMode -eq 'chain' -and $thChain -gt 0) { Say ('  M00（連続実行モード）スレッド=' + $thChain + '  1反復で ' + $chainIds + ' を順に送信') }
 # API 別のスレッド数と、その決め方（自動 = リトルの法則による算出: 計算式と、使った設定値・指定元 / 手動 = APIxx_THREADS の値）
@@ -1526,6 +1608,11 @@ if (-not $sendOk) {
     Say '[エラー] この JMX には送信対象の絞り込み（SEND_ONLY）の処理がありません（前の版の jmeter_api_tool で生成した JMX です）'
 }
 # テストデータ（送信する API のデータファイル）があるかを確かめる
+$headerDataDir = ''
+if ($P.ContainsKey('HEADER_DATA_DIR')) { $headerDataDir = ([string]$P['HEADER_DATA_DIR']).Trim() }
+if ($headerDataDir -ne '') {
+    Say ('可変ヘッダのフォルダ: ' + $headerDataDir + '（User-ID などのヘッダ CSV は、定義のファイル名のままこのフォルダから読みます）')
+}
 $zeroPatterns = New-Object 'System.Collections.Generic.HashSet[string]'
 foreach ($m in [regex]::Matches($jmxText, '(?m)^(API[A-Za-z0-9_]+_(?:DATA|HEADER)_FILE_[0-9]+)=.*?\} \(0\.0%\)')) {
     [void]$zeroPatterns.Add($m.Groups[1].Value)
@@ -1538,6 +1625,11 @@ foreach ($api in $apis) {
     foreach ($k in $keys) {
         if (-not $P.ContainsKey($k) -or $zeroPatterns.Contains($k)) { continue }
         $dp = [string]$P[$k]
+        if ($headerDataDir -ne '' -and $k -match '_HEADER_FILE(_[0-9]+)?$') {
+            $hdrDir = ($headerDataDir -replace '\\', '/').Trim().TrimEnd('/')
+            $hdrName = (($dp -replace '\\', '/') -split '/')[-1]
+            if ($hdrDir -ne '' -and $hdrName -ne '') { $dp = $hdrDir + '/' + $hdrName }
+        }
         if ($dp -eq '' -or $dp.Contains('${') -or $dp.Contains('\u') -or $dp.StartsWith('\\', [System.StringComparison]::Ordinal)) { continue }    # ${...} や \uXXXX（日本語のファイル名）を含むパスは確かめない
         try {
             $dfull = $dp.Replace('/', '\')

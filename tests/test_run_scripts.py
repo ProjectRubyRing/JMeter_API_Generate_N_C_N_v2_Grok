@@ -1326,6 +1326,54 @@ class RunScriptCase(unittest.TestCase):
             finally:
                 del self.STEM
 
+    def check_header_data_dir_switches_header_csv_folder(self):
+        # -JHEADER_DATA_DIR は、可変ヘッダ CSV のファイル名を残してフォルダだけを一斉に切り替える。
+        # ボディ CSV と、ボディと同じ CSV に入れたヘッダは切り替えない。
+        from test_api_data import PATTERN_HEADERS, fixture
+        with workdir() as td:
+            home = make_jmeter(td)
+            fixture(td, 'perf', patterns=PATTERN_HEADERS,
+                    headers=[['1', 'User-ID', ''], ['2', 'X-Actor', 'data/API02_headers.csv']])
+            out = td / 'out'
+            with quiet():
+                self.assertEqual(core.cmd_generate({'input': str(td / 'api.csv'), 'out': str(out)}), 0)
+            self.STEM = 'api_test'
+            try:
+                alt = out / 'data' / 'alt'
+                alt.mkdir()
+                for name in ('two_users.csv', 'a_actors.csv', 'API02_headers.csv'):
+                    (out / 'data' / name).rename(alt / name)
+                rc, text = self.run_script(out, home, 'p1', '--plan', '-JHEADER_DATA_DIR=data/alt/')
+                self.assertEqual(rc, 0, text)
+                self.assertIn('可変ヘッダのフォルダ: data/alt/', text)
+                self.assertNotIn('テストデータがありません', text)
+                self.assertIn('User-ID: first（data/alt/two_users.csv）', text)
+                self.assertIn('（列なし X-Actor=second: data/alt/API02_headers.csv） / （列なし X-Actor=second: data/alt/a_actors.csv）', text)
+                # スラッシュだけのフォルダは、末尾の / を除くと空になる。JMeter と同じく切り替えない。
+                rc, text = self.run_script(out, home, 'p1', '--plan', '-JHEADER_DATA_DIR=/')
+                self.assertEqual(rc, 0, text)
+                slash = text.replace('\\', '/')
+                self.assertNotIn('//two_users.csv', slash)
+                self.assertIn('User-ID: （ファイルがありません: data/two_users.csv）', slash)
+                rc, text = self.run_script(out, home, 'p1', '--plan', '-JHEADER_DATA_DIR=///')
+                self.assertEqual(rc, 0, text)
+                self.assertIn('User-ID: （ファイルがありません: data/two_users.csv）', text.replace('\\', '/'))
+                rc, text = self.run_script(out, home, 'p1', '--plan', '-JHEADER_DATA_DIR=data\\missing')
+                self.assertEqual(rc, 0, text)
+                self.assertIn('可変ヘッダのフォルダ: data\\missing', text)
+                missing = sorted(re.findall(r'\[警告\] テストデータがありません: .*?（(API\w+)）', text))
+                self.assertEqual(missing, ['API01_HEADER_FILE_2', 'API02_HEADER_FILE', 'API02_HEADER_FILE_1'], text)
+                self.assertIn('data/missing/two_users.csv', text.replace('\\', '/'))
+                self.assertIn('User-ID: （ファイルがありません: data/missing/two_users.csv）', text.replace('\\', '/'))
+                self.assertNotIn('data/missing/one.csv', text.replace('\\', '/'))
+                (out / 'data' / 'one.csv').unlink()
+                rc, text = self.run_script(out, home, 'p1', '--plan', '-JHEADER_DATA_DIR=data/alt')
+                self.assertEqual(rc, 0, text)
+                missing = sorted(re.findall(r'\[警告\] テストデータがありません: .*?（(API\w+)）', text))
+                self.assertEqual(missing, ['API01_DATA_FILE_1'], text)
+            finally:
+                del self.STEM
+
     def check_env_properties_errors(self):
         # props/*_env.properties に存在しない JAVA_HOME や不正な HEAP がある場合、JMeter 起動前にエラー終了する
         with workdir() as td:
@@ -1744,6 +1792,9 @@ class ShellRunScriptTests(RunScriptCase):
     def test_pattern_header_files(self):
         self.check_pattern_header_files()
 
+    def test_header_data_dir_switches_header_csv_folder(self):
+        self.check_header_data_dir_switches_header_csv_folder()
+
     def test_perf_manual_plan(self):
         self.check_manual_plan()
 
@@ -1872,6 +1923,9 @@ class WindowsRunScriptTests(RunScriptCase):
 
     def test_pattern_header_files(self):
         self.check_pattern_header_files()
+
+    def test_header_data_dir_switches_header_csv_folder(self):
+        self.check_header_data_dir_switches_header_csv_folder()
 
     def test_perf_manual_plan(self):
         self.check_manual_plan()

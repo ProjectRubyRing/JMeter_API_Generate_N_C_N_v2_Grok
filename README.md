@@ -10,6 +10,23 @@ REST API の定義（URL・HTTP メソッド・クエリパラメータ・ヘッ
 
 詳しい使い方は **`docs/JMeter_Usage_Guide.xlsx`**（Meiryo UI・モノトーン）または **`docs/JMeter_Usage_Guide.md`** を参照してください。
 
+## 追加: 可変ヘッダ CSV のフォルダを実行時に一斉に切り替える（`HEADER_DATA_DIR`）
+
+User-ID などの可変ヘッダ CSV は、`api_definition.xlsx` / `api_definition.csv`（「ヘッダデータ」シート・「入力パターン」の「ヘッダデータファイル」）に書いたパスのファイルを読みます。性能試験の実行時に、そのファイル名はそのまま、フォルダだけを 1 つのパラメータで切り替えられます。
+
+```text
+./run/run_JMX名.sh p1 -JHEADER_DATA_DIR=data/user_b
+run\run_JMX名.bat p1 -JHEADER_DATA_DIR=data/user_b
+```
+
+例: 定義が `data/API03_headers.csv` のとき、`-JHEADER_DATA_DIR=data/user_b` なら `data/user_b/API03_headers.csv` を読みます。`APIxx_HEADER_FILE` と `APIxx_HEADER_FILE_1`～`N` がすべて同じフォルダに切り替わります。相対パスは JMX のフォルダ基準です。`\` と `/` のどちらでも書けます。未指定のときは、これまでどおり定義のパスを読みます。
+
+- 個別の `-JAPIxx_HEADER_FILE` でファイル名を変えた場合も、フォルダは `HEADER_DATA_DIR` に置き換わります（`data/alt/そのファイル名.csv`）。
+- ヘッダをボディと同じ CSV に入れている場合は `APIxx_DATA_FILE` のままです（フォルダ切り替えの対象外）。
+- 既に配置した `run/` のスクリプトも、追加の JMeter オプションとして `-JHEADER_DATA_DIR=…` を渡せば、作り直した JMX が読む CSV は切り替わります。開始前の「テストデータがありません」の確認も切り替えたフォルダを見るのは、この版で生成した実行スクリプトです（`run/` を作り直す場合は、これまでのとおり `run/` を削除してから generate）。ヘルパー（`run/*_helper.bat`）は差し替え不要です。`EXTRA_ARGS` に `-JHEADER_DATA_DIR=data/user_b` を書けます。
+- `check-data` も同じプロパティを見ます（`-JHEADER_DATA_DIR=…` / `-Prop HEADER_DATA_DIR=…`）。
+- 実行計画の「API別 送信量とスレッド数」の各 API の次の行に、その API が読む User-ID を表示します（先頭の値とヘッダ CSV のパス。`HEADER_DATA_DIR` で切り替えた後のパスです。ファイルが無い場合はその旨。User-ID 列が無いヘッダ CSV は列名と先頭の値。可変ヘッダ CSV が無い API は「可変ヘッダ CSV なし」）。作り直した `headers.csv` が呼び出されるかは、この行で確認します。
+
 ## 修正: check-data のオフライン解析で呼出の順から行を決めない・レポートの度数分布の区間名とスパイクの集計グループの所見
 
 ### check-data（`--result-dir` / `-ResultDir` で既存の JTL を解析する場合）
