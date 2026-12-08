@@ -216,7 +216,7 @@ PERF_STEADY_SUMMARY_ONLY=1 ./run/run_STb4_FullPerfCapa.sh p2 --yes
   - 実行中および終了処理中に `[進捗] [実行中]`（`STEADY_SUMMARY_ONLY` 適用後の定常時は抑止）・`[終了処理 1/4～4/4]`（環境変数 `PERF_PROGRESS_SEC`、既定 10 秒）を表示し、全区間終了時は低頻度 API のタイマー待機を即時起床（`perf-end-wakeup`）して速やかに終了処理へ移行します。
   - `OutOfMemoryError` や HTML レポート生成失敗を自動検知し、正常終了時は `[完了] すべての処理が正常に終了しました（終了コード 0）。このコンソールは閉じて大丈夫です。` バナーを表示します。
 - **`perf_manual` 構成の運用性向上**:
-  - 立ち上げ起動時に `steady` 操作用の別コンソールを自動起動します（抑止する場合は `--no-steady-console` または `PERF_NO_STEADY_CONSOLE=1`）。
+  - 定常稼働の指示待ちになった時点で `steady` 操作用の別コンソールを自動起動します（監視用コンソールとの取り違え防止のため、作業指示用コンソールは黄背景・黒文字で表示。抑止する場合は `--no-steady-console` または `PERF_NO_STEADY_CONSOLE=1`）。
   - `steady` の対話確認中に `r` を入力して最新状況を再読込できます。また待機中の予期せぬ終了時のやり直し警告や `on_sample_error` 警告を追加しました。
 - **`jmeter_csv_editor.bat` のデータ分析機能（`-Analyze`）**:
   - `-AutoAdd` / `-UpdateColumn` に加え、フォルダ内 CSV の値分布・重複を分析して Excel 出力できる `-Analyze` を追加しました。
