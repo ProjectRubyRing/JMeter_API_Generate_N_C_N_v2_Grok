@@ -22,7 +22,7 @@
 #   流れ   : (1) 実行計画（負荷・送信する API・API 別のスレッド数とその決め方・接続先・定常稼働への移行のしかた・ウォームアップ）を表示 → (2) y を入力すると開始
 #            → (2b) ウォームアップ（設定した場合だけ。RESULT: OK の場合だけ次へ）
 #            → (3) JMeter を実行: Ramp-Up でスレッドを順に起動し、その後は 1 段目の負荷のまま定常稼働の指示を待つ（最大 STARTUP_WAIT_SEC 秒）
-#                  ・定常稼働の指示待ちの状態になると、実行コマンド付きの steady 用別コンソールを自動で起動する（--no-steady-console で無効化可）
+#                  ・定常稼働の指示待ちの状態になると、実行コマンド付きの steady 用別コンソール（黄背景・黒文字）を自動で起動する（--no-steady-console で無効化可）
 #                  ・コンソールの [監視] の行で、API 別の Active スレッド数とその推移・送信量の達成率・平均応答時間・スレッドの使用率と、
 #                    立ち上がりの判定（全スレッドの起動・送信量が目標の ±TOLERANCE_PCT%・エラー率 READY_ERROR_PCT% 以下 を READY_COUNT 回続けて満たすと ◎）を確認する
 #                  ・OK と判断したら、別のウインドウで run\run_STb4_FullPerfCapa.bat steady を実行する → 負荷を止めずに定常稼働（評価区間 HOLD_SEC 秒）へ移行
@@ -404,16 +404,69 @@ function Start-SteadyConsole([string]$runId1) {
         $safeTitle = ($Stem + ' ' + $runId1) -replace '["&|<>^%]', ''
         $cpsi = New-Object System.Diagnostics.ProcessStartInfo
         $cpsi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
-        $cpsi.Arguments = '/d /s /k "title steady - ' + $safeTitle + ' && call ' + (Quote-WinArg ('run\run_' + $Stem + '.bat')) + ' steady ' + (Quote-WinArg $runId1) + ' --auto-console"'
+        $cpsi.Arguments = '/t:E0 /d /s /k "title [作業指示] steady - ' + $safeTitle + ' & color E0 & call ' + (Quote-WinArg ('run\run_' + $Stem + '.bat')) + ' steady ' + (Quote-WinArg $runId1) + ' --auto-console"'
         $cpsi.WorkingDirectory = $baseDir
         $cpsi.UseShellExecute = $true
         [void][System.Diagnostics.Process]::Start($cpsi)
-        Write-Host ('[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（実行コマンド: ' + $steadyCmd + '）')
+        Write-Host ('[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（作業指示用: 黄背景・黒文字 ／ 実行コマンド: ' + $steadyCmd + '）')
         return $true
     } catch {
         Write-Host ('[警告] steady 実行用の別コンソールを自動起動できませんでした（' + $_.Exception.Message + '）。別のウインドウで ' + $steadyCmd + ' を手動で実行してください。')
         return $false
     }
+}
+function Set-SteadyConsoleTheme([string]$runId1) {
+    # 自動起動した定常稼働指示用コンソールの背景色・文字色・タイトルを変更し、監視用コンソールとの取り違えを防ぐ
+    if ([System.IO.Path]::DirectorySeparatorChar -ne [char]'\') { return }
+    try {
+        if ([Console]::IsOutputRedirected) { return }
+    } catch { return }
+    $titleText = '[作業指示] steady - ' + $Stem
+    if ($runId1 -ne '') { $titleText += ' ' + $runId1 }
+    try { $Host.UI.RawUI.WindowTitle = $titleText } catch { }
+    try {
+        $Host.UI.RawUI.BackgroundColor = [System.ConsoleColor]::Yellow
+        $Host.UI.RawUI.ForegroundColor = [System.ConsoleColor]::Black
+    } catch { }
+    try {
+        [Console]::BackgroundColor = [System.ConsoleColor]::Yellow
+        [Console]::ForegroundColor = [System.ConsoleColor]::Black
+    } catch { }
+    if (-not [string]::IsNullOrEmpty($env:WT_SESSION)) {
+        try {
+            if (-not ('PerfWinConsole' -as [type])) {
+                Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class PerfWinConsole {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+}
+"@ -ErrorAction Stop
+            }
+            $hOut = [PerfWinConsole]::GetStdHandle(-11)
+            if ($hOut -ne [IntPtr]::Zero -and $hOut.ToInt64() -ne -1) {
+                [uint32]$outMode = 0
+                if ([PerfWinConsole]::GetConsoleMode($hOut, [ref]$outMode)) {
+                    if (($outMode -band [uint32]0x0004) -eq 0) {
+                        [void][PerfWinConsole]::SetConsoleMode($hOut, ($outMode -bor [uint32]0x0004))
+                        [void][PerfWinConsole]::GetConsoleMode($hOut, [ref]$outMode)
+                    }
+                    if (($outMode -band [uint32]0x0004) -ne 0) {
+                        $esc = [string][char]27
+                        $bel = [string][char]7
+                        [Console]::Write($esc + ']11;#F9F1A5' + $bel + $esc + ']10;#0C0C0C' + $bel)
+                        [Console]::Out.Flush()
+                    }
+                }
+            }
+        } catch { }
+    }
+    try { Clear-Host } catch { }
 }
 function Get-GateStateText($st) {
     $s = Get-GateField $st 'STATE'
@@ -461,10 +514,12 @@ function Invoke-Gate([string]$cmd, [string]$runIdArg, [bool]$yes, [bool]$autoCon
     if ($autoConsole) {
         # 自動起動コンソールからは PERF_YES=1 等を引き継いで自動移行させない（必ず人の y 入力を待つ）
         $yes = $false
+        Set-SteadyConsoleTheme $runIdArg
         $shownRun = if ($runIdArg -ne '') { ' ' + $runIdArg } else { '' }
         $runCmd = 'run\run_' + $Stem + '.bat ' + $cmd + $shownRun
         Write-Host '=========================================================================='
         Write-Host '[定常稼働の指示用コンソール（自動起動）]'
+        Write-Host '  用途         : 作業指示用コンソール（監視用コンソールと区別するため黄背景・黒文字で表示）'
         if ($runIdArg -ne '') { Write-Host ('  RUN_ID       : ' + $runIdArg) }
         Write-Host ('  実行コマンド : ' + $runCmd)
         Write-Host ('  状況の確認   : run\run_' + $Stem + '.bat status' + $shownRun)
@@ -1488,7 +1543,7 @@ if ($manualOk) {
     if ($noSteadyConsole) {
         Say 'steady 用コンソール: 自動起動しません（--no-steady-console / PERF_NO_STEADY_CONSOLE=1）'
     } else {
-        Say 'steady 用コンソール: 定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します（無効化: --no-steady-console）'
+        Say 'steady 用コンソール: 定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します（作業指示用: 黄背景・黒文字 ／ 無効化: --no-steady-console）'
     }
 } else {
     Say '[エラー] この JMX は perf_manual 構成ではありません（定常稼働の指示を待つ処理・プロパティ STARTUP_WAIT_SEC がありません）。設定 jmx_structure を perf_manual にして generate で生成し直すか、perf 構成の実行スクリプトで実行してください'
@@ -1684,7 +1739,7 @@ if ($debugMode) {
 Say ('定常稼働の指示    : [監視] の表示で立ち上がりを確認して OK なら、別のウインドウで run\run_' + $Stem + '.bat steady を実行してください')
 Say ('                    （状況の確認だけ: run\run_' + $Stem + '.bat status ／ 中止: run\run_' + $Stem + '.bat stop。指示が無いまま ' + $startAt.AddSeconds($rampSec + $waitSec).ToString('yyyy-MM-dd HH:mm:ss', $Inv) + ' を過ぎると試験を終了します）')
 if (-not $noSteadyConsole) {
-    Say ('                    （定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します。手動で実行する場合は run\run_' + $Stem + '.bat steady ' + $runId + '）')
+    Say ('                    （定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソール（黄背景・黒文字）を自動で起動します。手動で実行する場合は run\run_' + $Stem + '.bat steady ' + $runId + '）')
 }
 Write-Host ('  途中で止める場合は、別のウインドウで run\run_' + $Stem + '.bat stop、または ' + $jmHome + '\bin\shutdown.cmd（実行中のリクエストの完了を待って停止。集計 CSV も出力）')
 Write-Host '  を実行してください（Ctrl+C・ウインドウを閉じて止めると、集計 CSV・HTML レポート・zip は作られません）。'

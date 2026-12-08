@@ -21,7 +21,7 @@
 #   流れ   : (1) 実行計画（負荷・送信する API・API 別のスレッド数とその決め方・接続先・定常稼働への移行のしかた・ウォームアップ）を表示 → (2) y を入力すると開始
 #            → (2b) ウォームアップ（設定した場合だけ。RESULT: OK の場合だけ次へ）
 #            → (3) JMeter を実行: Ramp-Up でスレッドを順に起動し、その後は 1 段目の負荷のまま定常稼働の指示を待つ（最大 STARTUP_WAIT_SEC 秒）
-#                  ・定常稼働の指示待ちの状態になると、実行コマンド付きの steady 用別コンソールを自動で起動する（--no-steady-console で無効化可）
+#                  ・定常稼働の指示待ちの状態になると、実行コマンド付きの steady 用別コンソール（黄背景・黒文字）を自動で起動する（--no-steady-console で無効化可）
 #                  ・コンソールの [監視] の行で、API 別の Active スレッド数とその推移・送信量の達成率・平均応答時間・スレッドの使用率と、
 #                    立ち上がりの判定（全スレッドの起動・送信量が目標の ±TOLERANCE_PCT%・エラー率 READY_ERROR_PCT% 以下 を READY_COUNT 回続けて満たすと ◎）を確認する
 #                  ・OK と判断したら、別の端末で ./run/run_STb4_FullPerfCapa.sh steady を実行する → 負荷を止めずに定常稼働（評価区間 HOLD_SEC 秒）へ移行
@@ -131,8 +131,8 @@ launch_steady_console() {
       if command -v cygpath >/dev/null 2>&1; then win_base="$(cygpath -w "$BASE_DIR")"; fi
       safe_title="$(printf '%s %s' "STb4_FullPerfCapa" "$rid" | tr -d '"&|<>^%')"
       if [ -f "${BASE_DIR}/run/run_STb4_FullPerfCapa.bat" ]; then
-        if MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c start "steady - ${safe_title}" /D "$win_base" cmd.exe /d /k call "run\\run_STb4_FullPerfCapa.bat" steady "${rid}" --auto-console >/dev/null 2>&1; then
-          echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（実行コマンド: run\\run_STb4_FullPerfCapa.bat steady ${rid}）"
+        if MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c start "steady - ${safe_title}" /D "$win_base" cmd.exe /t:E0 /d /k call "run\\run_STb4_FullPerfCapa.bat" steady "${rid}" --auto-console >/dev/null 2>&1; then
+          echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（作業指示用: 黄背景・黒文字 ／ 実行コマンド: run\\run_STb4_FullPerfCapa.bat steady ${rid}）"
           return 0
         fi
       fi
@@ -141,26 +141,26 @@ launch_steady_console() {
     return 0
   fi
   if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && { [ -t 0 ] || [ "${PERF_FORCE_STEADY_CONSOLE:-0}" = "1" ]; }; then
-    sh_snippet='cd "$_SC_DIR" && ./run/run_STb4_FullPerfCapa.sh steady "$_SC_RID" --auto-console; exec "${SHELL:-bash}"'
+    sh_snippet='unset TMUX TMUX_PANE; cd "$_SC_DIR" && ./run/run_STb4_FullPerfCapa.sh steady "$_SC_RID" --auto-console; exec "${SHELL:-bash}"'
     if command -v x-terminal-emulator >/dev/null 2>&1; then
-      _SC_DIR="$BASE_DIR" _SC_RID="$rid" x-terminal-emulator -T "steady - STb4_FullPerfCapa ${rid}" -e bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
-      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（実行コマンド: ${steady_cmd}）"
+      _SC_DIR="$BASE_DIR" _SC_RID="$rid" x-terminal-emulator -T "[作業指示] steady - STb4_FullPerfCapa ${rid}" -e bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
+      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（作業指示用: 黄背景・黒文字 ／ 実行コマンド: ${steady_cmd}）"
       return 0
     elif command -v gnome-terminal >/dev/null 2>&1; then
-      _SC_DIR="$BASE_DIR" _SC_RID="$rid" gnome-terminal --title="steady - STb4_FullPerfCapa ${rid}" -- bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
-      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（実行コマンド: ${steady_cmd}）"
+      _SC_DIR="$BASE_DIR" _SC_RID="$rid" gnome-terminal --title="[作業指示] steady - STb4_FullPerfCapa ${rid}" -- bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
+      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（作業指示用: 黄背景・黒文字 ／ 実行コマンド: ${steady_cmd}）"
       return 0
     elif command -v konsole >/dev/null 2>&1; then
       _SC_DIR="$BASE_DIR" _SC_RID="$rid" konsole --workdir "$BASE_DIR" -e bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
-      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（実行コマンド: ${steady_cmd}）"
+      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（作業指示用: 黄背景・黒文字 ／ 実行コマンド: ${steady_cmd}）"
       return 0
     elif command -v xfce4-terminal >/dev/null 2>&1; then
-      _SC_DIR="$BASE_DIR" _SC_RID="$rid" xfce4-terminal --title="steady - STb4_FullPerfCapa ${rid}" -x bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
-      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（実行コマンド: ${steady_cmd}）"
+      _SC_DIR="$BASE_DIR" _SC_RID="$rid" xfce4-terminal --title="[作業指示] steady - STb4_FullPerfCapa ${rid}" -x bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
+      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（作業指示用: 黄背景・黒文字 ／ 実行コマンド: ${steady_cmd}）"
       return 0
     elif command -v xterm >/dev/null 2>&1; then
-      _SC_DIR="$BASE_DIR" _SC_RID="$rid" xterm -T "steady - STb4_FullPerfCapa ${rid}" -e bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
-      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（実行コマンド: ${steady_cmd}）"
+      _SC_DIR="$BASE_DIR" _SC_RID="$rid" xterm -T "[作業指示] steady - STb4_FullPerfCapa ${rid}" -bg '#F9F1A5' -fg '#0C0C0C' -e bash -c "$sh_snippet" </dev/null >/dev/null 2>&1 &
+      echo "[自動起動] 定常稼働の指示待ちになったため、steady 実行用の別コンソールを起動しました（作業指示用: 黄背景・黒文字 ／ 実行コマンド: ${steady_cmd}）"
       return 0
     fi
   fi
@@ -232,6 +232,33 @@ gate_steady_notices() {
     echo "[注意] 立ち上がりの条件をまだ満たしていません（続けて満たした回数 ${rn} / ${rd}）。このまま移行すると、評価区間の送信量が目標に届かない可能性があります。"
   fi
 }
+apply_steady_console_theme() {
+  # $1 = RUN_ID。自動起動した定常稼働指示用コンソールの背景色・文字色・タイトルを変更し、監視用コンソールとの取り違えを防ぐ
+  # 標準出力が端末に接続されている場合だけ適用する（パイプ・リダイレクト時は制御文字を出さない）
+  local rid="${1:-}" title_txt
+  [ -t 1 ] || return 0
+  case "${TERM:-}" in ''|dumb) return 0 ;; esac
+  title_txt="[作業指示] steady - STb4_FullPerfCapa${rid:+ ${rid}}"
+  title_txt="${title_txt//[[:cntrl:]]/}"
+  if [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1; then
+    case "${TERM:-}" in
+      tmux*|screen*)
+        tmux select-pane -t "$TMUX_PANE" -P 'bg=#f9f1a5,fg=#0c0c0c' -T "$title_txt" >/dev/null 2>&1 || true
+        printf '\033[2J\033[H'
+        return 0
+        ;;
+    esac
+  fi
+  case "${TERM:-}" in
+    linux|linux-*)
+      printf '\033[43;30m\033[2J\033[H'
+      ;;
+    *)
+      # OSC 0 (タイトル) + OSC 11 (背景色: 淡い黄 #F9F1A5) + OSC 10 (文字色: 黒 #0C0C0C) + 画面クリア
+      printf '\033]0;%s\007\033]11;#F9F1A5\007\033]10;#0C0C0C\007\033[2J\033[H' "$title_txt"
+      ;;
+  esac
+}
 gate_run() {
   # $1 = steady / status / stop、$2 = RUN_ID（空 = 実行中の試験を探す）。戻り値 = 終了コード
   local cmd="$1" rid="$2" now f t r upd nlive=0 lfile="" ltext="" bestu=-1 bfile="" btext="" ids="" state flag q ans ack w t2 s2
@@ -239,10 +266,12 @@ gate_run() {
   if [ "$AUTO_CONSOLE" = "1" ]; then
     # 自動起動コンソールからは PERF_YES=1 等を引き継いで自動移行させない（必ず人の y 入力を待つ）
     ASSUME_YES=0
+    apply_steady_console_theme "$rid"
     shown_run="${rid:+ ${rid}}"
     run_cmd="./run/run_STb4_FullPerfCapa.sh ${cmd}${shown_run}"
     echo "=========================================================================="
     echo "[定常稼働の指示用コンソール（自動起動）]"
+    echo "  用途         : 作業指示用コンソール（監視用コンソールと区別するため黄背景・黒文字で表示）"
     [ -n "$rid" ] && echo "  RUN_ID       : ${rid}"
     echo "  実行コマンド : ${run_cmd}"
     echo "  状況の確認   : ./run/run_STb4_FullPerfCapa.sh status${shown_run}"
@@ -1279,7 +1308,7 @@ if [ "$MANUAL_OK" = "1" ]; then
   if [ "$NO_STEADY_CONSOLE" = "1" ]; then
     say "steady 用コンソール: 自動起動しません（--no-steady-console / PERF_NO_STEADY_CONSOLE=1）"
   else
-    say "steady 用コンソール: 定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します（無効化: --no-steady-console）"
+    say "steady 用コンソール: 定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します（作業指示用: 黄背景・黒文字 ／ 無効化: --no-steady-console）"
   fi
 else
   say "[エラー] この JMX は perf_manual 構成ではありません（定常稼働の指示を待つ処理・プロパティ STARTUP_WAIT_SEC がありません）。設定 jmx_structure を perf_manual にして generate で生成し直すか、perf 構成の実行スクリプトで実行してください"
@@ -1427,7 +1456,7 @@ fi
 say "定常稼働の指示    : [監視] の表示で立ち上がりを確認して OK なら、別の端末で ./run/run_STb4_FullPerfCapa.sh steady を実行してください"
 say "                    （状況の確認だけ: ./run/run_STb4_FullPerfCapa.sh status ／ 中止: ./run/run_STb4_FullPerfCapa.sh stop。指示が無いまま $(at_time "$((START_EPOCH + RAMP_SEC + WAIT_SEC))" '+%Y-%m-%d %H:%M:%S') を過ぎると試験を終了します）"
 if [ "$NO_STEADY_CONSOLE" != "1" ]; then
-  say "                    （定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します。手動で実行する場合は ./run/run_STb4_FullPerfCapa.sh steady ${RUN_ID}）"
+  say "                    （定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソール（黄背景・黒文字）を自動で起動します。手動で実行する場合は ./run/run_STb4_FullPerfCapa.sh steady ${RUN_ID}）"
 fi
 echo "  途中で止める場合は、別の端末で ./run/run_STb4_FullPerfCapa.sh stop、または ${JMETER_HOME}/bin/shutdown.sh（実行中のリクエストの完了を待って停止。集計 CSV も出力）"
 echo "  を実行してください（Ctrl+C・端末の切断で止めると、集計 CSV と HTML レポートは作られません）。"

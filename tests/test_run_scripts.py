@@ -1158,6 +1158,7 @@ class RunScriptCase(unittest.TestCase):
             rc, text = self.run_manual(out, home, 'p1', '--plan')
             self.assertEqual(rc, 0, text)
             self.assertIn('steady 用コンソール: 定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します', text)
+            self.assertIn('作業指示用: 黄背景・黒文字', text)
             for extra_args, extra_env in ((['--no-steady-console'], {}), ([], {'PERF_NO_STEADY_CONSOLE': '1'})):
                 rc, text = self.run_manual(out, home, 'p1', '--plan', *extra_args, env=extra_env)
                 self.assertEqual(rc, 0, text)
@@ -1215,10 +1216,13 @@ class RunScriptCase(unittest.TestCase):
             rc, text = self.run_manual(out, home, 'steady', rid3, '--auto-console', stdin='n\n', env={'PERF_YES': '1'})
             self.assertEqual(rc, 2, text)
             self.assertIn('[定常稼働の指示用コンソール（自動起動）]', text)
+            self.assertIn('作業指示用コンソール（監視用コンソールと区別するため黄背景・黒文字で表示）', text)
             self.assertIn('RUN_ID       : ' + rid3, text)
             self.assertIn('実行コマンド : ', text)
             self.assertIn('steady ' + rid3, text)
             self.assertIn('> ', text)
+            self.assertNotIn('\x1b]11;', text, 'パイプ出力に制御文字を出してはいけません')
+            self.assertNotIn('\x1b]10;', text, 'パイプ出力に制御文字を出してはいけません')
             self.assertFalse((res3 / ('steady_%s.flag' % rid3)).exists(), '自動起動コンソールは PERF_YES=1 でも自動移行してはいけません')
 
     def _norm_path_for_compare(self, p):
@@ -1759,6 +1763,164 @@ class ShellRunScriptTests(RunScriptCase):
     def test_perf_manual_steady_console_auto_launch(self):
         self.check_manual_steady_console_auto_launch()
 
+    @unittest.skipIf(WINDOWS, 'POSIX PTY / Linux 端末向けテスト')
+    def test_perf_manual_steady_console_theme_tty_and_launcher(self):
+        import pty
+        import select
+
+        def run_in_pty(cmd, cwd, env, send_bytes=b'n\n', timeout=20.0):
+            master_fd, slave_fd = pty.openpty()
+            try:
+                proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True)
+                os.close(slave_fd)
+                slave_fd = -1
+                chunks = []
+                sent = False
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    rlist, _, _ = select.select([master_fd], [], [], 0.1)
+                    if rlist:
+                        try:
+                            data = os.read(master_fd, 4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        chunks.append(data)
+                        joined = b''.join(chunks)
+                        if not sent and b'[y/r/N]:' in joined:
+                            os.write(master_fd, send_bytes)
+                            sent = True
+                    elif proc.poll() is not None:
+                        break
+                proc.wait(timeout=10)
+                while True:
+                    rlist, _, _ = select.select([master_fd], [], [], 0.05)
+                    if not rlist:
+                        break
+                    try:
+                        data = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+                return proc.returncode, b''.join(chunks).decode('utf-8', 'replace')
+            finally:
+                if slave_fd >= 0:
+                    os.close(slave_fd)
+                os.close(master_fd)
+
+        with workdir() as td:
+            out, home = generate_stb4_manual(td), make_jmeter(td)
+            rid = 'P1_20260101_120000'
+            res = out / 'results' / rid
+            gate_status(res, rid, 'STARTUP', ready='3/3', age=0)
+            script = str(out / 'run' / ('run_%s.sh' % self.STEM))
+            base_env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE', 'PERF_YES')}
+            base_env['JMETER_HOME'] = str(home)
+
+            # 1) --auto-console + xterm-256color: OSC 0 タイトル・OSC 11 背景色 (#F9F1A5)・OSC 10 文字色 (#0C0C0C)・画面クリアを出力
+            rc, text = run_in_pty([BASH, script, 'steady', rid, '--auto-console'], out, dict(base_env, TERM='xterm-256color'))
+            self.assertEqual(rc, 2, text)
+            self.assertIn('\x1b]0;[作業指示] steady - %s %s\x07' % (self.STEM, rid), text)
+            self.assertIn('\x1b]11;#F9F1A5\x07', text)
+            self.assertIn('\x1b]10;#0C0C0C\x07', text)
+            self.assertIn('\x1b[2J\x1b[H', text)
+            self.assertIn('作業指示用コンソール（監視用コンソールと区別するため黄背景・黒文字で表示）', text)
+
+            # 2) 手動実行（--auto-console なし）では背景色・文字色の変更シーケンスを出さない
+            rc, text = run_in_pty([BASH, script, 'steady', rid], out, dict(base_env, TERM='xterm-256color'))
+            self.assertEqual(rc, 2, text)
+            self.assertNotIn('\x1b]11;', text)
+            self.assertNotIn('\x1b]10;', text)
+
+            # 3) TERM=linux の場合は SGR (黄背景・黒文字) にフォールバックする
+            rc, text = run_in_pty([BASH, script, 'steady', rid, '--auto-console'], out, dict(base_env, TERM='linux'))
+            self.assertEqual(rc, 2, text)
+            self.assertIn('\x1b[43;30m\x1b[2J\x1b[H', text)
+            self.assertNotIn('\x1b]11;', text)
+
+            # 4) TERM=dumb の場合は制御文字を出さない
+            rc, text = run_in_pty([BASH, script, 'steady', rid, '--auto-console'], out, dict(base_env, TERM='dumb'))
+            self.assertEqual(rc, 2, text)
+            self.assertNotIn('\x1b]11;', text)
+            self.assertNotIn('\x1b[43;30m', text)
+
+            # 5) xterm 自動起動経路で -bg '#F9F1A5' -fg '#0C0C0C' と unset TMUX TMUX_PANE が渡ること
+            fake_bin = td / 'fake_bin'
+            fake_bin.mkdir()
+            xterm_log = td / 'xterm_args.json'
+            fake_xterm = fake_bin / 'xterm'
+            fake_xterm.write_text(
+                '#!%s\nimport json, sys\n'
+                'with open(%r, "w", encoding="utf-8") as f:\n'
+                '    json.dump(sys.argv[1:], f, ensure_ascii=False)\n' % (sys.executable, str(xterm_log)),
+                encoding='utf-8')
+            fake_xterm.chmod(0o755)
+            # 他の GUI 端末エミュレータを隠して xterm 分岐を確実に通すため、必要コマンドだけ参照する PATH を作る
+            sys_dirs = [d for d in os.environ.get('PATH', '').split(os.pathsep) if d]
+            shim_bin = td / 'shim_bin'
+            shim_bin.mkdir()
+            blocked = {'x-terminal-emulator', 'gnome-terminal', 'konsole', 'xfce4-terminal', 'xterm'}
+            for d in sys_dirs:
+                p = Path(d)
+                if not p.is_dir():
+                    continue
+                for item in p.iterdir():
+                    if item.name in blocked:
+                        continue
+                    dst = shim_bin / item.name
+                    if not dst.exists():
+                        try:
+                            dst.symlink_to(item)
+                        except OSError:
+                            pass
+            prev = set(self.results(out))
+            rc, text = self.run_manual(out, home, 'p0', '-y', '--no-zip', env={
+                'FAKE_GATE': 'wait_ready_flow',
+                'DISPLAY': ':99',
+                'PERF_FORCE_STEADY_CONSOLE': '1',
+                'PATH': str(fake_bin) + os.pathsep + str(shim_bin),
+            })
+            self.assertEqual(rc, 0, text)
+            run_id = (set(self.results(out)) - prev).pop()
+            # バックグラウンド起動の完了を少し待つ
+            for _ in range(50):
+                if xterm_log.is_file() and xterm_log.stat().st_size > 0:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(xterm_log.is_file(), text)
+            xargs = json.loads(xterm_log.read_text(encoding='utf-8'))
+            self.assertIn('-bg', xargs)
+            self.assertEqual(xargs[xargs.index('-bg') + 1], '#F9F1A5')
+            self.assertIn('-fg', xargs)
+            self.assertEqual(xargs[xargs.index('-fg') + 1], '#0C0C0C')
+            self.assertIn('-T', xargs)
+            self.assertEqual(xargs[xargs.index('-T') + 1], '[作業指示] steady - %s %s' % (self.STEM, run_id))
+            self.assertTrue(any('unset TMUX TMUX_PANE;' in a for a in xargs), xargs)
+            self.assertIn('作業指示用: 黄背景・黒文字', text)
+
+            # 6) tmux ペイン内（TERM=tmux-256color）で --auto-console 実行時にペイン配色が変わること
+            tmux_bin = shutil.which('tmux')
+            if tmux_bin:
+                sock = 'steady_theme_test_%d' % os.getpid()
+                try:
+                    cmd_tmux = 'env TERM=tmux-256color %s %s steady %s --auto-console; sleep 5' % (BASH, script, rid)
+                    subprocess.run([tmux_bin, '-L', sock, 'new-session', '-d', '-s', 's1', cmd_tmux], check=True, cwd=str(out))
+                    style = ''
+                    for _ in range(60):
+                        r = subprocess.run([tmux_bin, '-L', sock, 'show-options', '-p', '-t', 's1', 'window-style'],
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                        if 'bg=#f9f1a5,fg=#0c0c0c' in r.stdout:
+                            style = r.stdout.strip()
+                            break
+                        time.sleep(0.1)
+                    subprocess.run([tmux_bin, '-L', sock, 'send-keys', '-t', 's1', 'n', 'Enter'], check=False)
+                    self.assertIn('bg=#f9f1a5,fg=#0c0c0c', style)
+                finally:
+                    subprocess.run([tmux_bin, '-L', sock, 'kill-server'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def test_perf_manual_sample_syntax(self):
         # output/stb4_manual/run の .sh は構文が正しい
         subprocess.run([BASH, '-n', str(ROOT / 'output' / 'stb4_manual' / 'run' / ('run_%s.sh' % self.STEM))], check=True)
@@ -2249,6 +2411,50 @@ class RunScriptTemplateTests(unittest.TestCase):
             res = subprocess.run([POWERSHELL, '-NoProfile', '-Command', script],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
             self.assertEqual(res.returncode, 0, _decode(res.stdout))
+
+    def test_perf_manual_steady_console_color_templates(self):
+        # perf_manual の自動起動コンソールのみ背景色・文字色（黄背景・黒文字）を設定し、監視用コンソールと区別できること
+        pm = core.PERF['manual']['files']
+        ps1 = pm['run_ps1']
+        for token in (
+            "/t:E0 /d /s /k \"title [作業指示] steady - ",
+            "& color E0 & call ",
+            "function Set-SteadyConsoleTheme([string]$runId1)",
+            "if ([Console]::IsOutputRedirected) { return }",
+            "$Host.UI.RawUI.BackgroundColor = [System.ConsoleColor]::Yellow",
+            "$Host.UI.RawUI.ForegroundColor = [System.ConsoleColor]::Black",
+            "[Console]::BackgroundColor = [System.ConsoleColor]::Yellow",
+            "[Console]::ForegroundColor = [System.ConsoleColor]::Black",
+            "$env:WT_SESSION",
+            "$esc = [string][char]27",
+            "']11;#F9F1A5'",
+            "']10;#0C0C0C'",
+            "try { Clear-Host } catch { }",
+            "Set-SteadyConsoleTheme $runIdArg",
+            "作業指示用コンソール（監視用コンソールと区別するため黄背景・黒文字で表示）",
+        ):
+            self.assertIn(token, ps1, token)
+        # Set-SteadyConsoleTheme は Invoke-Gate より前に定義されていること
+        self.assertLess(ps1.index('function Set-SteadyConsoleTheme'), ps1.index('function Invoke-Gate'))
+
+        sh = pm['run_sh']
+        for token in (
+            'cmd.exe /t:E0 /d /k call ',
+            "unset TMUX TMUX_PANE;",
+            "-bg '#F9F1A5' -fg '#0C0C0C'",
+            'apply_steady_console_theme()',
+            '[ -t 1 ] || return 0',
+            "bg=#f9f1a5,fg=#0c0c0c",
+            "\\033[43;30m\\033[2J\\033[H",
+            "\\033]11;#F9F1A5\\007\\033]10;#0C0C0C\\007",
+            'apply_steady_console_theme "$rid"',
+            '作業指示用コンソール（監視用コンソールと区別するため黄背景・黒文字で表示）',
+        ):
+            self.assertIn(token, sh, token)
+
+        self.assertIn('yellow background, black text', pm['run_bat'])
+        self.assertNotIn('Set-SteadyConsoleTheme', core.PERF['files']['run_ps1'])
+        self.assertNotIn('apply_steady_console_theme', core.PERF['files']['run_sh'])
 
 
 class RunHelperScriptTests(unittest.TestCase):

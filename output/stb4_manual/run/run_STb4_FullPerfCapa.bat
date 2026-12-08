@@ -19,8 +19,9 @@ rem    p0..p3 : shows the plan, asks y/N, runs the warm-up (only when it is set,
 rem             --no-warmup below) and starts JMeter. The threads start (ramp-up)
 rem             and the test waits at the first load factor for the steady order
 rem             (STARTUP_WAIT_SEC at most). Once ready for the steady order, a
-rem             separate console window for "steady" (showing the command) opens
-rem             automatically (disable with --no-steady-console or PERF_NO_STEADY_CONSOLE=1).
+rem             separate console window for "steady" (yellow background, black text,
+rem             showing the command) opens automatically (disable with
+rem             --no-steady-console or PERF_NO_STEADY_CONSOLE=1).
 rem             The console shows the active threads of every API, their history
 rem             and whether the start-up looks stable.
 rem    steady : (from another window) shows the latest status and, after y/N, orders
