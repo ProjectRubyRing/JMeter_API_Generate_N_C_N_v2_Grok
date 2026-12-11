@@ -175,7 +175,7 @@ PowerShell や端末でのコマンド手入力による誤入力（オプショ
 - **マージ処理の内容**:
   - 各 ZIP をパス検証（Zip-Slip 防止）付きで安全に一時展開し、JTL（CSV / TSV / XML）・`jmeter_*.log`（UTF-8 / CP932 自動判別、PowerShell 5.1 / 7 両対応）・`error_detail.xml`・`api_result.log`・`perf_plan`・`perf_windows`・`perf_summary`・`perf_minutely`・`perf_report_cmds`・`statistics.json` をすべて統合します。
   - 一時 JMX 名（`.run_<RUN_ID>__<JMX名>.jmx`）がログに含まれる場合は元の JMX 名へ自動復元します。
-  - 時系列シート・サマリーの同時スレッド数はサーバ単位に集計して合算し、`perf_summary` の小計行（`SUB_M` / `SUB_B_IN` / `SUB_B_SF` / `SUB_B` / `CONT_*` / `TOTAL`）とパーセンタイル（P50 / P90 / P95 / P99）を統合後の全 JTL から再計算します。
+  - 時系列シート・サマリーの同時スレッド数はサーバ単位に集計して合算し、`perf_summary` の小計行（`SUB_M` / `SUB_B_IN` / `SUB_B_SF` / `SUB_B` / `CONT_*` / `TOTAL`）を再集計し、区間の件数が集計 CSV と一致する場合にパーセンタイル（P50 / P90 / P95 / P99）を統合 JTL から再計算します。
   - 「試験情報」シートには **「マージ元 ZIP 一覧」** を追記し、どのサーバの ZIP を統合したかを追跡できます。
 
 ```powershell
@@ -907,8 +907,9 @@ Windows 11 の Windows PowerShell 5.1 / PowerShell 7 で動作し、Excel・追�
   - 説明が登録されていない項目（レポートに表・列を追加した場合など）は、一覧に「説明が未登録です」（太字のバーガンディ）と表示し、実行時に `[WARN]` を出します。説明は `jmeter_report.ps1` の `$script:ItemDescs` に追加します。
 
 - 入力（ファイル名から自動で判別）: standard 構成は `result.jtl`（無い場合は `result_all.jtl`。同じ内容のため二重には集計しません）・`api_result.log`・`error_detail.xml`・`jmeter.log`・`report\statistics.json`、perf 構成は `result_<RUN_ID>.jtl`（`API_ID`・`STAGE_NO`・`PHASE` などの列）・`perf_summary` / `perf_minutely` / `perf_windows_<RUN_ID>.csv`・`perf_plan` / `perf_report_cmds_<RUN_ID>.txt`・`jmeter_<RUN_ID>.log`・`report_all\statistics.json`。XML 形式・見出し行なし・タブ区切りの JTL、JTL が無い場合の `api_result.log` にも対応し、ログの文字コード（UTF-8 / Windows の MS932）は自動で判別します。
-- `result_<RUN_ID>.jtl` を集計する場合、性能試験の集計 CSV・区間時刻表・実行計画・ログは同じ RUN ID のファイルを使用します（複数実行が混在して一意に決まらない場合は別 RUN ID のログも紐付けません）。評価区間の件数の照合は、集計 CSV に各評価ステージの総合計行がそろっている場合に行います。集計 CSV がなく JTL から再計算した場合や複数 ZIP マージ出力（単一送信元 API は集計 CSV、複数送信元 API・小計は統合 JTL から再計算。一部 ZIP のみに `perf_summary` がある場合は全件を統合 JTL から再計算）は、送信量判定シートに算出元を明記し、応答時間のパーセンタイルを小数第 1 位まで表示します。`docs/JMeter_Report_Metrics_Guide.xlsx` も最新仕様に同期しています。
-- 統計値は JTL の全件から計算します。パーセンタイルは JMeter の HTML レポートと同じ算出方法（位置 = p ×（件数 + 1）÷ 100 で補間）です。ただし HTML レポートは API ごとに直近 20,000 件だけで計算するため、件数が 20,000 件を超える API は値が異なります（JMeter 5.6.3 で確認）。
+- `result_<RUN_ID>.jtl` を集計する場合、性能試験の集計 CSV・区間時刻表・実行計画・ログは同じ RUN ID のファイルを使用します（複数実行が混在して一意に決まらない場合は別 RUN ID のログも紐付けません）。評価区間の件数の照合は、集計 CSV に各評価ステージの総合計行がそろっている場合に行います。集計 CSV がなく JTL から再計算した場合や複数 ZIP マージ出力（単一送信元 API は集計 CSV、複数送信元 API・小計は、対応する区間の件数が集計 CSV と一致する場合に統合 JTL から再計算。一部 ZIP のみに `perf_summary` がある場合は全件を統合 JTL から再計算）は、送信量判定シートに算出元を明記し、応答時間のパーセンタイルを小数第 1 位まで表示します。`docs/JMeter_Report_Metrics_Guide.xlsx` も最新仕様に同期しています。
+- `perf_summary` がない場合も、実行計画に載っている API は JTL に実績がなくても 0 件として送信量を判定します。複数 ZIP の統合では、全送信元の `perf_minutely` にデータ行がある場合に 1 分値の合計と最大乖離を再計算します。
+- 集計に使うタイムスタンプや応答時間が欠けている行、応答時間が負値や整数以外の行は、件数を警告して除外します。統計値は有効な JTL の全件から計算します。パーセンタイルは JMeter の HTML レポートと同じ算出方法（位置 = p ×（件数 + 1）÷ 100 で補間）です。ただし HTML レポートは API ごとに直近 20,000 件だけで計算するため、件数が 20,000 件を超える API は値が異なります（JMeter 5.6.3 で確認）。
 - 判定の既定値: エラー率 ≦ 1%（`-ErrorRateLimit`）、90%tile ≦ 3,000 ms（`-Percentile` / `-ResponseTimeLimit`）、perf 構成の送信量は評価区間で目標 ±5%（`TOLERANCE_PCT`）。問題点（重大 / 警告 / 注意）の判定条件・推奨される対応と、各数値の算出方法・見方は `docs/JMeter_Report_Metrics_Guide.xlsx` を参照してください。
 - 100 万件の JTL（約 140 MB）は約 35 秒で処理します（Windows PowerShell 5.1 で実測）。
 - 説明書は GitHub のコピーボタンでコピーした文字列からも復元できます（`docs/JMeter_Report_Metrics_Guide_base64.txt`）:

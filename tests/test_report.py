@@ -609,6 +609,73 @@ class ReportTests(unittest.TestCase):
             for word in ('送信量', '負荷倍率', 'PERF のログの行', 'プロパティファイルのパス'):
                 self.assertFalse([x for rows in items.values() for x in rows if word in x[1]], word)
 
+    def test_invalid_jtl_values_do_not_change_counts_or_duration(self):
+        with workdir() as td:
+            jtl = td / 'result.jtl'
+            jtl.write_text(
+                'timeStamp,elapsed,label,success\n'
+                f'{T0},100,API01,true\n'
+                ',50,missing_time,true\n'
+                f'{T0 + 100},,missing_elapsed,true\n'
+                f'{T0 + 200},-20,negative_elapsed,true\n'
+                f'{T0 + 300},2.5,fractional_elapsed,true\n'
+                '253402300800000,50,out_of_range_time,true\n'
+                f'{T0 + 400},0,API01,true\n', encoding='utf-8')
+            target = td / 'numeric.xlsx'
+            rc, out = run_report('-i', jtl, '-o', target)
+            self.assertEqual(rc, 0, out)
+            self.assertIn('読み込めない行が 5 行', out)
+            rows = Book(target).rows('API別統計')
+            api = next(r for r in rows.values() if r.get('C') == 'API01' and 'F' in r)
+            self.assertEqual((api['F'], api['I'], api['J'], api['P'], api['Q']), (2, 50, 0, 50, 5))
+
+    def test_xml_and_result_log_skip_invalid_numeric_samples(self):
+        with workdir() as td:
+            jtl = td / 'result.jtl'
+            jtl.write_text(
+                '<testResults>'
+                f'<sample ts="{T0}" t="100" lb="API01" s="true"/>'
+                '<sample t="100" lb="missing_time" s="true"/>'
+                f'<sample ts="{T0 + 100}" t="2.5" lb="bad_elapsed" s="true"/>'
+                f'<sample ts="{T0 + 400}" t="0" lb="API01" s="true"/>'
+                '</testResults>', encoding='utf-8')
+            log = td / 'api_result.log'
+            log.write_text(
+                'time\tstatus\tcode\telapsed\tbytes\tlabel\turl\tthread\n'
+                '2026-11-08 00:00:00.000\tOK\t200\t100\t12\tAPI01\tGET /a\tTG 1-1\n'
+                '\tOK\t200\t100\t12\tmissing_time\tGET /a\tTG 1-1\n'
+                '2026-11-08 00:00:00.200\tOK\t200\t-1\t12\tbad_elapsed\tGET /a\tTG 1-1\n'
+                '2026-11-08 00:00:00.400\tOK\t200\t0\t12\tAPI01\tGET /a\tTG 1-1\n',
+                encoding='utf-8')
+            for source in (jtl, log):
+                with self.subTest(source=source.name):
+                    target = td / f'{source.stem}.xlsx'
+                    rc, out = run_report('-i', source, '-o', target)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn('読み込めない行が 2 行', out)
+                    rows = Book(target).rows('API別統計')
+                    api = next(r for r in rows.values() if r.get('C') == 'API01' and 'F' in r)
+                    self.assertEqual((api['F'], api['I'], api['J'], api['P'], api['Q']), (2, 50, 0, 50, 5))
+
+    def test_large_elapsed_values_preserve_small_variance_and_thresholds(self):
+        with workdir() as td:
+            jtl = td / 'result.jtl'
+            jtl.write_text(
+                'timeStamp,elapsed,label,success\n'
+                f'{T0},2000000000,API01,true\n'
+                f'{T0 + 500},2000000002,API01,true\n'
+                f'{T0 + 1000},2000000002,API02,true\n'
+                f'{T0 + 1500},2000000004,API02,true\n', encoding='utf-8')
+            target = td / 'large.xlsx'
+            rc, out = run_report('-i', jtl, '-o', target, '-ResponseTimeLimit', '2200000000.5', '-ApdexSatisfied', '2000000000')
+            self.assertEqual(rc, 0, out)
+            rows = Book(target).rows('API別統計')
+            by_label = {r['C']: r for r in rows.values() if 'P' in r and r.get('C') in ('API01', 'API02', '全体（合計）')}
+            self.assertEqual(by_label['API01']['P'], 1)
+            self.assertEqual(by_label['API02']['P'], 1)
+            self.assertAlmostEqual(by_label['全体（合計）']['P'], math.sqrt(2))
+            self.assertEqual(by_label['全体（合計）']['W'], 0.625)
+
     def test_headerless_legacy_jtl_counts_samples(self):
         """見出しのない旧形式 JTL（9 列・引用符内カンマ）と、URL なし 16 列を件数どおり集計する。"""
         with workdir() as td:
@@ -834,6 +901,29 @@ class ReportTests(unittest.TestCase):
             self.assertIn('区間', [x[1] for x in items['時系列']])
             self.assertNotIn('1分値推移', items, '1 分値 CSV が無いため、1分値推移シートと項目は無い')
 
+    def test_jtl_fallback_includes_planned_api_without_samples(self):
+        with workdir() as td:
+            folder = td / 'P3_TEST'
+            write_perf(folder)
+            windows = folder / 'perf_windows_P3_TEST.csv'
+            windows.write_text(windows.read_text(encoding='utf-8').replace(
+                '1,EVAL,1.0000,1.0000,1.0000,1.0000,', '1,EVAL,1.0000,1.0000,1.0000,2.0000,'), encoding='utf-8')
+            plan = folder / 'perf_plan_P3_TEST.txt'
+            with plan.open('a', encoding='utf-8') as f:
+                f.write('  API03_IN_背景_未送信 [背景/IN] 100%=1.0000件/s( 3600件/時)  最大倍率時=1.5000件/s'
+                        '  スレッド=2[算出]  1スレッドの送信間隔(最大倍率時)=1.33秒\n')
+            target = td / 'missing_api.xlsx'
+            rc, out = run_report('-i', folder, '-o', target)
+            self.assertEqual(rc, 0, out)
+            book = Book(target)
+            planned = [r for r in book.rows('送信量判定').values() if r.get('C') == 'API03']
+            self.assertEqual(len(planned), 2)
+            for row in planned:
+                self.assertEqual((row['G'], row['H'], row['L']), (1.5, 1.5, 90))
+                self.assertEqual((row['I'], row['J'], row['K'], row['M'], row['N']), (0, -100, 'NG', 0, 0))
+                self.assertIsNone(row.get('P'))
+            self.assertIn('API03_IN_背景_未送信', book.text('サマリー'))
+
     def test_items_of_minutely_sheet(self):
         # perf_minutely（1 分ごとの送信件数）がある perf 構成: 1分値推移シートの列（API の番号・小計）とグラフも出力項目一覧に載る
         import datetime
@@ -963,6 +1053,53 @@ class ReportTests(unittest.TestCase):
     def findings(self, book):
         return dict(((r.get('B'), r.get('C'), r.get('D')), (r.get('F'), r.get('J'))) for r in book.rows('サマリー').values()
                     if r.get('B') in ('重大', '警告', '注意'))
+
+    def test_spike_period_and_densest_window(self):
+        cases = [([17, 47, 77, 107, 137], 180, 30), ([30, 300, 629], 660, None)]
+        with workdir() as td:
+            for peaks, seconds, period in cases:
+                with self.subTest(peaks=peaks):
+                    jtl = td / f'spike_{seconds}.jtl'
+                    jtl.write_text('timeStamp,elapsed,label,success\n' + ''.join(
+                        f'{T0 + sec * 1000 + i * 50},{1000 if sec in peaks else 50},API01,true\n'
+                        for sec in range(seconds) for i in range(12)
+                    ), encoding='utf-8')
+                    rc, out = self._run_ps_harness(
+                        f". '{REPORT}'\n"
+                        "$d = New-Data\n"
+                        f"Read-JtlCsv '{jtl}' $d\n"
+                        "$opt = @{ Pct = 90; RtLimit = 3000; SlowMs = 500; Ttl = 60000; SummInt = 30 }\n"
+                        "$sp = (Get-Analysis $d $opt).Spike\n"
+                        "@{ Period=$sp.Period; Window=$sp.Window; Peaks=@($sp.Events | ForEach-Object { $_.Peak }) }"
+                        " | ConvertTo-Json -Compress\n")
+                    self.assertEqual(rc, 0, out)
+                    result = json.loads(out)
+                    self.assertEqual(result['Peaks'], peaks)
+                    self.assertEqual(result['Period'], period)
+                    start, end = result['Window']
+                    self.assertTrue(start <= peaks[0] <= peaks[-1] <= end)
+                    self.assertEqual(end - start + 1, min(seconds, 600))
+
+    def test_gap_overlap_and_thirds_keep_time_boundaries(self):
+        rc, out = self._run_ps_harness(
+            f". '{REPORT}'\n"
+            "$starts = [long[]]@(1000, 2000, 2000, 5000)\n"
+            "$buckets = @(for ($i = 0; $i -lt 9; $i++) {\n"
+            "    $count = if ($i -in 0,1,2,3,5,6) { 10 } else { 0 }\n"
+            "    @{ Start = $i * 10000; N = $count; Avg = $i * 100; Eff = 10 }\n"
+            "})\n"
+            "$r = Compare-Thirds $buckets 0 90000 10000\n"
+            "@{ OutsideBefore=(Get-StartGapMs $starts 0 999); OutsideAfter=(Get-StartGapMs $starts 5001 6000);"
+            " Edge=(Get-StartGapMs $starts 2000 2000); First=$r.AvgFirst; Last=$r.AvgLast; TpsLast=$r.TpsLast }"
+            " | ConvertTo-Json -Compress\n")
+        self.assertEqual(rc, 0, out)
+        result = json.loads(out)
+        self.assertEqual(result['OutsideBefore'], None)
+        self.assertEqual(result['OutsideAfter'], None)
+        self.assertEqual(result['Edge'], 3000)
+        self.assertEqual(result['First'], 100)
+        self.assertEqual(result['Last'], 600)
+        self.assertAlmostEqual(result['TpsLast'], 1 / 3)
 
     def test_spike_analysis_server_side_periodic_stall(self):
         """毎分 17 秒に IN の API だけが 0.8 秒止まる（サーバ側）: 約 60 秒の周期・毎分 17 秒・処理待ち・IN だけ・JMeter 側の停止なし・
@@ -1521,6 +1658,22 @@ class ReportTests(unittest.TestCase):
                                 '末尾 \\ 付きの引用符フォルダ指定が新規フォルダ出力として扱われること')
                 self.assertFalse((td2 / 'new out dir.xlsx').exists())
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows cmd が必要')
+    def test_bat_preserves_exclamation_mark_in_script_directory_and_args(self):
+        import shutil
+
+        with workdir() as td:
+            app = td / 'report!tools'
+            app.mkdir()
+            shutil.copy2(REPORT, app)
+            shutil.copy2(ROOT / 'jmeter_report.bat', app)
+            (app / 'result!test.jtl').write_text(
+                f'timeStamp,elapsed,label,success\n{T0},25,API01,true\n', encoding='utf-8')
+            cmd = 'cmd.exe /d /v:on /c jmeter_report.bat -i result^^!test.jtl -o output.xlsx'
+            result = subprocess.run(cmd, cwd=app, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertTrue((app / 'output.xlsx').is_file())
+
     def test_audit_bugfix_regressions(self):
         """監査で修正した不具合（FATAL ログ・全件参考 EVAL・DURATION_SEC=0・JTL 内 EVAL の R20 誤検知・XML httpSample・ガイドのフォルダ指定）の回帰検証。"""
         with workdir() as td:
@@ -1859,6 +2012,39 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(r_bat.returncode, 0, r_bat.stdout)
                 self.assertTrue(bat_out.is_file())
                 self.assertTrue((td / 'bat_merged_Items.xlsx').is_file())
+
+    def test_merge_keeps_partial_jtl_and_minutely_out_of_aggregate_metrics(self):
+        with workdir() as td:
+            z1, z2 = td / 'server1.zip', td / 'server2.zip'
+            z2_full = td / 'server2_full.zip'
+            apis = [{'id': 'API01', 'label': 'API01_IN_計測_照会', 'cont': 'IN', 'cat': '計測',
+                     'tps': 2.0, 'threads': 4, 'base_ms': 100}]
+            s1 = self._build_split_perf_zip(z1, 'P3_SRV1', 'server1', 'API01', apis)
+            s2 = self._build_split_perf_zip(z2_full, 'P3_SRV2', 'server2', 'API01',
+                                            [dict(apis[0], base_ms=300)])
+            with zipfile.ZipFile(z2_full) as source, zipfile.ZipFile(z2, 'w') as dest:
+                for name in source.namelist():
+                    if 'perf_minutely_' in name:
+                        continue
+                    data = source.read(name)
+                    if name.endswith('.jtl'):
+                        lines = data.splitlines(keepends=True)
+                        data = b''.join([lines[0]] + [line for line in lines[1:] if b',EVAL,' not in line])
+                        self.assertLess(len(data), sum(map(len, lines)))
+                    dest.writestr(name, data)
+
+            target = td / 'merged.xlsx'
+            rc, out = run_report('-z', f'{z1},{z2}', '-o', target)
+            self.assertEqual(rc, 0, out)
+            book = Book(target)
+            self.assertNotIn('1分値推移', book.names)
+            self.assertIn('perf_minutely', out)
+            rows = book.rows('送信量判定').values()
+            total = next(row for row in rows if row.get('C') == 'TOTAL')
+            self.assertEqual(total['M'], sum(sample[7:9] == (1, 'EVAL') for sample in s1 + s2))
+            self.assertIsNone(total.get('Q'))
+            self.assertIsNone(total.get('U'))
+            self.assertIn('差あり', book.text('試験情報'))
 
     def test_multi_zip_merge_dialog_ui_and_edge_cases(self):
         """複数 ZIP マージの異常系（1件のみ・Zip-Slip・JTL なし）、standard 構成 2 ZIP マージ、WinForms ダイアログ切替 UI を検証する。"""

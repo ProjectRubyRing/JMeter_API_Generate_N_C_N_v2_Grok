@@ -13,7 +13,7 @@ rem         jmeter_report.bat -MergeZip server1.zip,server2.zip,server3.zip -o o
 rem         jmeter_report.bat -Guide
 rem         jmeter_report.bat -Help
 rem ===========================================================================
-setlocal
+setlocal DisableDelayedExpansion
 set "JR_PS1=%~dp0jmeter_report.ps1"
 if not exist "%JR_PS1%" (
   echo [ERROR] jmeter_report.ps1 not found: "%JR_PS1%"
