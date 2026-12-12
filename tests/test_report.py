@@ -1577,12 +1577,12 @@ $mismatch = Merge-PerfSummaries @($other, $other) $null $null $null 5
         self.assertNotIn(b'\n', b64, 'GitHub のコピーボタンで復元できるよう改行なしの 1 行')
         self.assertEqual(base64.b64decode(b64), GUIDE.read_bytes(), 'Base64 の内容が docs の xlsx と一致すること')
 
-    def _run_ps_harness(self, ps_code):
-        """PowerShell ハーネスを一時スクリプトで実行し、(終了コード, 出力) を返す。"""
+    def _run_ps_harness(self, ps_code, shell=None):
+        """PowerShell ハーネスを一時スクリプトで実行し、(終了コード, 出力) を返す（shell: 使う PowerShell。既定は POWERSHELL）。"""
         with workdir() as hd:
             harness = hd / 'harness.ps1'
             harness.write_bytes(b'\xef\xbb\xbf' + ps_code.replace('\r\n', '\n').replace('\n', '\r\n').encode('utf-8'))
-            cmd = [POWERSHELL, '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(harness)]
+            cmd = [shell or POWERSHELL, '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(harness)]
             result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
             try:
                 out = result.stdout.decode('utf-8')
@@ -2709,6 +2709,108 @@ $mismatch = Merge-PerfSummaries @($other, $other) $null $null $null 5
                 zf.writestr('C:/evil.txt', b'x')
             rc8, log8 = run_report('-MergeZip', '%s,%s' % (zp1, bad_zip), '-o', td / 'bad_zip.xlsx')
             self.assertNotEqual(rc8, 0, log8)
+
+    def test_number_display_keeps_nonzero_values_and_drops_signed_zero(self):
+        """文章の数値: 0 でない比率を 0.000%・0%・0.0% と書かず、小さい値ほど大きく表示しない（指定の桁で 0 に丸まる場合は 0 でない桁まで）。
+        表示の桁で 0 に丸まる値は -0.0・+0.0% と書かない（PowerShell 7 の .NET は -0.04 を '-0.0' と書く）。
+        計算した基準（基準の 80% など）は 2 進数の誤差の桁（2000.2400000000002）を書かない。Windows PowerShell 5.1 と PowerShell 7 で同じ表示。"""
+        import shutil
+        ratios = [1e-9, 1e-8, 5e-8, 1e-7, 1e-6, 4e-6, 1e-5, 4e-5, 9e-5, 1e-4, 4e-4, 4.9e-4, 5e-4, 1e-3, 4e-3, 4.9e-3, 5e-3, 1e-2, 0.5, 1.0]
+        ps = ("$ErrorActionPreference = 'Stop'\n. '__REPORT__'\n"
+              "$mono = @{}\n"
+              "foreach ($dec in 0, 1, 2) { $mono[[string]$dec] = @(foreach ($r in @(__RATIOS__)) { Pc $r $dec }) }\n"
+              "@{ Mono = $mono\n"
+              "   Pc = @((Pc 0.0123), (Pc 0), (Pc 0.00005), (Pc 0.000001), (Pc 0.00000001), (Pc 0.004 0), (Pc 0.00004 0), (Pc 0.0004 1), (Pc 0.00009 1), (Pc 0.5 0))\n"
+              "   Sgn = @((SgnPc -0.04), (SgnPc 0.04), (SgnPc 0), (SgnPc 12.34), (SgnPc -0.06), (SgnPc -12.34))\n"
+              "   Num = @((Ms -0.04), (Ms 1234.4), (Ms 12.34), (N1 -0.04), (N0 -0.4), (N2 -0.004), (Tps -0.001), (N1 1234.56))\n"
+              "   Lim = @((Format-Limit (2500.3 * 0.8)), (Format-Limit (1.1 * 0.8)), (Format-Limit 2500.5), (Format-Limit 3000)) } | ConvertTo-Json -Depth 4 -Compress\n"
+              ).replace('__REPORT__', str(REPORT).replace("'", "''")).replace('__RATIOS__', ', '.join(repr(r) for r in ratios))
+        shells = [POWERSHELL]
+        pwsh = shutil.which('pwsh')
+        if pwsh and os.path.normcase(pwsh) != os.path.normcase(POWERSHELL):
+            shells.append(pwsh)
+        for shell in shells:
+            with self.subTest(shell=shell):
+                rc, out = self._run_ps_harness(ps, shell)
+                self.assertEqual(rc, 0, out)
+                result = json.loads(out)
+                for dec, texts in result['Mono'].items():
+                    values = [float(t.rstrip('%')) for t in texts]
+                    self.assertTrue(all(v > 0 for v in values), (dec, texts))
+                    self.assertEqual(values, sorted(values), (dec, texts))
+                self.assertEqual(result['Pc'], ['1.23%', '0.00%', '0.005%', '0.0001%', '0.000001%', '0.4%', '0.004%', '0.04%', '0.01%', '50%'])
+                self.assertEqual(result['Sgn'], ['0.0%', '0.0%', '0.0%', '+12.3%', '-0.1%', '-12.3%'])
+                self.assertEqual(result['Num'], ['0.0 ms', '1,234 ms', '12.3 ms', '0.0', '0', '0.00', '0.00 件/秒', '1,234.6'])
+                self.assertEqual(result['Lim'], ['2000.24', '0.88', '2500.5', '3,000'])
+
+    def test_partial_window_seconds_use_millisecond_bounds(self):
+        """区間の秒数は perf_windows の START_MS / END_MS から求める（DURATION_SEC は C01 が切り捨てた整数秒）。perf_manual の中止の指示で
+        20.9 秒で締めた評価区間の件/秒・目標件数・判定は、Z01 と同じく 20.9 秒で計算する（20 秒で割ると 43 件 → 2.15 件/秒・+7.5%・NG）。
+        集計 CSV の WINDOW_SEC（四捨五入の整数秒）から件/秒を復元するのは、ACTUAL_TPS と小数 4 桁まで一致する場合だけ。"""
+        import time
+        t0 = T0
+        sa, ea = t0 + 10000, t0 + 10000 + 20900
+        label = 'API01_IN_計測_照会'
+
+        def dt(ms):
+            return time.strftime('%Y/%m/%d %H:%M:%S', time.localtime(ms // 1000))
+        with workdir() as td:
+            folder = td / 'PM_CUT'
+            folder.mkdir()
+            (folder / 'perf_windows_PM_CUT.csv').write_text('\r\n'.join([
+                '﻿STAGE_NO,PHASE,FACTOR_M_START,FACTOR_M_END,FACTOR_B_START,FACTOR_B_END,START,END,DURATION_SEC,START_MS,END_MS,REPORT_START_DATE,REPORT_END_DATE',
+                '1,RAMP,0.0000,1.0000,0.0000,1.0000,%s,%s,10,%d,%d,x,y' % (dt(t0), dt(sa), t0, sa),
+                '1,EVAL,1.0000,1.0000,1.0000,1.0000,%s,%s,%d,%d,%d,x,y' % (dt(sa), dt(ea), (ea - sa) // 1000, sa, ea)]) + '\r\n', encoding='utf-8')
+            (folder / 'perf_plan_PM_CUT.txt').write_text('\n'.join([
+                'パターン          : P1_PEAK（ピーク負荷）  (PATTERN=P1)', '負荷倍率（段階）  : 1.0000',
+                '  %-34s [計測/IN] 100%%=   2.0000件/s(     7200件/時)  最大倍率時=   2.0000件/s  スレッド=8[自動]  1スレッドの送信間隔(最大倍率時)=4.00秒' % label]) + '\n',
+                encoding='utf-8')
+            rows = ['timeStamp,elapsed,label,responseCode,success,API_ID,CONTAINER,CATEGORY,STAGE_NO,PHASE']
+            rows += ['%d,100,%s,200,true,API01,IN,計測,1,RAMP' % (t0 + k * 500, label) for k in range(20)]
+            rows += ['%d,100,%s,200,true,API01,IN,計測,1,EVAL' % (sa + k * 20900 // 43, label) for k in range(43)]
+            (folder / 'result_PM_CUT.jtl').write_text('\n'.join(rows) + '\n', encoding='utf-8')
+            out = td / 'pm_cut.xlsx'
+            rc, log = run_report('-i', folder, '-o', out)
+            self.assertEqual(rc, 0, log)
+            book = Book(out)
+            judge = [r for r in book.rows('送信量判定').values() if r.get('B') == 'API' and r.get('F') == label]
+            self.assertEqual(len(judge), 1, book.text('送信量判定'))
+            self.assertAlmostEqual(judge[0]['I'], 43 / 20.9, places=9)
+            self.assertAlmostEqual(judge[0]['J'], (43 / 20.9 - 2) / 2 * 100, places=6)
+            self.assertEqual(judge[0]['K'], 'OK')
+            self.assertAlmostEqual(judge[0]['L'], 41.8, places=9)
+            stage = list(book.rows('ステージ別').values())
+            self.assertTrue(any(r.get('B') == label and isinstance(r.get('E'), float) and abs(r['E'] - 43 / 20.9) < 1e-9 for r in stage),
+                            book.text('ステージ別'))
+            phase = [r for r in stage if r.get('C') == '評価区間（EVAL）']
+            self.assertEqual([(r['F'], r['G']) for r in phase], [(20.9, 43)])
+            self.assertAlmostEqual(phase[0]['H'], 43 / 20.9, places=9)
+
+        ps = ("$ErrorActionPreference = 'Stop'\n. '__REPORT__'\n"
+              "function New-WinRec([string]$stage, [string]$sec, [long]$from, [long]$to) { @{ STAGE_NO = $stage; PHASE = 'EVAL'; DURATION_SEC = $sec; START_MS = [string]$from; END_MS = [string]$to } }\n"
+              "$w = Get-PerfWindows @((New-WinRec '1' '20' __SA__ __EA__), (New-WinRec '2' '25' __SA__ __EA__), @{ STAGE_NO = '3'; PHASE = 'EVAL'; DURATION_SEC = '60' }, (New-WinRec '4' '' __SA__ __EA__))\n"
+              "$m = Merge-PerfWindows @((Get-PerfWindows @(New-WinRec '1' '20' __SA__ __EA__)), (Get-PerfWindows @(New-WinRec '1' '21' __SA__ (__SA__ + 21000))))\n"
+              "$rec = @{ STAGE_NO = '1'; PHASE = 'EVAL'; WINDOW_SEC = '21'; ROW_TYPE = 'API'; API_ID = 'API01'; LABEL = 'API01_x'; CATEGORY = '計測'; CONTAINER = 'IN'\n"
+              "    TARGET_FACTOR = '1.0000'; TARGET_TPS = '2.0000'; TARGET_COUNT = '41.8'; ACTUAL_COUNT = '43'; ACTUAL_TPS = '2.0574'; DEVIATION_PCT = '2.87'; JUDGE = 'OK'; ERROR_COUNT = '0' }\n"
+              "$cut = Get-PerfTotal (Get-PerfRows @($rec)) 'EVAL' 5.0\n"
+              "$rec.WINDOW_SEC = '60'; $rec.TARGET_COUNT = '120.0'; $rec.ACTUAL_COUNT = '121'; $rec.ACTUAL_TPS = '2.0167'\n"
+              "$whole = Get-PerfTotal (Get-PerfRows @($rec)) 'EVAL' 5.0\n"
+              "$rec.ACTUAL_TPS = ''\n"
+              "$noTps = Get-PerfTotal (Get-PerfRows @($rec)) 'EVAL' 5.0\n"
+              "@{ Secs = @($w | ForEach-Object { $_.Sec }); Merged = $m[0].Sec; Cut = $cut.ActualTps; CutDev = $cut.Dev; Whole = $whole.ActualTps; NoTps = $noTps.ActualTps } | ConvertTo-Json -Compress\n"
+              ).replace('__REPORT__', str(REPORT).replace("'", "''")).replace('__SA__', str(sa)).replace('__EA__', str(ea))
+        rc, out = self._run_ps_harness(ps)
+        self.assertEqual(rc, 0, out)
+        result = json.loads(out)
+        # 20.9 秒（DURATION_SEC = 切り捨ての 20）→ 20.9、DURATION_SEC と合わない（25）→ 25、ミリ秒の列なし → 60、DURATION_SEC なし → 20.9
+        self.assertEqual(result['Secs'], [20.9, 25, 60, 20.9])
+        self.assertAlmostEqual(result['Merged'], 20.95)
+        # WINDOW_SEC 21 から復元した 43 ÷ 21 = 2.0476 は ACTUAL_TPS（2.0574）と合わない → ACTUAL_TPS を使う
+        self.assertEqual(result['Cut'], 2.0574)
+        self.assertAlmostEqual(result['CutDev'], 2.87)
+        # 整数秒の区間（121 ÷ 60 = 2.01666…）は、小数 4 桁の ACTUAL_TPS より正確な、件数 ÷ 秒数を使う
+        self.assertAlmostEqual(result['Whole'], 121 / 60, places=12)
+        self.assertAlmostEqual(result['NoTps'], 121 / 60, places=12)
 
 
 if __name__ == '__main__':

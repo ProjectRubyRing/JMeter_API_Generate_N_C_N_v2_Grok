@@ -104,39 +104,57 @@ function OneLine([string]$s, [int]$max = 300) {
     if ($max -gt 0 -and $t.Length -gt $max) { $t = $t.Substring(0, $max) + '…' }
     return $t
 }
+$script:NonZeroDigits = [char[]]'123456789'
+# 数値 → 表示形式（$fmt）の文字列。表示の桁で 0 に丸まる負の値は「-0.0」ではなく「0.0」と書く
+# （PowerShell 7 の .NET は -0.04 を '-0.0' と書き、Windows PowerShell 5.1 は '0.0' と書く。どちらでも同じ表示にする）
+function Format-Num([double]$v, [string]$fmt) {
+    $s = $v.ToString($fmt, $script:Inv)
+    # 0 の数字だけの負の表示（-0・-0.0 など）だけを対象にする（-∞ などの符号は残す）
+    if ($s.Length -gt 1 -and $s[0] -eq [char]'-' -and $s.IndexOf([char]'0') -gt 0 -and $s.IndexOfAny($script:NonZeroDigits) -lt 0) { $s = $s.Substring(1) }
+    return $s
+}
 # 数値 → 整数の表示（3 桁区切り。$null は -）
-function N0($v) { if ($null -eq $v) { return '-' }; return ([double]$v).ToString('#,##0', $script:Inv) }
-# 判定基準は小数指定もそのまま表示する。
+function N0($v) { if ($null -eq $v) { return '-' }; return (Format-Num ([double]$v) '#,##0') }
+# 判定基準は小数指定もそのまま表示する。小数は 15 桁（double の精度）で書く: 計算した値（基準の 80% など）の 2 進数の誤差を、
+# PowerShell 7 の既定（往復できる最短の桁）のように「2000.2400000000002」と書かない
 function Format-Limit([double]$v) {
     if ($v -eq [Math]::Truncate($v)) { return (N0 $v) }
-    return $v.ToString('G', $script:Inv)
+    return $v.ToString('G15', $script:Inv)
 }
 # 数値 → 小数 1 桁の表示（3 桁区切り。$null は -）
-function N1($v) { if ($null -eq $v) { return '-' }; return ([double]$v).ToString('#,##0.0', $script:Inv) }
+function N1($v) { if ($null -eq $v) { return '-' }; return (Format-Num ([double]$v) '#,##0.0') }
 # 数値 → 小数 2 桁の表示（3 桁区切り。$null は -）
-function N2($v) { if ($null -eq $v) { return '-' }; return ([double]$v).ToString('#,##0.00', $script:Inv) }
+function N2($v) { if ($null -eq $v) { return '-' }; return (Format-Num ([double]$v) '#,##0.00') }
 function Ms($v) {
     # 応答時間（ms）の表示: 100ms 以上は整数、未満は小数 1 桁
     if ($null -eq $v) { return '-' }
     $d = [double]$v
-    if ([Math]::Abs($d) -ge 100) { return $d.ToString('#,##0', $script:Inv) + ' ms' }
-    return $d.ToString('#,##0.0', $script:Inv) + ' ms'
+    if ([Math]::Abs($d) -ge 100) { return (Format-Num $d '#,##0') + ' ms' }
+    return (Format-Num $d '#,##0.0') + ' ms'
 }
 function Pc($ratio, [int]$dec = 2) {
-    # 比率（0.0123）→ 1.23%
+    # 比率（0.0123）→ 1.23%。小数 2 桁（既定）の表示では、0.01% 未満は小数 3 桁で書く。
+    # 0 でない値は、指定の桁（$dec）で 0 に丸まる場合（0.000%・0.0%・0% になる場合）、0 でない桁が出るまで桁を増やす
+    # （0.0001% のエラー率を 0.000% と書かない。大きい値ほど 0 と表示されることもない）
     if ($null -eq $ratio) { return '-' }
     $p = [double]$ratio * 100
-    if ($p -gt 0 -and $p -lt 0.01 -and $dec -le 2) { return ($p.ToString('0.000', $script:Inv) + '%') }
-    return ($p.ToString('0.' + ('0' * $dec), $script:Inv) + '%')
+    $d = $dec
+    if ($p -gt 0 -and $p -lt 0.01 -and $d -eq 2) { $d = 3 }
+    $s = Format-Num $p ('0.' + ('0' * $d))
+    while ($p -ne 0 -and $d -lt 12 -and $s.IndexOfAny($script:NonZeroDigits) -lt 0) {
+        $d++
+        $s = Format-Num $p ('0.' + ('0' * $d))
+    }
+    return ($s + '%')
 }
 function SgnPc([double]$pct) {
-    # 変化率（%）→ +12.3%
-    $s = $pct.ToString('0.0', $script:Inv)
-    if ($pct -gt 0) { $s = '+' + $s }
+    # 変化率（%）→ +12.3%。表示の桁で 0.0 に丸まる値は、符号を付けずに 0.0% と書く（+0.0%・-0.0% と書かない）
+    $s = Format-Num $pct '0.0'
+    if ($pct -gt 0 -and $s.IndexOfAny($script:NonZeroDigits) -ge 0) { $s = '+' + $s }
     return $s + '%'
 }
 # スループット（件/秒）の表示
-function Tps($v) { if ($null -eq $v) { return '-' }; return ([double]$v).ToString('#,##0.00', $script:Inv) + ' 件/秒' }
+function Tps($v) { if ($null -eq $v) { return '-' }; return (Format-Num ([double]$v) '#,##0.00') + ' 件/秒' }
 # 1 秒未満の正の秒数 → ミリ秒（0 秒と件数/秒が矛盾して見えないようにする）
 function Get-SubSecondMs([double]$sec) {
     $ms = [int](Round-HalfUp ($sec * 1000))
@@ -3190,12 +3208,21 @@ function Get-PerfRows($records, $plan = $null) {
     return , $list
 }
 # perf_windows の行 → 区間（ステージ・種類・負荷倍率・開始 / 終了時刻）の一覧
+# 区間の秒数（Sec）は START_MS / END_MS（ミリ秒）から求める。DURATION_SEC は C01 が切り捨てた整数秒のため、途中で締めた区間
+# （perf_manual の中止の指示で区切った評価区間など。20.9 秒 → 20）では件/秒・目標件数がずれ、判定が変わることがある（Z01 の集計 CSV は
+# 実際の秒数で計算する）。ミリ秒の列が無い・DURATION_SEC と合わない（切り捨てた値でない）場合は DURATION_SEC のまま
 function Get-PerfWindows($records) {
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($r in $records) {
+        $sec = ParseD $r['DURATION_SEC']
+        $sMs = ParseD $r['START_MS']; $eMs = ParseD $r['END_MS']
+        if ($null -ne $sMs -and $null -ne $eMs -and $sMs -gt 0 -and $eMs -ge $sMs) {
+            $exact = ($eMs - $sMs) / 1000.0
+            if ($null -eq $sec -or [Math]::Floor($exact) -eq $sec) { $sec = $exact }
+        }
         $list.Add(@{ Stage = [int](ParseD $r['STAGE_NO']); Phase = [string]$r['PHASE']; Fm0 = (ParseD $r['FACTOR_M_START']); Fm1 = (ParseD $r['FACTOR_M_END'])
-                Fb0 = (ParseD $r['FACTOR_B_START']); Fb1 = (ParseD $r['FACTOR_B_END']); Start = [string]$r['START']; End = [string]$r['END']; Sec = (ParseD $r['DURATION_SEC'])
-                StartMs = [long](ParseD $r['START_MS']); EndMs = [long](ParseD $r['END_MS']) })
+                Fb0 = (ParseD $r['FACTOR_B_START']); Fb1 = (ParseD $r['FACTOR_B_END']); Start = [string]$r['START']; End = [string]$r['END']; Sec = $sec
+                StartMs = [long]$sMs; EndMs = [long]$eMs })
     }
     return , $list
 }
@@ -3235,9 +3262,15 @@ function Get-PerfTotal($rows, [string]$phase, [double]$tol) {
         }
         # perf_summary の ACTUAL_TPS は小数 4 桁。各送信元の実績件数と区間長から復元して加算する。
         # 統合済みの行は、送信元ごとに区間長が違う場合があるため、そのまま用いる。
+        # WINDOW_SEC は四捨五入した整数秒のため、端数のある区間（途中で締めた区間など）では、件数 ÷ WINDOW_SEC が実際の件/秒と合わない。
+        # 復元した値は、ACTUAL_TPS と小数 4 桁まで一致する場合だけ使う（合わない場合は ACTUAL_TPS。ACTUAL_TPS が無い場合は復元した値）
         $rate = $row.ActualTps
         if ($row.Source -ne 'perf_summary(merged)' -and $null -ne $row.WinSec) {
-            $rate = if ($row.WinSec -gt 0) { Div $row.ActualCount $row.WinSec } else { $null }
+            $restored = if ($row.WinSec -gt 0) { Div $row.ActualCount $row.WinSec } else { $null }
+            if ($null -eq $row.ActualTps -or ($null -ne $restored -and
+                    [Math]::Round([double]$restored, 4, [System.MidpointRounding]::AwayFromZero) -eq [Math]::Round([double]$row.ActualTps, 4, [System.MidpointRounding]::AwayFromZero))) {
+                $rate = $restored
+            }
         }
         if ($null -eq $rate) { $total.ActualTps = $null }
         elseif ($null -ne $total.ActualTps) { $total.ActualTps += $rate }
@@ -6676,7 +6709,8 @@ function Merge-PerfWindows($winLists) {
     $out = New-Object System.Collections.Generic.List[object]
     $sorted = @($map.Values | Sort-Object @{ Expression = { $_.Stage } }, @{ Expression = { if ($phOrd.ContainsKey($_.Phase)) { $phOrd[$_.Phase] } else { 9 } } }, @{ Expression = { $_.StartMs } })
     foreach ($g in $sorted) {
-        $sec = if ($g.SecCnt -gt 0) { Round-HalfUp ($g.SecSum / $g.SecCnt) } else { Round-HalfUp (($g.EndMs - $g.StartMs) / 1000.0) }
+        # 区間の秒数は整数に丸めない（各送信元の秒数は START_MS / END_MS から求めた実際の秒数。Get-PerfWindows）
+        $sec = if ($g.SecCnt -gt 0) { $g.SecSum / $g.SecCnt } else { ($g.EndMs - $g.StartMs) / 1000.0 }
         $out.Add(@{ Stage = $g.Stage; Phase = $g.Phase; Fm0 = $g.Fm0; Fm1 = $g.Fm1; Fb0 = $g.Fb0; Fb1 = $g.Fb1
             Start = $g.Start; End = $g.End; Sec = $sec; StartMs = $g.StartMs; EndMs = $g.EndMs })
     }
