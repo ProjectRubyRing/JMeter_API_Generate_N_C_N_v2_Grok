@@ -609,6 +609,226 @@ class ReportTests(unittest.TestCase):
             for word in ('送信量', '負荷倍率', 'PERF のログの行', 'プロパティファイルのパス'):
                 self.assertFalse([x for rows in items.values() for x in rows if word in x[1]], word)
 
+    def test_limits_include_exact_percent_and_interpolated_response_time(self):
+        with workdir() as td:
+            jtl = td / 'result.jtl'
+            # 90 番目が 100、91 番目が 1100。位置 90.9 の補間値はちょうど 1000。
+            jtl.write_text('timeStamp,elapsed,label,success\n' + ''.join(
+                f'{T0 + k * 100},{100 if k < 90 else 1100},API01,{k >= 7}\n'
+                for k in range(100)), encoding='utf-8')
+            for err_limit, rt_limit, expected in [('7', '1000', '注意'), ('6.9999', '999.9999', 'NG')]:
+                with self.subTest(err_limit=err_limit, rt_limit=rt_limit):
+                    target = td / f'{expected}.xlsx'
+                    rc, out = run_report('-i', jtl, '-o', target, '-ErrorRateLimit', err_limit,
+                                         '-ResponseTimeLimit', rt_limit)
+                    self.assertEqual(rc, 0, out)
+                    book = Book(target)
+                    api = next(r for r in book.rows('API別統計').values() if r.get('C') == 'API01' and 'X' in r)
+                    self.assertEqual((api['H'], api['L'], api['X']), (0.07, 1000, expected))
+                    for reason in ('エラー率が基準超過', '90%tile が基準超過'):
+                        self.assertEqual(reason in api['Y'], expected == 'NG')
+                    self.assertIn('要確認' if expected == '注意' else '不合格', book.cells('サマリー').values())
+                    self.assertNotIn('受信量（KB/秒）', chart_titles(book))
+                    self.assertNotIn('受信(KB/秒)', book.text('時系列'))
+
+    def test_invalid_numeric_options_are_rejected(self):
+        for option, value in [('-ErrorRateLimit', 'NaN'), ('-ErrorRateLimit', '101'),
+                              ('-ResponseTimeLimit', 'Infinity'), ('-ResponseTimeLimit', '-1'),
+                              ('-ApdexSatisfied', '-1'), ('-ApdexTolerated', '-1'), ('-Interval', '-1')]:
+            with self.subTest(option=option, value=value):
+                rc, out = run_report('-Help', option, value)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(option[1:], ''.join(out.split()))
+
+    def test_declared_numeric_fields_are_nonnegative_integers(self):
+        with workdir() as td:
+            fields = ['bytes', 'sentBytes', 'Latency', 'Connect', 'grpThreads', 'allThreads']
+            attrs = ['by', 'sby', 'lt', 'ct', 'ng', 'na']
+            valid = ['3000000000', '2', '3', '0', '1', '1']
+            rows = [valid]
+            for k, invalid in enumerate(['-1', '1.5', 'bad', '0.1', '-2', '2147483648']):
+                rows.append(valid[:k] + [invalid] + valid[k + 1:])
+            csv = td / 'plain.jtl'
+            csv.write_text('timeStamp,elapsed,label,success,' + ','.join(fields) + '\n' + ''.join(
+                f'{T0},10,API01,true,' + ','.join(row) + '\n' for row in rows), encoding='utf-8')
+            xml = td / 'samples.jtl'
+            xml.write_text('<testResults>' + ''.join(
+                f'<httpSample ts="{T0}" t="10" lb="API01" s="true" ' +
+                ' '.join(f'{k}="{v}"' for k, v in zip(attrs, row)) + '/>' for row in rows) +
+                '</testResults>', encoding='utf-8')
+            log = td / 'api_result.log'
+            log.write_text('time\tstatus\tcode\telapsed\tbytes\tlabel\turl\tthread\n' + ''.join(
+                f'2026-11-08 00:00:00.000\tOK\t200\t10\t{size}\tAPI01\tGET /a\tTG 1-1\n'
+                for size in ['3000000000', '-1', '1.5']), encoding='utf-8')
+            for source, reader, bad in [(csv, 'Read-JtlCsv', 6), (xml, 'Read-SampleXml', 6),
+                                        (log, 'Read-ApiResultLog', 2)]:
+                with self.subTest(source=source.name):
+                    rc, out = self._run_ps_harness(
+                        f". '{REPORT}'\n$D = New-Data\n"
+                        f"[void]({reader} '{source}' $D 0)\n"
+                        "@{ N=$D.N; Bad=$D.Bad; Bytes=$D.LBy[0] } | ConvertTo-Json -Compress\n")
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(json.loads(out), {'N': 1, 'Bad': bad, 'Bytes': 3000000000})
+
+    def test_fallback_preserves_hourly_targets_and_tolerance_boundaries(self):
+        with workdir() as td:
+            folder = td / 'P3_TEST'
+            write_perf(folder)
+            # 1200 件/時の表示は 0.3333 件/秒。60 秒では正確に 20 件なので「参考」にしない。
+            plan = folder / 'perf_plan_P3_TEST.txt'
+            plan.write_text(plan.read_text(encoding='utf-8').replace('2.0000件/s(     7200', '0.3333件/s(     1200'),
+                            encoding='utf-8')
+            jtl = folder / 'result_P3_TEST.jtl'
+            lines = ['timeStamp,elapsed,label,success,API_ID,CATEGORY,STAGE_NO,PHASE']
+            for label, category, count in [('API01_IN_計測_照会', '計測', 21), ('API02_SF_背景_試算', '背景', 63)]:
+                lines.extend(f'{T0 + 20000 + k * 500},50,{label},true,{label[:5]},{category},1,EVAL'
+                             for k in range(count))
+            jtl.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+            target = td / 'perf.xlsx'
+            rc, out = run_report('-i', folder, '-o', target)
+            self.assertEqual(rc, 0, out)
+            book = Book(target)
+            rows = [r for r in book.rows('送信量判定').values() if r.get('C') in ('API01', 'API02')]
+            self.assertEqual([(r['L'], r['M'], r['K']) for r in rows],
+                             [(20, 21, 'OK'), (60, 63, 'OK'), (30, 0, 'NG'), (90, 0, 'NG')])
+            for row in rows[:2]:
+                self.assertAlmostEqual(row['J'], 5)
+            stage = next(r for r in book.rows('ステージ別').values() if str(r.get('B')).startswith('S1（'))
+            self.assertEqual(stage['G'], 'OK')
+            self.assertAlmostEqual(stage['F'], 5)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows cmd が必要')
+    def test_bat_propagates_status_with_inherited_errorlevel_variable(self):
+        for inherited, arg, expected in [('17', '-Help', 0), ('0', '-UnknownOption', 1)]:
+            with self.subTest(arg=arg):
+                r = subprocess.run(['cmd.exe', '/d', '/c', str(ROOT / 'jmeter_report.bat'), arg],
+                                   env=dict(os.environ, ERRORLEVEL=inherited),
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+                self.assertEqual(r.returncode, expected, r.stdout)
+
+    def test_merge_short_summariser_intervals_and_different_jtl_columns(self):
+        with workdir() as td:
+            archives = [td / 'full.zip', td / 'sparse.zip']
+            for k, path in enumerate(archives):
+                fields, values = (',bytes,Latency,Connect,allThreads', ',1024,90,10,3') if k == 0 else ('', '')
+                log = ['2026-11-08 10:00:00,001 INFO o.a.j.JMeter: Setting JMeter property: summariser.interval=5']
+                for second in (5, 10):
+                    log.append(f'2026-11-08 10:00:{second:02d},001 INFO o.a.j.r.Summariser: summary +'
+                               ' 10 in 00:00:05 = 2.0/s Avg: 100 Min: 80 Max: 120 Err: 0 (0.00%)'
+                               ' Active: 3 Started: 3 Finished: 0')
+                with zipfile.ZipFile(path, 'w') as z:
+                    z.writestr('result.jtl', f'timeStamp,elapsed,label,success{fields}\n{T0},100,X,true{values}\n')
+                    z.writestr('jmeter.log', '\n'.join(log) + '\n')
+            target = td / 'combined.xlsx'
+            rc, out = run_report('-z', ','.join(map(str, archives)), '-o', target)
+            self.assertEqual(rc, 0, out)
+            book = Book(target)
+            periodic = [(r['C'], r['D'], r['E'], r['K']) for r in book.rows('ログ分析').values()
+                        if isinstance(r.get('B'), float) and 'K' in r]
+            self.assertEqual(periodic, [(20, 5, 4, 6), (20, 5, 4, 6)])
+            total = next(r for r in book.rows('API別統計').values() if r.get('C') == '全体（合計）')
+            self.assertEqual((total['F'], total['I']), (2, 100))
+            self.assertEqual([total[c] for c in 'RTUV'], ['-'] * 4)
+            self.assertNotIn('受信(KB/秒)', book.text('時系列'))
+            self.assertNotIn('スレッド数', rows_title(book, '時系列'))
+
+    def test_merge_minutely_distinguishes_zero_and_missing_counts(self):
+        rc, out = self._run_ps_harness(
+            f". '{REPORT}'\n" + """
+            $head = @('MINUTE_NO','MINUTE_START','STAGE_NO','PHASE','API01','API02','TOTAL')
+            $a = @{ Header=$head; Rows=@() }
+            $b = @{ Header=$head; Rows=@() }
+            foreach ($k in 0..3) {
+                $time = '2026/11/08 10:0' + $k + ':00'
+                $a.Rows += ,@([string]($k+1),$time,'1','EVAL','5','3','8')
+                if ($k -lt 3) {
+                    $value = @('0','-1','2.5')[$k]
+                    $b.Rows += ,@([string]($k+1),$time,'1','EVAL',$value,'2','')
+                }
+            }
+            $plan = @{ Apis=@(@{Label='API01_a'; Cat='背景'; Cont='-'}, @{Label='API02_b'; Cat='計測'; Cont='IN'}) }
+            $mm = Merge-PerfMinutely @($a,$b) $plan $null $null
+            $mm | ConvertTo-Json -Depth 4 -Compress
+            """)
+        self.assertEqual(rc, 0, out)
+        mm = json.loads(out.splitlines()[-1])
+        self.assertNotIn('SUB_B_-', mm['Header'])
+        rows = [dict(zip(mm['Header'], row)) for row in mm['Rows']]
+        self.assertEqual([r['API01'] for r in rows], ['5', '', '', ''])
+        self.assertEqual([r['SUB_M'] for r in rows], ['5', '5', '5', ''])
+        self.assertEqual([r['SUB_B'] for r in rows], ['5', '', '', ''])
+        self.assertEqual([r['TOTAL'] for r in rows], ['10', '', '', ''])
+
+    def test_merged_counts_rates_and_missing_statistics(self):
+        rc, out = self._run_ps_harness(
+            f". '{REPORT}'\n" + """
+            $data = New-Data
+            $data.Has.Perf = $true
+            Add-Sample $data 1700000000000 42 'API01_x' $true '200' '' '' '' 0 0 0 0 0 0 ''
+            $data.St[0] = 1
+            $data.Ph[0] = 3
+            $data.LInfo[0].Cat = '計測'
+            $data.LInfo[0].Cont = 'IN'
+            $row = @{Stage=1; Phase='EVAL'; WinSec=60; RowType='API'; ApiId='API01'; Label='API01_x'
+                     Cat='計測'; Cont='IN'; TargetTps=0.5; TargetCount=30; ActualCount=1; ActualTps=0.0167
+                     Err=0; Avg=42; Max=42; Min=42}
+            $empty = $row.Clone()
+            $empty.ActualCount = 0
+            $empty.ActualTps = 0
+            $empty.Avg = $empty.Min = $empty.Max = $null
+            $a = Merge-PerfSummaries @(@($row), @($empty)) $data $null $null 5
+            $b = Merge-PerfSummaries @(@($empty), @($empty)) $data $null $null 5
+            $other = $row.Clone()
+            $other.ActualCount = 62
+            $other.ActualTps = 1.0333
+            $other.Avg = $other.Max = $other.Err = $null
+            $c = Merge-PerfSummaries @(@($row), @($other)) $data $null $null 5
+            $other.ActualCount = 56
+            $other.ActualTps = 0.9333
+            $d = Merge-PerfSummaries @(@($row), @($other)) $data $null $null 5
+            $other.ActualCount = 55
+            $other.ActualTps = 0.9167
+            $e = Merge-PerfSummaries @(@($row), @($other)) $data $null $null 5
+            @{one=$a; empty=$b; high=$c; low=$d; outside=$e} | ConvertTo-Json -Depth 4 -Compress
+            """)
+        self.assertEqual(rc, 0, out)
+        result = json.loads(out)
+        for row in result['one']:
+            self.assertEqual(row['P90'], 42)
+            self.assertAlmostEqual(row['ActualTps'], 1 / 60)
+        for row in result['empty']:
+            self.assertIsNone(row['ErrPct'])
+            self.assertIsNone(row['Avg'])
+        for row in result['high']:
+            for key in ('Avg', 'Max', 'Err', 'ErrPct', 'P90'):
+                self.assertIsNone(row[key], key)
+        for name, expected in [('high', 'OK'), ('low', 'OK'), ('outside', 'NG')]:
+            self.assertEqual({r['Judge'] for r in result[name]}, {expected})
+
+    def test_merged_summary_uses_consistent_plan_before_rounding(self):
+        rc, out = self._run_ps_harness(
+            f". '{REPORT}'\n" + """
+$plan = @{Apis=@(@{Label='API01_x'; RatePh=1200; Tps=(1200/3600.0)})}
+$record = @{STAGE_NO='1'; PHASE='EVAL'; WINDOW_SEC='60'; ROW_TYPE='API'; API_ID='API01'; LABEL='API01_x'
+    CATEGORY='計測'; TARGET_FACTOR='1.0000'; TARGET_TPS='0.3333'; TARGET_COUNT='20.0'
+    ACTUAL_COUNT='21'; ACTUAL_TPS='0.3500'; ERROR_COUNT='0'; JUDGE='OK'}
+$rows = Get-PerfRows @($record) $plan
+$combined = Merge-PerfSummaries @($rows, $rows) $null $null $null 5
+$record.TARGET_TPS = '0.3300'
+$record.TARGET_COUNT = '19.8'
+$other = Get-PerfRows @($record) $plan
+$mismatch = Merge-PerfSummaries @($other, $other) $null $null $null 5
+@{combined=$combined; mismatch=$mismatch; original=$rows[0].TargetTps} | ConvertTo-Json -Depth 4 -Compress
+""")
+        self.assertEqual(rc, 0, out)
+        result = json.loads(out)
+        self.assertEqual(result['original'], 0.3333)
+        self.assertEqual({r['ApiId'] for r in result['combined']}, {'API01', 'SUB_M', 'TOTAL'})
+        for row in result['combined']:
+            self.assertEqual((row['TargetCount'], row['ActualCount'], row['Dev'], row['Judge']), (40, 42, 5, 'OK'))
+        for row in result['mismatch']:
+            self.assertEqual((row['TargetTps'], row['Judge']), (0.66, 'NG'))
+
     def test_invalid_jtl_values_do_not_change_counts_or_duration(self):
         with workdir() as td:
             jtl = td / 'result.jtl'
@@ -1134,6 +1354,45 @@ class ReportTests(unittest.TestCase):
         self.assertAlmostEqual(result['P50n10'], pct(list(range(10, 101, 10)), 50))
         self.assertAlmostEqual(result['P90n10'], pct(list(range(10, 101, 10)), 90))
         self.assertAlmostEqual(result['ApiP90'], result['P90n10'])
+
+    def test_partial_bucket_rate_and_phase_span_include_elapsed(self):
+        """端の区間の件/秒は、1 秒未満でも実際の時間で割る。区間時刻表が無いときの件/秒は、最後の終了時刻までを分母にする。"""
+        rc, out = self._run_ps_harness(
+            f". '{REPORT}'\n"
+            "$base = 1700000000000L\n"
+            "$path = Join-Path $PSScriptRoot 'partial.jtl'\n"
+            "$lines = @('timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect,STAGE_NO,PHASE')\n"
+            "foreach ($off in @(800, 820, 840, 860, 880, 1000, 1100, 1200, 1300)) {\n"
+            "    $lines += ('{0},50,A,200,OK,TG 1-1,text,true,,100,10,1,1,http://h,40,0,0,1,EVAL' -f ($base + $off))\n"
+            "}\n"
+            "foreach ($k in 0..3) {\n"
+            "    $lines += ('{0},250,B,200,OK,TG 1-1,text,true,,100,10,1,1,http://h,40,0,0,2,EVAL' -f ($base + 5000))\n"
+            "}\n"
+            "[IO.File]::WriteAllLines($path, $lines)\n"
+            "$D = New-Data\n"
+            "Read-JtlCsv $path $D\n"
+            "$opt = @{ Pct = 90; RtLimit = 3000.0; ErrLimit = 1.0; Interval = 1; Plan = $null; EvalWindows = $null; IsPerf = $true; SlowMs = 0; Ttl = 60000.0; TtlSrc = ''; SummInt = 30; Gran = 60000.0; GranSrc = '' }\n"
+            "$A = Get-Analysis $D $opt\n"
+            "$b0 = @($A.Buckets | Where-Object { $_.Start -eq $base })[0]\n"
+            "$bLast = @($A.Buckets | Where-Object { $_.Start -eq ($base + 5000) })[0]\n"
+            "$sumN = 0L; foreach ($b in $A.Buckets) { $sumN += $b.N }\n"
+            "$p1 = $A.Stage.Phase[11]; $p2 = $A.Stage.Phase[19]\n"
+            "@{ N=$A.N; SumN=$sumN; B0N=$b0.N; B0Tps=$b0.Tps; B0Eff=$b0.Eff; LastN=$bLast.N; LastTps=$bLast.Tps; LastEff=$bLast.Eff;"
+            " P1N=$p1.N; P1Span=($p1.LastEnd - $p1.FirstTs); P2N=$p2.N; P2Span=($p2.LastEnd - $p2.FirstTs) } | ConvertTo-Json -Compress\n")
+        self.assertEqual(rc, 0, out)
+        result = json.loads(out)
+        self.assertEqual(result['N'], 13)
+        self.assertEqual(result['SumN'], 13)
+        self.assertEqual(result['B0N'], 5)
+        self.assertAlmostEqual(result['B0Eff'], 0.2)
+        self.assertAlmostEqual(result['B0Tps'], 25.0)
+        self.assertEqual(result['LastN'], 4)
+        self.assertAlmostEqual(result['LastEff'], 0.001)
+        self.assertAlmostEqual(result['LastTps'], 4000.0)
+        self.assertEqual(result['P1N'], 9)
+        self.assertEqual(result['P1Span'], 550)
+        self.assertEqual(result['P2N'], 4)
+        self.assertEqual(result['P2Span'], 250)
 
     def test_spike_analysis_server_side_periodic_stall(self):
         """毎分 17 秒に IN の API だけが 0.8 秒止まる（サーバ側）: 約 60 秒の周期・毎分 17 秒・処理待ち・IN だけ・JMeter 側の停止なし・

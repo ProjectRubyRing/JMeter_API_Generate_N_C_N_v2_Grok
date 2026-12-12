@@ -14,6 +14,8 @@ rem         jmeter_report.bat -Guide
 rem         jmeter_report.bat -Help
 rem ===========================================================================
 setlocal DisableDelayedExpansion
+rem Use the process exit code even if the parent defines an ERRORLEVEL variable.
+set "ERRORLEVEL="
 set "JR_PS1=%~dp0jmeter_report.ps1"
 if not exist "%JR_PS1%" (
   echo [ERROR] jmeter_report.ps1 not found: "%JR_PS1%"
