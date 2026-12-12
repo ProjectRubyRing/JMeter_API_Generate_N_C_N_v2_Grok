@@ -1101,6 +1101,40 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result['Last'], 600)
         self.assertAlmostEqual(result['TpsLast'], 1 / 3)
 
+    def test_half_up_duration_and_interval_percentiles(self):
+        """秒の四捨五入は 0.5 を切り上げる（2.5 秒を 2 秒にしない）。間隔の 10%・90% は応答時間と同じ補間。"""
+        rc, out = self._run_ps_harness(
+            f". '{REPORT}'\n"
+            "$list = New-Object 'System.Collections.Generic.List[long]'\n"
+            "foreach ($v in @(10, 20)) { $list.Add([long]$v) }\n"
+            "$q2 = Get-Quantiles $list\n"
+            "$list.Clear(); foreach ($v in @(10, 20, 30)) { $list.Add([long]$v) }\n"
+            "$q3 = Get-Quantiles $list\n"
+            "$list.Clear(); foreach ($v in 1..10) { $list.Add([long]($v * 10)) }\n"
+            "$q10 = Get-Quantiles $list\n"
+            "$elapsed = [int[]]@(10, 20, 30, 40, 50, 60, 70, 80, 90, 100)\n"
+            "@{ Hms25=(Hms 2.5); Hms15=(Hms 1.5); Hms905=(Hms 90.5);"
+            " Dur25=((DurJa 2.5) -eq '3 秒'); Dur905=((DurJa 90.5) -eq '1 分 31 秒');"
+            " Ms25=(Get-SubSecondMs 0.0025); Ms15=(Get-SubSecondMs 0.0015); HmsNear1=(Hms 0.9996);"
+            " P90n2=$q2.P90; P90n3=$q3.P90; P10n10=$q10.P10; P50n10=$q10.P50; P90n10=$q10.P90;"
+            " ApiP90=(PctOf $elapsed 0 10 90) } | ConvertTo-Json -Compress\n")
+        self.assertEqual(rc, 0, out)
+        result = json.loads(out)
+        self.assertEqual(result['Hms25'], '0:00:03')
+        self.assertEqual(result['Hms15'], '0:00:02')
+        self.assertEqual(result['Hms905'], '0:01:31')
+        self.assertTrue(result['Dur25'])
+        self.assertTrue(result['Dur905'])
+        self.assertEqual(result['Ms25'], 3)
+        self.assertEqual(result['Ms15'], 2)
+        self.assertEqual(result['HmsNear1'], '0:00:01')
+        self.assertEqual(result['P90n2'], 20)
+        self.assertEqual(result['P90n3'], 30)
+        self.assertAlmostEqual(result['P10n10'], pct(list(range(10, 101, 10)), 10))
+        self.assertAlmostEqual(result['P50n10'], pct(list(range(10, 101, 10)), 50))
+        self.assertAlmostEqual(result['P90n10'], pct(list(range(10, 101, 10)), 90))
+        self.assertAlmostEqual(result['ApiP90'], result['P90n10'])
+
     def test_spike_analysis_server_side_periodic_stall(self):
         """毎分 17 秒に IN の API だけが 0.8 秒止まる（サーバ側）: 約 60 秒の周期・毎分 17 秒・処理待ち・IN だけ・JMeter 側の停止なし・
         新規接続と無関係（time_to_live と同じ約 60 秒でも、再接続が原因ではないと示す）。-SlowThreshold で基準を変えられる。"""

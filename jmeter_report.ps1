@@ -134,23 +134,30 @@ function SgnPc([double]$pct) {
 function Tps($v) { if ($null -eq $v) { return '-' }; return ([double]$v).ToString('#,##0.00', $script:Inv) + ' 件/秒' }
 # 1 秒未満の正の秒数 → ミリ秒（0 秒と件数/秒が矛盾して見えないようにする）
 function Get-SubSecondMs([double]$sec) {
-    $ms = [int][Math]::Round($sec * 1000)
+    $ms = [int](Round-HalfUp ($sec * 1000))
     if ($ms -lt 1) { $ms = 1 }
     return $ms
 }
-# 秒 → h:mm:ss（1 秒未満は 0:00:00.mmm）
+# 秒 → h:mm:ss（1 秒未満は 0:00:00.mmm。四捨五入で 1000 ms になる値は 1 秒）
 function Hms([double]$sec) {
     if ($sec -lt 0) { $sec = 0 }
     if ($sec -gt 0 -and $sec -lt 1) {
-        return ('0:00:00.' + (Get-SubSecondMs $sec).ToString('000', $script:Inv))
+        $ms = Get-SubSecondMs $sec
+        if ($ms -lt 1000) { return ('0:00:00.' + $ms.ToString('000', $script:Inv)) }
+        $sec = 1
     }
-    $s = [long][Math]::Round($sec)
+    $s = [long](Round-HalfUp $sec)
     return [string]::Format($script:Inv, '{0}:{1:00}:{2:00}', [long][Math]::Floor($s / 3600), [long][Math]::Floor(($s % 3600) / 60), $s % 60)
 }
 function DurJa([double]$sec) {
-    # 3725 → 1 時間 2 分 5 秒。1 秒未満はミリ秒（0 秒へ丸めない）
-    if ($sec -gt 0 -and $sec -lt 1) { return ((Get-SubSecondMs $sec).ToString($script:Inv) + ' ミリ秒') }
-    $s = [long][Math]::Round([Math]::Max(0, $sec))
+    # 3725 → 1 時間 2 分 5 秒。1 秒未満はミリ秒（0 秒へ丸めない。四捨五入で 1000 ms になる値は 1 秒）
+    if ($sec -gt 0 -and $sec -lt 1) {
+        $ms = Get-SubSecondMs $sec
+        if ($ms -lt 1000) { return ($ms.ToString($script:Inv) + ' ミリ秒') }
+        $sec = 1
+    }
+    # 0 を double にする。[Math]::Max(0, 2.5) は int 側に束縛され、2.5 が先に 2 へ丸まる
+    $s = [long](Round-HalfUp ([Math]::Max(0.0, [double]$sec)))
     $h = [long][Math]::Floor($s / 3600); $m = [long][Math]::Floor(($s % 3600) / 60); $x = $s % 60
     if ($h -gt 0) { return ('{0} 時間 {1} 分 {2} 秒' -f $h, $m, $x) }
     if ($m -gt 0) { return ('{0} 分 {1} 秒' -f $m, $x) }
@@ -176,6 +183,8 @@ function ParseD([string]$s) {
 function Div($a, $b) { if ($null -eq $a -or $null -eq $b -or [double]$b -eq 0) { return $null }; return [double]$a / [double]$b }
 # 2 つの値の大きい方（$null は無視する）
 function MaxOf($a, $b) { if ($null -eq $a) { return $b }; if ($null -eq $b) { return $a }; if ([double]$a -ge [double]$b) { return $a }; return $b }
+# 四捨五入（0.5 は 0 から遠い側。2.5 → 3）。[Math]::Round の既定は偶数側で、2.5 秒が 2 秒になる
+function Round-HalfUp($v) { return [Math]::Round([double]$v, [System.MidpointRounding]::AwayFromZero) }
 
 # ---- 文字コードの判別（BOM → UTF-8 として正しいか → CP932）
 function Get-Cp932 {
@@ -2187,8 +2196,8 @@ function Read-JmxInfo([string]$jmxPath, [string]$resultDir) {
 }
 
 # ============================================================================= 分析: 統計値
-function PctOf([int[]]$a, [int]$start, [int]$len, [double]$p) {
-    # パーセンタイル（JMeter の HTML レポートと同じ算出方法: 位置 = p × (件数 + 1) ÷ 100 で前後の値を直線補間）
+# 昇順の配列のパーセンタイル（JMeter の HTML レポートと同じ算出方法: 位置 = p × (件数 + 1) ÷ 100 で前後の値を直線補間）
+function Get-LinearPct($a, [int]$start, [int]$len, [double]$p) {
     if ($len -le 0) { return $null }
     $pos = $p * ($len + 1) / 100.0
     if ($pos -lt 1) { return [double]$a[$start] }
@@ -2198,6 +2207,9 @@ function PctOf([int[]]$a, [int]$start, [int]$len, [double]$p) {
     $lo = [double]$a[$start + $ip - 1]
     $hi = [double]$a[$start + $ip]
     return $lo + ($pos - $fp) * ($hi - $lo)
+}
+function PctOf([int[]]$a, [int]$start, [int]$len, [double]$p) {
+    return (Get-LinearPct $a $start $len $p)
 }
 function UpperCount([int[]]$a, [int]$start, [int]$len, [double]$v) {
     # 昇順に並んだ区間で、v 以下の件数
@@ -2527,7 +2539,7 @@ function Get-Analysis($D, $opt) {
     }
     # ---- エラーの集中（全体の 10% の時間に 50% 以上のエラー）
     if ($T.Err -ge 10 -and $bucketList.Count -ge 10) {
-        $win = [Math]::Max(1, [int][Math]::Round($bucketList.Count * 0.1))
+        $win = [Math]::Max(1, [int](Round-HalfUp ($bucketList.Count * 0.1)))
         $best = 0L; $bestAt = 0; $cur = 0L
         for ($bi = 0; $bi -lt $bucketList.Count; $bi++) {
             $cur += $bucketList[$bi].Err
@@ -2698,7 +2710,8 @@ function Get-SlowThresholds($A, $opt) {
     }
     return , $thr
 }
-# 値の一覧（List[long]）→ 件数・10%・中央値・90% と、並べ替えた配列
+# 値の一覧（List[long]）→ 件数・10%・中央値・90% と、並べ替えた配列。
+# 10%・中央値・90% は応答時間と同じ位置 p × (件数 + 1) ÷ 100 の補間（floor((件数 - 1) × p) だと、2 件の 90% が最小値になる）
 function Get-Quantiles($list) {
     $r = @{ N = 0; P10 = $null; P50 = $null; P90 = $null; Arr = $null }
     if ($null -eq $list -or $list.Count -eq 0) { return $r }
@@ -2706,9 +2719,9 @@ function Get-Quantiles($list) {
     [Array]::Sort($a)
     $n = $a.Length
     $r.N = $n
-    $r.P10 = [double]$a[[int][Math]::Floor(($n - 1) * 0.1)]
-    $r.P50 = ([double]$a[[int][Math]::Floor(($n - 1) / 2.0)] + [double]$a[[int][Math]::Floor($n / 2.0)]) / 2.0
-    $r.P90 = [double]$a[[int][Math]::Floor(($n - 1) * 0.9)]
+    $r.P10 = Get-LinearPct $a 0 $n 10
+    $r.P50 = Get-LinearPct $a 0 $n 50
+    $r.P90 = Get-LinearPct $a 0 $n 90
     $r.Arr = $a
     return $r
 }
@@ -3750,10 +3763,10 @@ function Get-Points($Rep) {
         $pts.Add('すべての API が ' + $P + '%tile の基準（' + (Ms $lim) + ' 以下）を満たしています。')
     }
     if ($D.Has.Latency -and $T.Avg -gt 0) {
-        $recv = [Math]::Max(0, [double]$T.Avg - [double]$T.AvgLat)
+        $recv = [Math]::Max(0.0, [double]$T.Avg - [double]$T.AvgLat)
         if ($D.Has.Connect) {
             $con = [double]$T.AvgCon
-            $wait = [Math]::Max(0, [double]$T.AvgLat - $con)
+            $wait = [Math]::Max(0.0, [double]$T.AvgLat - $con)
             $dom = 'サーバの処理待ち'
             if ($con -ge $wait -and $con -ge $recv) { $dom = '接続の確立' } elseif ($recv -ge $wait) { $dom = '応答の受信' }
             $pts.Add('応答時間の内訳（平均）は、接続 ' + (Ms $con) + '・サーバの処理待ち（最初の 1 バイトまで）' + (Ms $wait) + '・受信 ' + (Ms $recv) + ' で、' + $dom + 'が大半を占めます。')
@@ -4105,8 +4118,8 @@ function Build-ApiSheet($book, $Rep) {
         foreach ($s in $labels) {
             if ($s.N -le 0) { continue }
             $conNum = if ($D.Has.Connect) { [double]$s.AvgCon } else { 0.0 }
-            $wait = [Math]::Max(0, [double]$s.AvgLat - $conNum)
-            $recv = [Math]::Max(0, [double]$s.Avg - [double]$s.AvgLat)
+            $wait = [Math]::Max(0.0, [double]$s.AvgLat - $conNum)
+            $recv = [Math]::Max(0.0, [double]$s.Avg - [double]$s.AvgLat)
             $tot = [double]$s.Avg
             $conDisp = if ($D.Has.Connect) { $conNum } else { '-' }
             $conPct = if ($D.Has.Connect) { Div $conNum $tot } else { '-' }
@@ -6446,7 +6459,7 @@ function Merge-JMeterLogs($logItems) {
     }
     foreach ($slotMs in ($summSlots.Keys | Sort-Object)) {
         $sl = $summSlots[$slotMs]
-        $avg = if ($sl.N -gt 0) { [Math]::Round($sl.AvgSum / $sl.N) } else { 0.0 }
+        $avg = if ($sl.N -gt 0) { Round-HalfUp ($sl.AvgSum / $sl.N) } else { 0.0 }
         $tps = if ($sl.Sec -gt 0) { $sl.N / [double]$sl.Sec } else { 0.0 }
         $ep = if ($sl.N -gt 0) { $sl.Err * 100.0 / $sl.N } else { 0.0 }
         $mnV = if ($sl.Min -eq [double]::MaxValue) { 0.0 } else { $sl.Min }
@@ -6454,7 +6467,7 @@ function Merge-JMeterLogs($logItems) {
             Active = if ($sl.HasThr) { $sl.Active } else { $null }; Started = if ($sl.HasThr) { $sl.Started } else { $null }; Finished = if ($sl.HasThr) { $sl.Finished } else { $null } })
     }
     if ($hasSt) {
-        $avgT = if ($stN -gt 0) { [Math]::Round($stAvgSum / $stN) } else { 0.0 }
+        $avgT = if ($stN -gt 0) { Round-HalfUp ($stAvgSum / $stN) } else { 0.0 }
         $tpsT = if ($stSec -gt 0) { $stN / [double]$stSec } else { 0.0 }
         $epT = if ($stN -gt 0) { $stErr * 100.0 / $stN } else { 0.0 }
         $mnT = if ($stMin -eq [double]::MaxValue) { 0.0 } else { $stMin }
@@ -6547,7 +6560,7 @@ function Merge-PerfWindows($winLists) {
     $out = New-Object System.Collections.Generic.List[object]
     $sorted = @($map.Values | Sort-Object @{ Expression = { $_.Stage } }, @{ Expression = { if ($phOrd.ContainsKey($_.Phase)) { $phOrd[$_.Phase] } else { 9 } } }, @{ Expression = { $_.StartMs } })
     foreach ($g in $sorted) {
-        $sec = if ($g.SecCnt -gt 0) { [Math]::Round($g.SecSum / $g.SecCnt) } else { [Math]::Round(($g.EndMs - $g.StartMs) / 1000.0) }
+        $sec = if ($g.SecCnt -gt 0) { Round-HalfUp ($g.SecSum / $g.SecCnt) } else { Round-HalfUp (($g.EndMs - $g.StartMs) / 1000.0) }
         $out.Add(@{ Stage = $g.Stage; Phase = $g.Phase; Fm0 = $g.Fm0; Fm1 = $g.Fm1; Fb0 = $g.Fb0; Fb1 = $g.Fb1
             Start = $g.Start; End = $g.End; Sec = $sec; StartMs = $g.StartMs; EndMs = $g.EndMs })
     }
@@ -6978,7 +6991,7 @@ function Merge-PerfSummaries($summaryLists, $D, $mergedWindows, $mergedMinutely,
         $winEnd = if ($mw) { $mw.End } else { ($list | Sort-Object WinEnd -Descending | Select-Object -First 1).WinEnd }
         $winSec = if ($mw -and $null -ne $mw.Sec) { [double]$mw.Sec } else {
             $wsArr = @($list | Where-Object { $null -ne $_.WinSec } | ForEach-Object { [double]$_.WinSec })
-            if ($wsArr.Count -gt 0) { [Math]::Round([System.Linq.Enumerable]::Average([double[]]$wsArr)) } else { $null }
+            if ($wsArr.Count -gt 0) { Round-HalfUp ([System.Linq.Enumerable]::Average([double[]]$wsArr)) } else { $null }
         }
         # API 行をラベル単位で統合（通常は 1 ZIP に 1 API だが、同一 API の複数サーバ分割にも対応）
         $byApi = @{}
@@ -7668,7 +7681,7 @@ $script:ItemDescs = @(
     @('周期・スパイク分析', '判定のまとめ', 'スパイクの時刻（毎分の何秒目か）', '秒', 'スパイクの山の時刻の秒（毎分 0～59 秒）が最も集まる 3 秒（前後 1 秒）と、その回数です。6 割以上が集まる場合に「集中」とします。', '毎分同じ秒に起きる場合は、時刻に同期した定期処理（監視の収集・cron・DB のイベント）や、正確に 60 秒ごとに動く処理が疑われます。同じ時刻のサーバ側のログ・メトリクスと突き合わせます。', '時刻は JTL の timeStamp（JMeter を実行したマシンの時計）です。サーバの時計とずれている場合は補正して比べます。'),
     @('周期・スパイク分析', '判定のまとめ', '遅延の主な内訳（増分）', 'ms・%', '遅延サンプルと、同じ API の通常のリクエスト（遅延サンプル以外）の平均応答時間の差（増分）と、その内訳（接続 = Connect・処理待ち = Latency − Connect・受信 = 応答時間 − Latency）です。API ごとの差を遅延サンプルの件数で平均します。', '処理待ちが大半 → サーバ側（AP・DB）の処理の停止・待ち、接続が大半 → 接続の確立（TCP・TLS・名前解決・ロードバランサ）、受信が大半 → 応答の大きさ・帯域・送信の途中の停止。', 'JTL に Latency 列が無い場合は内訳が分かりません。Connect 列が無い場合、処理待ちは接続の確立を含みます。'),
     @('周期・スパイク分析', '判定のまとめ', '新規接続と遅延', '%', '遅延サンプルのうち新規接続（Connect > 0）のリクエストの割合と、全体の新規接続の割合です。', '遅延サンプルの新規接続の割合が全体より大きく偏っている（50% 以上かつ全体の 2 倍以上）場合は、接続の確立が遅延の原因です（問題点（注意））。同じ程度なら、新規接続と遅延は関係ありません。', ''),
-    @('周期・スパイク分析', '*', 'スレッドごとの再接続の間隔', '秒', '同じスレッドで新規接続（Connect > 0）が起きた間隔の中央値・10%・90% と、JMeter の httpclient4.time_to_live（接続の最大再利用時間）との比較です。', '中央値が time_to_live × 0.95 ～ time_to_live × 1.25 + 5 秒に入る場合は、JMeter が time_to_live を過ぎた接続を作り直していることを示します。', 'time_to_live は -q のプロパティファイル・-J の値（無ければ JMeter 5.6.3 の既定値 60,000 ms）です。'),
+    @('周期・スパイク分析', '*', 'スレッドごとの再接続の間隔', '秒', '同じスレッドで新規接続（Connect > 0）が起きた間隔の中央値・10%・90% と、JMeter の httpclient4.time_to_live（接続の最大再利用時間）との比較です。10%・中央値・90% は応答時間と同じ算出（位置 = p × (件数 + 1) ÷ 100 の補間）です。', '中央値が time_to_live × 0.95 ～ time_to_live × 1.25 + 5 秒に入る場合は、JMeter が time_to_live を過ぎた接続を作り直していることを示します。', 'time_to_live は -q のプロパティファイル・-J の値（無ければ JMeter 5.6.3 の既定値 60,000 ms）です。'),
     @('周期・スパイク分析', '判定のまとめ', 'JMeter 側の一時停止の兆候', '－', 'スパイクの 1 秒前～1 秒後に、リクエストの開始が止まった時間（連続して開始した 2 つのリクエストの間隔の最大）を、通常の秒と比べた結果です。300 ms 以上かつ通常の秒の 4 倍以上をスパイクの半数以上（2 回以上）で認めた場合に「あり」とします（問題点（注意））。', '「あり」の場合、応答時間の遅れは JMeter（負荷をかける側）の一時停止（GC の停止・CPU 不足・仮想マシンの一時停止）で生じた可能性があります。JMeter の GC ログ（JVM_ARGS に -Xlog:gc*:file=gc.log:time,uptime）と CPU を確認します。', 'スレッドの使用率（応答を待っていた時間の割合）が 50% を超える場合は、サーバの遅延でも開始が止まるため判断しません。'),
     @('周期・スパイク分析', '*', '所見（番号付きの文）', '－', '判定のまとめの数値から読み取れること（スパイクの有無・周期・時刻、遅延の内訳、新規接続と JMeter の再接続、JMeter 側の一時停止の兆候、スパイクで遅延した集計グループ・API、summariser・HTML レポート・監視の集計の粒度による見え方）を文章にしたものです。', '原因の切り分けの順: JMeter 側の一時停止 → 接続の確立（新規接続） → サーバの処理待ち（同じ時刻のサーバ側の処理）。', 'JMeter の結果だけから分かる範囲の手掛かりです。原因の特定には、同じ時刻のサーバ側のログ・メトリクスが必要です。'),
     @('周期・スパイク分析', 'API 別の遅延サンプル', '件数', '件', 'その API の全リクエストの件数です。', '', ''),
@@ -7719,10 +7732,10 @@ $script:ItemDescs = @(
     @('周期・スパイク分析', '*', '回数', '回', 'その間隔の回数です。', '', ''),
     @('周期・スパイク分析', 'スパイクの間隔', '割合', '%', 'その間隔の回数 ÷ 間隔の総数です。', '', ''),
     @('周期・スパイク分析', '*', '新規接続の件数', '件', '新規接続（Connect > 0: 接続を新しく作った）リクエストの件数と、全体に対する割合です。', '', 'JTL に Connect 列が無い場合は「-」です。'),
-    @('周期・スパイク分析', '*', '再接続の間隔（スレッドごと）', '秒', '同じスレッドで新規接続が起きた間隔の回数・中央値・10%・90% です。', '', ''),
+    @('周期・スパイク分析', '*', '再接続の間隔（スレッドごと）', '秒', '同じスレッドで新規接続が起きた間隔の回数・中央値・10%・90% です。10%・中央値・90% は応答時間と同じ算出（位置 = p × (件数 + 1) ÷ 100 の補間）です。', '', ''),
     @('周期・スパイク分析', '*', 'httpclient4.time_to_live', 'ms', 'JMeter（HttpClient4）の接続の最大再利用時間です。この時間を過ぎた接続は、次のリクエストの前に作り直します。', '', '-q のプロパティファイル・-J の値。無ければ JMeter 5.6.3 の既定値（60,000 ms）。'),
     @('周期・スパイク分析', '*', 'time_to_live と一致する間隔の割合', '%', '再接続の間隔のうち、time_to_live × 0.95 ～ time_to_live × 1.25 + 5 秒に入る割合です。', '高い場合は、新規接続のほとんどが time_to_live による作り直しです。', ''),
-    @('周期・スパイク分析', '*', '遅延の間隔（スレッドごと）', '秒', '同じスレッドで遅延サンプルが起きた間隔の回数・中央値・10%・90% です。', '再接続の間隔と同じ程度なら、各スレッドの再接続のたびに遅延している可能性があります。', ''),
+    @('周期・スパイク分析', '*', '遅延の間隔（スレッドごと）', '秒', '同じスレッドで遅延サンプルが起きた間隔の回数・中央値・10%・90% です。10%・中央値・90% は応答時間と同じ算出（位置 = p × (件数 + 1) ÷ 100 の補間）です。', '再接続の間隔と同じ程度なら、各スレッドの再接続のたびに遅延している可能性があります。', ''),
     @('周期・スパイク分析', '*', '応答時間（1 秒ごと・ms）', 'ms', '1 秒ごとの平均と最大の応答時間の折れ線グラフ（スパイクの山が最も多い 10 分間）です。', '最大の線が一定の間隔で跳ね上がる場合は、周期的なスパイクです。', ''),
     @('周期・スパイク分析', '*', '遅延件数（1 秒ごと）', '件', '1 秒ごとの遅延サンプルの件数の縦棒グラフです。', '', ''),
     @('周期・スパイク分析', '1 秒ごとの推移', '時刻', '時刻', 'その 1 秒の開始の時刻です。', '', ''),
