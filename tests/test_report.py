@@ -829,6 +829,48 @@ $mismatch = Merge-PerfSummaries @($other, $other) $null $null $null 5
         for row in result['mismatch']:
             self.assertEqual((row['TargetTps'], row['Judge']), (0.66, 'NG'))
 
+    def test_plan_midpoint_rounding_and_missing_window_millis(self):
+        """Z01 の TARGET_TPS / TARGET_COUNT は Java の %.4f / %.1f（0.5 は 0 から遠い側）。
+        63件/時 × 1.5 = 0.02625 は 0.0263、3件/時の 60 秒は 0.05 件で 0.1。
+        偶数への丸め（0.0262・0.0）だと表示と一致せず、計画の正確な値を合算に使えない
+        （2 送信元で 0.0526 件/秒・0.2 件になる）。ミリ秒の無い区間は時刻 0 として統合しない。"""
+        rc, out = self._run_ps_harness(
+            f". '{REPORT}'\n" + """
+$plan = @{Apis=@(@{Label='API01_x'; RatePh=63; Tps=(63/3600.0)})}
+$record = @{STAGE_NO='1'; PHASE='EVAL'; WINDOW_SEC='3600'; ROW_TYPE='API'; API_ID='API01'; LABEL='API01_x'
+    CATEGORY='計測'; CONTAINER='IN'; TARGET_FACTOR='1.5000'; TARGET_TPS='0.0263'; TARGET_COUNT='94.5'
+    ACTUAL_COUNT='95'; ACTUAL_TPS='0.0264'; ERROR_COUNT='0'}
+$rows = Get-PerfRows @($record) $plan
+$mid = Merge-PerfSummaries @($rows, $rows) $null $null $null 5
+$planLow = @{Apis=@(@{Label='API02_x'; RatePh=3; Tps=(3/3600.0)})}
+$lowRec = @{STAGE_NO='1'; PHASE='EVAL'; WINDOW_SEC='60'; ROW_TYPE='API'; API_ID='API02'; LABEL='API02_x'
+    CATEGORY='計測'; CONTAINER='IN'; TARGET_FACTOR='1.0000'; TARGET_TPS='0.0008'; TARGET_COUNT='0.1'
+    ACTUAL_COUNT='0'; ACTUAL_TPS='0'; ERROR_COUNT='0'}
+$lowRows = Get-PerfRows @($lowRec) $planLow
+$low = Merge-PerfSummaries @($lowRows, $lowRows) $null $null $null 5
+$withMs = Get-PerfWindows @(@{STAGE_NO='1'; PHASE='EVAL'; DURATION_SEC='60'; START='2026/11/08 10:00:00'; END='2026/11/08 10:01:00'; START_MS='1700000000000'; END_MS='1700000060000'})
+$noMs = Get-PerfWindows @(@{STAGE_NO='1'; PHASE='EVAL'; DURATION_SEC='60'; START=''; END=''})
+$merged = Merge-PerfWindows @($noMs, $withMs)
+@{ Plan63=$rows[0].PlanTps; Mid=$mid; Plan3=$lowRows[0].PlanTps; Low=$low
+   StartMs=$merged[0].StartMs; EndMs=$merged[0].EndMs; Start=$merged[0].Start; Sec=$merged[0].Sec } | ConvertTo-Json -Depth 5 -Compress
+""")
+        self.assertEqual(rc, 0, out)
+        result = json.loads([line for line in out.splitlines() if line.strip()][-1])
+        self.assertAlmostEqual(result['Plan63'], 63 / 3600.0 * 1.5)
+        for row in result['Mid']:
+            if row['ApiId'] in ('API01', 'SUB_M', 'TOTAL'):
+                self.assertAlmostEqual(row['TargetTps'], 63 / 3600.0 * 1.5 * 2)
+                self.assertAlmostEqual(row['TargetCount'], 63 / 3600.0 * 1.5 * 3600 * 2)
+        self.assertAlmostEqual(result['Plan3'], 3 / 3600.0)
+        for row in result['Low']:
+            if row['ApiId'] in ('API02', 'SUB_M', 'TOTAL'):
+                self.assertAlmostEqual(row['TargetCount'], 0.1)
+                self.assertAlmostEqual(row['TargetTps'], 3 / 3600.0 * 2)
+        self.assertEqual(result['StartMs'], 1700000000000)
+        self.assertEqual(result['EndMs'], 1700000060000)
+        self.assertEqual(result['Start'], '2026/11/08 10:00:00')
+        self.assertAlmostEqual(result['Sec'], 60)
+
     def test_invalid_jtl_values_do_not_change_counts_or_duration(self):
         with workdir() as td:
             jtl = td / 'result.jtl'

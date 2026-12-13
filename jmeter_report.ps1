@@ -206,8 +206,10 @@ function ParseD([string]$s) {
 function Div($a, $b) { if ($null -eq $a -or $null -eq $b -or [double]$b -eq 0) { return $null }; return [double]$a / [double]$b }
 # 2 つの値の大きい方（$null は無視する）
 function MaxOf($a, $b) { if ($null -eq $a) { return $b }; if ($null -eq $b) { return $a }; if ([double]$a -ge [double]$b) { return $a }; return $b }
-# 四捨五入（0.5 は 0 から遠い側。2.5 → 3）。[Math]::Round の既定は偶数側で、2.5 秒が 2 秒になる
-function Round-HalfUp($v) { return [Math]::Round([double]$v, [System.MidpointRounding]::AwayFromZero) }
+# 四捨五入（0.5 は 0 から遠い側。2.5 → 3、0.02625 を小数 4 桁で 0.0263）。
+# [Math]::Round の既定は偶数側で、2.5 秒が 2 秒、0.02625 件/秒が 0.0262 件/秒になる。
+# Z01 の String.format（%.4f / %.1f / %.0f）と実行計画の %.4f は、学校で習う四捨五入（Java の HALF_UP）なので、こちらに合わせる。
+function Round-HalfUp($v, [int]$digits = 0) { return [Math]::Round([double]$v, $digits, [System.MidpointRounding]::AwayFromZero) }
 
 # ---- 文字コードの判別（BOM → UTF-8 として正しいか → CP932）
 function Get-Cp932 {
@@ -2206,10 +2208,11 @@ function Read-PerfPlan([string]$path) {
                 $th = $m.Groups[7].Value
                 $thN = $null
                 if ($th -match '^(\d+)$') { $thN = [int]$th }
-                # 実行計画の件/秒は小数 4 桁、件/時は整数表示。両方が整合する場合は件/時から精度を復元する。
+                # 実行計画の件/秒は小数 4 桁、件/時は整数表示（どちらも 0.5 を 0 から遠い側へ四捨五入）。
+                # 両方が整合する場合は件/時から精度を復元する。偶数への丸めだと、ちょうど 0.00005 の境界で表示と一致しない。
                 $tps = [double]::Parse($m.Groups[4].Value, $script:Inv)
                 $ratePh = [double]::Parse($m.Groups[5].Value, $script:Inv)
-                if ([Math]::Round($ratePh / 3600.0, 4) -eq $tps) { $tps = $ratePh / 3600.0 }
+                if ((Round-HalfUp ($ratePh / 3600.0) 4) -eq $tps) { $tps = $ratePh / 3600.0 }
                 $plan.Apis.Add(@{ Label = $m.Groups[1].Value; Cat = $m.Groups[2].Value; Cont = $m.Groups[3].Value; Tps = $tps
                         RatePh = $ratePh; MaxTps = [double]::Parse($m.Groups[6].Value, $script:Inv); Threads = $thN; ThreadText = $th
                         Mode = $m.Groups[8].Value; IntervalSec = [double]::Parse($m.Groups[9].Value, $script:Inv) })
@@ -3191,8 +3194,9 @@ function Get-PerfRows($records, $plan = $null) {
                 PmDev = (ParseD $r['PER_MIN_MAX_DEV_PCT']); Source = 'perf_summary' })
     }
     if ($plan) {
-        # Z01 は目標を件/秒で小数 4 桁、件数で小数 1 桁に丸める。元の CSV 行はそのまま表示し、
-        # 両方の値と整合するときだけ、同じ送信元の計画から合算用の値を復元する。
+        # Z01 は目標を件/秒で小数 4 桁、件数で小数 1 桁に丸める（String.format。0.5 は 0 から遠い側）。
+        # 元の CSV 行はそのまま表示し、両方の値と整合するときだけ、同じ送信元の計画から合算用の値を復元する。
+        # 偶数への丸めだと 0.02625 件/秒が 0.0262、0.05 件が 0.0 になり、表示（0.0263・0.1）と一致せず復元できない。
         $byLabel = New-Object 'System.Collections.Generic.Dictionary[string,object]'
         foreach ($pa in $plan.Apis) { $byLabel[$pa.Label] = $pa }
         foreach ($row in $list) {
@@ -3200,7 +3204,7 @@ function Get-PerfRows($records, $plan = $null) {
             $pa = $byLabel[$row.Label]
             if (-not $pa -or $pa.Tps -ne ($pa.RatePh / 3600.0)) { continue }
             $target = $pa.Tps * $row.Factor
-            if ([Math]::Round($target, 4) -eq $row.TargetTps -and [Math]::Round($target * $row.WinSec, 1) -eq $row.TargetCount) {
+            if ((Round-HalfUp $target 4) -eq $row.TargetTps -and (Round-HalfUp ($target * $row.WinSec) 1) -eq $row.TargetCount) {
                 $row.PlanTps = $target
             }
         }
@@ -3216,13 +3220,16 @@ function Get-PerfWindows($records) {
     foreach ($r in $records) {
         $sec = ParseD $r['DURATION_SEC']
         $sMs = ParseD $r['START_MS']; $eMs = ParseD $r['END_MS']
+        # ミリ秒が無い行を 0（1970-01-01）にすると、統合時に最も早い開始時刻として採用され、区間の開始が消える。
+        $startMs = $null; $endMs = $null
         if ($null -ne $sMs -and $null -ne $eMs -and $sMs -gt 0 -and $eMs -ge $sMs) {
             $exact = ($eMs - $sMs) / 1000.0
             if ($null -eq $sec -or [Math]::Floor($exact) -eq $sec) { $sec = $exact }
+            $startMs = [long]$sMs; $endMs = [long]$eMs
         }
         $list.Add(@{ Stage = [int](ParseD $r['STAGE_NO']); Phase = [string]$r['PHASE']; Fm0 = (ParseD $r['FACTOR_M_START']); Fm1 = (ParseD $r['FACTOR_M_END'])
                 Fb0 = (ParseD $r['FACTOR_B_START']); Fb1 = (ParseD $r['FACTOR_B_END']); Start = [string]$r['START']; End = [string]$r['END']; Sec = $sec
-                StartMs = [long]$sMs; EndMs = [long]$eMs })
+                StartMs = $startMs; EndMs = $endMs })
     }
     return , $list
 }
@@ -6701,8 +6708,9 @@ function Merge-PerfWindows($winLists) {
             $g = $map[$k]
             if ($null -eq $g.Fm0 -and $null -ne $w.Fm0) { $g.Fm0 = $w.Fm0; $g.Fm1 = $w.Fm1 }
             if ($null -eq $g.Fb0 -and $null -ne $w.Fb0) { $g.Fb0 = $w.Fb0; $g.Fb1 = $w.Fb1 }
-            if ($w.StartMs -lt $g.StartMs) { $g.StartMs = $w.StartMs; $g.Start = $w.Start }
-            if ($w.EndMs -gt $g.EndMs) { $g.EndMs = $w.EndMs; $g.End = $w.End }
+            # 時刻の無い送信元（StartMs が $null）で、ある送信元の開始・終了を上書きしない
+            if ($null -ne $w.StartMs -and ($null -eq $g.StartMs -or $w.StartMs -lt $g.StartMs)) { $g.StartMs = $w.StartMs; $g.Start = $w.Start }
+            if ($null -ne $w.EndMs -and ($null -eq $g.EndMs -or $w.EndMs -gt $g.EndMs)) { $g.EndMs = $w.EndMs; $g.End = $w.End }
             if ($null -ne $w.Sec) { $g.SecSum += [double]$w.Sec; $g.SecCnt++ }
         }
     }
@@ -6710,7 +6718,7 @@ function Merge-PerfWindows($winLists) {
     $sorted = @($map.Values | Sort-Object @{ Expression = { $_.Stage } }, @{ Expression = { if ($phOrd.ContainsKey($_.Phase)) { $phOrd[$_.Phase] } else { 9 } } }, @{ Expression = { $_.StartMs } })
     foreach ($g in $sorted) {
         # 区間の秒数は整数に丸めない（各送信元の秒数は START_MS / END_MS から求めた実際の秒数。Get-PerfWindows）
-        $sec = if ($g.SecCnt -gt 0) { $g.SecSum / $g.SecCnt } else { ($g.EndMs - $g.StartMs) / 1000.0 }
+        $sec = if ($g.SecCnt -gt 0) { $g.SecSum / $g.SecCnt } elseif ($null -ne $g.EndMs -and $null -ne $g.StartMs) { ($g.EndMs - $g.StartMs) / 1000.0 } else { $null }
         $out.Add(@{ Stage = $g.Stage; Phase = $g.Phase; Fm0 = $g.Fm0; Fm1 = $g.Fm1; Fb0 = $g.Fb0; Fb1 = $g.Fb1
             Start = $g.Start; End = $g.End; Sec = $sec; StartMs = $g.StartMs; EndMs = $g.EndMs })
     }
