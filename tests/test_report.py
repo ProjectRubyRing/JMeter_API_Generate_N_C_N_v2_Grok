@@ -2854,6 +2854,367 @@ $merged = Merge-PerfWindows @($noMs, $withMs)
         self.assertAlmostEqual(result['Whole'], 121 / 60, places=12)
         self.assertAlmostEqual(result['NoTps'], 121 / 60, places=12)
 
+    def test_numerical_boundary_precision_fixes(self):
+        """IEEE 754 浮動小数点誤差による境界誤判定（基準 80%・スパイク 3 倍/2 倍・R10/R11 1.2 倍/30ms・R15/R18 送信間隔・R17 PmDev 20%・R19 1.5 倍と TOTAL 倍率表示）の回帰検証。"""
+        ps = r"""
+$ErrorActionPreference = 'Stop'
+. '__REPORT__'
+# 1) 80% 基準境界: lim=129.7 (129.7*0.8 = 103.75999999999999 in IEEE 754) と lim=3 (3*0.8 = 2.4000000000000004)
+$opt1 = @{ Pct = 90; RtLimit = 129.7; ErrLimit = 1.0 }
+$D1 = New-Data; $D1.Has.Latency = $true; $D1.Has.Connect = $true; $D1.ApdexT = 500; $D1.ApdexF = 1500
+[void](Add-Label $D1 'API01')
+$mkA = {
+    param([double]$pctVal, [double]$avg = 100.0, [double]$avgLat = 50.0, [double]$avgCon = 0.0, $thirds = @())
+    $lbl = @{ Ix = 0; Label = 'API01'; N = 50L; Err = 0L; ErrPct = 0.0; Pct = $pctVal; Avg = $avg; Med = 100.0; P90 = $pctVal; P99 = $pctVal; Max = $pctVal; Tail = 1.0; AvgLat = $avgLat; AvgCon = $avgCon; Apdex = 1.0; Kind = 'HTTP' }
+    $tot = @{ N = 50L; Err = 0L; ErrRate = 0.0; ErrPct = 0.0; Pct = $pctVal; Avg = $avg; AvgCon = $avgCon; CnRatio = 0.0; Apdex = 1.0; DurSec = 60.0 }
+    return @{ Empty = $false; L = 1; N = 50L; Total = $tot; Labels = @($lbl); Thirds = $thirds; Burst = $null; Spike = $null; Findings = (New-Object System.Collections.Generic.List[object]); BucketSec = 10 }
+}
+$A_eq = & $mkA 103.76
+$Rep_eq = @{ A = $A_eq; D = $D1; Opt = $opt1; IsPerf = $false; PerfRows = @(); HasSummary = $false; Tol = 5.0; Log = $null; PerfNg = @{} }
+$jEq = Get-LabelJudge $A_eq.Labels[0] $Rep_eq
+$critEq = Get-Criteria $Rep_eq
+$cEq = @($critEq | Where-Object { $_.Item -like '応答時間 90%tile*' })[0].Judge
+Get-Findings $A_eq $D1 @{ Opt = $opt1; IsPerf = $false; PerfRows = @(); HasSummary = $false; RunId = 'R'; Tol = 5.0; Plan = $null; Log = $null; Checks = @(); Windows = @() }
+$fEq = @($A_eq.Findings | Where-Object { $_.Area -eq '応答時間' -and $_.Sev -eq '注意' }).Count
+$rt80_1297 = (Get-ItemVars $Rep_eq)['{RT80}']
+
+$A_gt = & $mkA 103.77
+$Rep_gt = @{ A = $A_gt; D = $D1; Opt = $opt1; IsPerf = $false; PerfRows = @(); HasSummary = $false; Tol = 5.0; Log = $null; PerfNg = @{} }
+$jGt = Get-LabelJudge $A_gt.Labels[0] $Rep_gt
+
+$opt3 = @{ Pct = 90; RtLimit = 3.0; ErrLimit = 1.0 }
+$A_3eq = & $mkA 2.4
+$j3Eq = Get-LabelJudge $A_3eq.Labels[0] @{ A = $A_3eq; D = $D1; Opt = $opt3; PerfNg = @{} }
+$A_3gt = & $mkA 2.41
+$j3Gt = Get-LabelJudge $A_3gt.Labels[0] @{ A = $A_3gt; D = $D1; Opt = $opt3; PerfNg = @{} }
+
+# 2) R10/R11 Compare-Thirds: 97/3 -> 194/5 (exact 1.2x, float 1.1999999999999997) と 320/3 -> 410/3 (exact 30ms, float 29.999999999999986)
+$t1 = @{ Name = '全体'; From = 1700000000000L; To = 1700000120000L; AvgFirst = (97.0 / 3.0); AvgLast = (194.0 / 5.0); RtRatio = ((194.0 / 5.0) / (97.0 / 3.0)); TpsFirst = 1.0; TpsLast = 1.0; TpsRatio = 1.0; Labels = @(@{ Ix = 0; First = (320.0 / 3.0); Last = (410.0 / 3.0); Ratio = ((410.0 / 3.0) / (320.0 / 3.0)) }) }
+$t2 = @{ Name = '全体2'; From = 1700000000000L; To = 1700000120000L; AvgFirst = (320.0 / 3.0); AvgLast = (410.0 / 3.0); RtRatio = ((410.0 / 3.0) / (320.0 / 3.0)); TpsFirst = 1.0; TpsLast = 1.0; TpsRatio = 1.0; Labels = @() }
+$A_th = & $mkA 50.0 50.0 25.0 0.0 @($t1, $t2)
+Get-Findings $A_th $D1 @{ Opt = @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0 }; IsPerf = $false; PerfRows = @(); HasSummary = $false; RunId = 'R'; Tol = 5.0; Plan = $null; Log = $null; Checks = @(); Windows = @() }
+$fStabApi = @($A_th.Findings | Where-Object { $_.Area -eq '安定性' -and $_.Sev -eq '警告' -and $_.Target -eq 'API01' }).Count
+$fStabAll = @($A_th.Findings | Where-Object { $_.Area -eq '安定性' -and $_.Sev -eq '警告' -and $_.Target -eq '全体2' }).Count
+$critStab = Get-Criteria @{ A = $A_th; D = $D1; Opt = @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0 }; IsPerf = $false; PerfRows = @(); HasSummary = $false; Tol = 5.0; Log = $null }
+$cStab = @($critStab | Where-Object { $_.Item -like '応答時間の安定性*' })[0].Judge
+
+# 3) R15/R18 送信間隔 80% / 90% (Threads=3, Tps=1.0, Factor=1.0 => iv=3.0s, Avg=2400ms / 2700ms) + R17 PmDev=20.0 + R19 1.5x (0.3/0.2) & TOTAL factor fallback
+$planP = @{ TotalSec = 60.0; Factors = '1.0,2.0'; BgMode = 'scaled'; Manual = $false
+    Apis = @(@{ Label = 'API01'; Cat = '背景'; Cont = 'BG'; Tps = 1.0; RatePh = 3600.0; Threads = 3; IntervalSec = 3.0; Mode = '' }) }
+$pRows = @(
+    @{ Stage = 1; Phase = 'EVAL'; RowType = 'API'; ApiId = 'API01'; Cat = '背景'; Cont = 'BG'; Label = 'API01'; Factor = 1.0; TargetTps = 1.0; ActualTps = 1.0; Dev = 0.0; Judge = 'OK'; Avg = 2400.0; P90 = 0.2; PmTarget = 125.0; PmMin = 100.0; PmMax = 125.0; PmDev = 20.00000000000001 }
+    @{ Stage = 1; Phase = 'EVAL'; RowType = 'SUBTOTAL'; ApiId = 'TOTAL'; Cat = '-'; Cont = '-'; Label = 'TOTAL'; Factor = $null; TargetTps = 1.0; ActualTps = 1.0; Dev = 0.0; Judge = 'OK'; Avg = 2400.0; P90 = 0.2 }
+    @{ Stage = 2; Phase = 'EVAL'; RowType = 'API'; ApiId = 'API01'; Cat = '背景'; Cont = 'BG'; Label = 'API01'; Factor = 2.0; TargetTps = 2.0; ActualTps = 1.5; Dev = -25.0; Judge = 'NG'; Avg = 1350.0; P90 = 0.3 }
+    @{ Stage = 2; Phase = 'EVAL'; RowType = 'SUBTOTAL'; ApiId = 'TOTAL'; Cat = '-'; Cont = '-'; Label = 'TOTAL'; Factor = $null; TargetTps = 2.0; ActualTps = 1.5; Dev = -25.0; Judge = 'NG'; Avg = 1350.0; P90 = 0.3 }
+)
+$A_pf = & $mkA 50.0
+Get-Findings $A_pf $D1 @{ Opt = @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0 }; IsPerf = $true; PerfRows = $pRows; HasSummary = $true; RunId = 'R'; Tol = 5.0; Plan = $planP; Log = $null; Checks = @(); Windows = @() }
+$fR18 = @($A_pf.Findings | Where-Object { $_.Area -eq 'スレッド数' }).Count
+$fR15Act = @($A_pf.Findings | Where-Object { $_.Area -eq '送信量' -and $_.Sev -eq '重大' })[0].Action
+$fR17 = @($A_pf.Findings | Where-Object { $_.Area -eq '送信量の安定性' }).Count
+$fR19 = @($A_pf.Findings | Where-Object { $_.Area -eq 'キャパシティ' })[0]
+
+# 4) スパイク参加 ちょうど 3 倍 (SpSlow/SpN = 3/5, OutSlow/OutN = 1/5) と 新規接続ちょうど 2 倍 (12/20 vs 30/100)
+$D2 = New-Data; $D2.Has.Connect = $true; $D2.Has.Latency = $true; $D2.Has.Perf = $true
+$tBase = 1700000000000L
+# 200 samples across 40 seconds; spike at sec 10 (5 samples of API_EXACT: 3 slow, 2 fast; plus 15 slow of API_TRIG so sec 10 is definitely a spike)
+# outside spike: API_EXACT has 5 samples (1 slow, 4 fast => 1/5 = 0.2, 3*0.2 = 0.6000000000000001 in float)
+for ($s = 0; $s -lt 40; $s++) {
+    for ($k = 0; $k -lt 5; $k++) {
+        $ts = $tBase + $s * 1000L + $k * 50L
+        if ($s -eq 10) {
+            $el = if ($k -lt 3) { 900 } else { 50 }
+            $cn = if ($k -lt 3) { 10 } else { 0 }
+            Add-Sample $D2 $ts $el 'API_EXACT' $true '200' 'OK' '' 'TG 1-1' 1 1 100 50 $el $cn '' $null 0
+            for ($m = 0; $m -lt 3; $m++) {
+                Add-Sample $D2 ($ts + 1) 900 'API_TRIG' $true '200' 'OK' '' 'TG 1-2' 1 1 100 50 900 10 '' $null 0
+            }
+        } elseif ($s -eq 20) {
+            $el = if ($k -eq 0) { 900 } else { 50 }
+            Add-Sample $D2 $ts $el 'API_EXACT' $true '200' 'OK' '' 'TG 1-1' 1 1 100 50 $el 0 '' $null 0
+        } else {
+            Add-Sample $D2 $ts 50 'API_TRIG' $true '200' 'OK' '' 'TG 1-2' 1 1 100 50 50 0 '' $null 0
+        }
+    }
+}
+$D2.LInfo[$D2.LabelIx['API_EXACT']].Cont = 'G1'
+$D2.LInfo[$D2.LabelIx['API_TRIG']].Cont = 'G2'
+$A2 = Get-Analysis $D2 @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0; Interval = 0; Plan = $null; EvalWindows = @(); IsPerf = $true; SlowMs = 500; Ttl = 60000.0; TtlSrc = 'd'; SummInt = 30; Gran = 60000.0; GranSrc = 'd' }
+$spExact = @($A2.Spike.Labels | Where-Object { $D2.Labels[$_.Ix] -eq 'API_EXACT' })[0]
+$grExact = @($A2.Spike.Groups | Where-Object { $_.Name -eq 'G1' })[0]
+
+# ConnSlow exact 2x: total 100 samples, 30 new conn (30%), 20 slow samples, 12 new conn among slow (60% == 2 * 30%)
+$D3 = New-Data; $D3.Has.Connect = $true; $D3.Has.Latency = $true
+for ($i = 0; $i -lt 100; $i++) {
+    $isSlow = ($i -lt 20)
+    $isNew = ($i -lt 12) -or ($i -ge 20 -and $i -lt 38)
+    $el = if ($isSlow) { 900 } else { 50 }
+    $cn = if ($isNew) { 10 } else { 0 }
+    Add-Sample $D3 ($tBase + $i * 1000L) $el 'API01' $true '200' 'OK' '' 'TG 1-1' 1 1 100 50 $el $cn '' $null 0
+}
+$A3 = Get-Analysis $D3 @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0; Interval = 0; Plan = $null; EvalWindows = @(); IsPerf = $false; SlowMs = 500; Ttl = 60000.0; TtlSrc = 'd'; SummInt = 30; Gran = 60000.0; GranSrc = 'd' }
+
+@{
+    JEq = $jEq[0]; CEq = $cEq; FEq = $fEq; Rt80 = $rt80_1297; JGt = $jGt[0]
+    J3Eq = $j3Eq[0]; J3Gt = $j3Gt[0]
+    FStabApi = $fStabApi; FStabAll = $fStabAll; CStab = $cStab
+    FR18 = $fR18; FR15HasThread = ($fR15Act -like '*スレッド数が足りず*'); FR17 = $fR17
+    FR19Sev = $fR19.Sev; FR19Text = $fR19.Text
+    SpPart = $spExact.Part; GrPart = $grExact.Part; ConnSlow = $A3.Spike.ConnSlow
+} | ConvertTo-Json -Compress
+""".replace('__REPORT__', str(REPORT).replace("'", "''"))
+        rc, out = self._run_ps_harness(ps)
+        self.assertEqual(rc, 0, out)
+        res = json.loads(out)
+        self.assertEqual(res['JEq'], 'OK')
+        self.assertEqual(res['CEq'], 'OK')
+        self.assertEqual(res['FEq'], 0)
+        self.assertEqual(res['Rt80'], '103.76')
+        self.assertEqual(res['JGt'], '注意')
+        self.assertEqual(res['J3Eq'], 'OK')
+        self.assertEqual(res['J3Gt'], '注意')
+        self.assertEqual(res['FStabApi'], 1)
+        self.assertEqual(res['FStabAll'], 1)
+        self.assertEqual(res['CStab'], '注意')
+        self.assertEqual(res['FR18'], 1)
+        self.assertTrue(res['FR15HasThread'])
+        self.assertEqual(res['FR17'], 0)
+        self.assertEqual(res['FR19Sev'], '警告')
+        self.assertIn('負荷倍率 1.00 → 2.00', res['FR19Text'])
+        self.assertTrue(res['SpPart'])
+        self.assertTrue(res['GrPart'])
+        self.assertTrue(res['ConnSlow'])
+
+    def test_spike_log_merge_and_perf_edge_bugfixes(self):
+        """未ソート JTL のスレッド間隔・baseGap=0 の一時停止検出・SlowWait 非負・Build-SpikeSheet の MaxValue 番兵・Merge-JMeterLogs 同サーバ多重 summary+ と N=0 Min・Merge-PerfSummaries の RAMP 倍率/PmDev/欠損行/JTLメタ補完を検証。"""
+        ps = r"""
+$ErrorActionPreference = 'Stop'
+. '__REPORT__'
+# 1) 未ソート JTL (エポック 0 含む) の再接続・遅延間隔 + Connect > Latency 時の SlowWait >= 0 + baseGap=0 での StallSuspect
+$D = New-Data; $D.Has.Connect = $true; $D.Has.Latency = $true
+# epoch 0 と 60s, 120s を逆順・混在で投入 (同一スレッド TG 1-1)
+Add-Sample $D 60000L 900 'API01' $true '200' 'OK' '' 'TG 1-1' 1 1 100 50 100 200 '' $null 0
+Add-Sample $D 0L 900 'API01' $true '200' 'OK' '' 'TG 1-1' 1 1 100 50 100 200 '' $null 0
+Add-Sample $D 120000L 900 'API01' $true '200' 'OK' '' 'TG 1-1' 1 1 100 50 100 200 '' $null 0
+# 通常の秒は同時開始 (gap=0ms) のリクエストを各秒 2 件ずつ、スパイク秒 (sec=20, 40) には 1 秒内に 5 件の遅延 (Connect=200 > Latency=100、間に 500ms の空白)
+for ($s = 1; $s -le 50; $s++) {
+    if ($s -eq 20 -or $s -eq 40) {
+        $offs = @(0L, 100L, 200L, 700L, 800L)
+        for ($k = 0; $k -lt 5; $k++) {
+            Add-Sample $D ($s * 1000L + $offs[$k]) 900 'API01' $true '200' 'OK' '' ('TG 2-' + $s + '-' + ($k + 1)) 10 10 100 50 100 200 '' $null 0
+        }
+    } elseif ($s -notin @(19, 21, 39, 41)) {
+        for ($k = 0; $k -lt 10; $k++) {
+            Add-Sample $D ($s * 1000L + $k * 100L) 20 'API01' $true '200' 'OK' '' ('TG 3-' + ($k + 1)) 10 10 100 50 20 0 '' $null 0
+        }
+    }
+}
+$A = Get-Analysis $D @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0; Interval = 0; Plan = $null; EvalWindows = @(); IsPerf = $false; SlowMs = 500; Ttl = 60000.0; TtlSrc = 'd'; SummInt = 30; Gran = 60000.0; GranSrc = 'd' }
+$sp = $A.Spike
+
+# 2) Build-SpikeSheet: Thr=[long]::MaxValue は空欄、Thr=[int]::MaxValue (2147483647) はそのまま表示
+$bk = New-Book
+$D_thr = New-Data; [void](Add-Label $D_thr 'API_EMPTY'); [void](Add-Label $D_thr 'API_INTMAX')
+$A_thr = @{ Empty = $false; L = 2; BucketSec = 10; Total = @{ First = 1700000000000L }; MaxStart = 1700000010000L
+    Labels = @(@{ Ix = 0; Label = 'API_EMPTY' }, @{ Ix = 1; Label = 'API_INTMAX' })
+    Sec = @{ SecLab = $false }; Spike = @{
+        Available = $true; Fixed = $false; SlowMs = 0; SlowTotal = 0L; SlowRatio = 0.0; SlowAvg = $null
+        Events = (New-Object System.Collections.Generic.List[object]); SpikeSeconds = 0; SpikeShare = 0.0; SpikeSlowAvg = $null; SpikeMax = $null
+        Period = $null; IntervalMedian = $null; PeriodShare = $null; PhaseShare = 0.0; PhaseSec = 0; PhaseCount = 0
+        Inc = $null; HasLatency = $false; HasConnect = $false; HasTh = $false; Ttl = 60000.0; TtlSrc = 'd'
+        NewAll = 0.0; NewSlow = $null; ConnSlow = $false; IvNew = @{ N = 0 }; IvSlow = @{ N = 0 }; TtlMatch = $false; TtlShare = $null
+        Util = $null; StallSuspect = $false; StallEvents = 0; GapSpike = $null; GapBase = $null
+        Groups = (New-Object System.Collections.Generic.List[object]); SomN = (New-Object long[] 60); SomSlow = (New-Object long[] 60); SomEv = (New-Object int[] 60)
+        IntervalTop = (New-Object System.Collections.Generic.List[object]); Window = $null; SummSlotShare = $null; Gran = 60000.0; GranSrc = 'd'
+        Labels = @(
+            @{ Ix = 0; N = 0L; Thr = [long]::MaxValue; Slow = 0L; SlowRate = $null; SpRate = $null; OutRate = $null; Part = $null; SlowAvg = $null; NormAvg = $null; Inc = $null; IncCn = $null; IncWait = $null; IncRecv = $null; NewSlow = $null; NewAll = $null }
+            @{ Ix = 1; N = 1L; Thr = [long][int]::MaxValue; Slow = 0L; SlowRate = 0.0; SpRate = $null; OutRate = $null; Part = $null; SlowAvg = $null; NormAvg = 10.0; Inc = $null; IncCn = $null; IncWait = $null; IncRecv = $null; NewSlow = $null; NewAll = $null }
+        )
+    } }
+Build-SpikeSheet $bk @{ A = $A_thr; D = $D_thr; TitleLine = 't'; IsPerf = $false; Windows = @() }
+$shSp = $bk.Sheets[0]
+$thrEmpty = 'MISSING'; $thrIntMax = 'MISSING'
+for ($rr = 1; $rr -le $shSp.MaxRow; $rr++) {
+    $c3 = $null
+    if ($shSp.Cells.TryGetValue(([long]$rr * 16384L + 3L), [ref]$c3)) {
+        if ($c3[0] -eq 'API_EMPTY') { $c5 = $null; $thrEmpty = if ($shSp.Cells.TryGetValue(([long]$rr * 16384L + 5L), [ref]$c5)) { $c5[0] } else { $null } }
+        if ($c3[0] -eq 'API_INTMAX') { $c5 = $null; $thrIntMax = if ($shSp.Cells.TryGetValue(([long]$rr * 16384L + 5L), [ref]$c5)) { $c5[0] } else { $null } }
+    }
+}
+
+# 3) Merge-JMeterLogs: 同サーバ同スロット多重 summary+ (Sec 合算・Active/Started 非倍増) + N=0 サーバの Min=0 で Min を汚染しない
+$t10 = [datetime]::ParseExact('2026-11-08 10:00:20', 'yyyy-MM-dd HH:mm:ss', $script:Inv)
+$t11 = [datetime]::ParseExact('2026-11-08 10:00:25', 'yyyy-MM-dd HH:mm:ss', $script:Inv)
+$t12 = [datetime]::ParseExact('2026-11-08 10:00:22', 'yyyy-MM-dd HH:mm:ss', $script:Inv)
+$lg1 = @{ Path = 'a.log'; Version = '5.6.3'; Java = '17'; Os = 'Linux'; MaxMem = 1024; Cpu = '4'; Encoding = 'UTF-8'; Jmx = 'a.jmx'; Host = 'h1'
+    Props = [ordered]@{}; PropFiles = @(); Levels = [ordered]@{ ERROR = 0; WARN = 0; INFO = 0; DEBUG = 0 }; Groups = @(); Perf = @(); ThreadGroups = @()
+    First = $t10; Last = $t11; Started = $t10; EndOfTest = $t11; ApiNg = 0; TestEnd = ''; Fatal = @(); Lines = 10; Stopped = $false
+    Summ = @(
+        @{ Time = $t10; Kind = '+'; N = 300L; Sec = 30; Tps = 10.0; Avg = 100.0; Min = 50.0; Max = 200.0; Err = 0L; ErrPct = 0.0; Active = 10; Started = 10; Finished = 0 }
+        @{ Time = $t11; Kind = '+'; N = 50L; Sec = 5; Tps = 10.0; Avg = 120.0; Min = 60.0; Max = 180.0; Err = 0L; ErrPct = 0.0; Active = 0; Started = 10; Finished = 10 }
+    )
+    SummTotal = @{ Time = $t11; Kind = '='; N = 350L; Sec = 35; Tps = 10.0; Avg = 103.0; Min = 50.0; Max = 200.0; Err = 0L; ErrPct = 0.0; Active = $null; Started = $null; Finished = $null }
+}
+$lg2 = @{ Path = 'b.log'; Version = '5.6.3'; Java = '17'; Os = 'Linux'; MaxMem = 1024; Cpu = '4'; Encoding = 'UTF-8'; Jmx = 'a.jmx'; Host = 'h2'
+    Props = [ordered]@{}; PropFiles = @(); Levels = [ordered]@{ ERROR = 0; WARN = 0; INFO = 0; DEBUG = 0 }; Groups = @(); Perf = @(); ThreadGroups = @()
+    First = $t12; Last = $t12; Started = $t12; EndOfTest = $t12; ApiNg = 0; TestEnd = ''; Fatal = @(); Lines = 5; Stopped = $false
+    Summ = @(@{ Time = $t12; Kind = '+'; N = 0L; Sec = 30; Tps = 0.0; Avg = 0.0; Min = 0.0; Max = 0.0; Err = 0L; ErrPct = 0.0; Active = 0; Started = 0; Finished = 0 })
+    SummTotal = @{ Time = $t12; Kind = '='; N = 0L; Sec = 30; Tps = 0.0; Avg = 0.0; Min = 0.0; Max = 0.0; Err = 0L; ErrPct = 0.0; Active = $null; Started = $null; Finished = $null }
+}
+$ml = Merge-JMeterLogs @(@{ Tag = 's1'; Log = $lg1 }, @{ Tag = 's2'; Log = $lg2 }) 30
+
+# 4) Merge-PerfSummaries: RAMP 小計倍率 = Fm1/2 (0.5)、$calcPm の負数/小数/短縮行除外・PmDev ちょうど 20%、CATEGORY/CONTAINER なし JTL でもパーセンタイル算出
+$Dm = New-Data; $Dm.Has.Perf = $true
+for ($k = 0; $k -lt 4; $k++) {
+    Add-Sample $Dm (1700000000000L + $k * 1000L) (100 + $k * 10) 'API01_IN_A' $true '200' 'OK' '' 'TG 1-1' 1 1 100 50 50 0 '' $null 0
+    $Dm.St[$k] = 1; $Dm.Ph[$k] = 3
+}
+$mw = @(
+    @{ Stage = 1; Phase = 'RAMP'; Fm0 = 1.0; Fm1 = 1.0; Fb0 = 1.0; Fb1 = 1.0; Start = '2026/11/08 10:00:00'; End = '2026/11/08 10:01:00'; Sec = 60.0; StartMs = 1L; EndMs = 60001L }
+    @{ Stage = 1; Phase = 'EVAL'; Fm0 = 1.0; Fm1 = 1.0; Fb0 = 1.0; Fb1 = 1.0; Start = '2026/11/08 10:01:00'; End = '2026/11/08 10:04:00'; Sec = 180.0; StartMs = 60001L; EndMs = 240001L }
+)
+$mmRows = New-Object System.Collections.Generic.List[object]
+$mmRows.Add([string[]]@('1', '2026/11/08 10:01:00', '1', 'EVAL', '100', '100', '200', '200'))
+$mmRows.Add([string[]]@('2', '2026/11/08 10:02:00', '1', 'EVAL', '-1', '2.5', '100', '100'))
+$mmRows.Add([string[]]@('3', '2026/11/08 10:03:00', '1', 'EVAL', '125'))
+$mm = @{ Header = [string[]]@('MINUTE_NO', 'MINUTE_START', 'STAGE_NO', 'PHASE', 'API01', 'API02', 'SUB_M', 'TOTAL'); Rows = $mmRows }
+$sl1 = New-Object System.Collections.Generic.List[object]
+$sl1.Add(@{ Stage = 1; Phase = 'RAMP'; WinStart = '2026/11/08 10:00:00'; WinEnd = '2026/11/08 10:01:00'; WinSec = 60.0; RowType = 'API'; ApiId = 'API01'; Cont = 'IN'; Cat = '計測'; Label = 'API01_IN_A'; Factor = 0.5; TargetTps = 1.0; TargetCount = 60.0; ActualCount = 10.0; ActualTps = 0.1667; Dev = -83.33; Judge = '参考（評価区間外）'; Err = 0.0; ErrPct = 0.0; Avg = 50.0; Min = 50.0; P50 = 50.0; P90 = 50.0; P95 = 50.0; P99 = 50.0; Max = 50.0; AvgLat = 20.0; AvgCon = 0.0; Source = 'perf_summary' })
+$sl1.Add(@{ Stage = 1; Phase = 'EVAL'; WinStart = '2026/11/08 10:01:00'; WinEnd = '2026/11/08 10:04:00'; WinSec = 180.0; RowType = 'API'; ApiId = 'API01'; Cont = 'IN'; Cat = '計測'; Label = 'API01_IN_A'; Factor = 1.0; TargetTps = (7500.0 / 3600.0); TargetCount = 375.0; ActualCount = 4.0; ActualTps = (4.0 / 180.0); Dev = -98.0; Judge = 'NG'; Err = 0.0; ErrPct = 0.0; Avg = 115.0; Min = 100.0; P50 = 115.0; P90 = 130.0; P95 = 130.0; P99 = 130.0; Max = 130.0; AvgLat = 50.0; AvgCon = 0.0; Source = 'perf_summary' })
+$sl2 = New-Object System.Collections.Generic.List[object]
+$sl2.Add(@{ Stage = 1; Phase = 'EVAL'; WinStart = '2026/11/08 10:01:00'; WinEnd = '2026/11/08 10:04:00'; WinSec = 180.0; RowType = 'API'; ApiId = 'API02'; Cont = 'IN'; Cat = '計測'; Label = 'API02_IN_B'; Factor = 1.0; TargetTps = (7500.0 / 3600.0); TargetCount = 375.0; ActualCount = 0.0; ActualTps = 0.0; Dev = -100.0; Judge = 'NG'; Err = 0.0; ErrPct = 0.0; Avg = $null; Min = $null; P50 = $null; P90 = $null; P95 = $null; P99 = $null; Max = $null; AvgLat = $null; AvgCon = $null; Source = 'perf_summary' })
+$mp = Merge-PerfSummaries @($sl1, $sl2) $Dm $mw $mm 5.0
+$rampSubM = @($mp | Where-Object { $_.Phase -eq 'RAMP' -and $_.ApiId -eq 'SUB_M' })[0]
+$evalSubM = @($mp | Where-Object { $_.Phase -eq 'EVAL' -and $_.ApiId -eq 'SUB_M' })[0]
+$evalCont = @($mp | Where-Object { $_.Phase -eq 'EVAL' -and $_.ApiId -eq 'CONT_IN' })[0]
+
+@{
+    IvNewN = $sp.IvNew.N; IvNewP50 = $sp.IvNew.P50; IvSlowN = $sp.IvSlow.N; IvSlowP50 = $sp.IvSlow.P50
+    SlowWait = $sp.Events[0].SlowWait; GapBase = $sp.GapBase; StallSuspect = $sp.StallSuspect
+    ThrEmpty = $thrEmpty; ThrIntMax = $thrIntMax
+    SummN = $ml.Summ[0].N; SummSec = $ml.Summ[0].Sec; SummTps = $ml.Summ[0].Tps; SummMin = $ml.Summ[0].Min
+    SummAct = $ml.Summ[0].Active; SummSta = $ml.Summ[0].Started; SummFin = $ml.Summ[0].Finished; SummTotMin = $ml.SummTotal.Min
+    RampFac = $rampSubM.Factor; EvalSubMP50 = $evalSubM.P50
+    ContPmMin = $evalCont.PmMin; ContPmMax = $evalCont.PmMax; ContPmDev = $evalCont.PmDev
+} | ConvertTo-Json -Compress
+""".replace('__REPORT__', str(REPORT).replace("'", "''"))
+        rc, out = self._run_ps_harness(ps)
+        self.assertEqual(rc, 0, out)
+        res = json.loads(out)
+        self.assertEqual(res['IvNewN'], 2)
+        self.assertAlmostEqual(res['IvNewP50'], 60000.0)
+        self.assertEqual(res['IvSlowN'], 2)
+        self.assertAlmostEqual(res['IvSlowP50'], 60000.0)
+        self.assertEqual(res['SlowWait'], 0.0)
+        self.assertEqual(res['GapBase'], 100.0)
+        self.assertTrue(res['StallSuspect'])
+        self.assertIsNone(res['ThrEmpty'])
+        self.assertEqual(res['ThrIntMax'], 2147483647)
+        self.assertEqual(res['SummN'], 350)
+        self.assertEqual(res['SummSec'], 35)
+        self.assertAlmostEqual(res['SummTps'], 10.0)
+        self.assertEqual(res['SummMin'], 50.0)
+        self.assertEqual(res['SummAct'], 0)
+        self.assertEqual(res['SummSta'], 10)
+        self.assertEqual(res['SummFin'], 10)
+        self.assertEqual(res['SummTotMin'], 50.0)
+        self.assertAlmostEqual(res['RampFac'], 0.5)
+        self.assertAlmostEqual(res['EvalSubMP50'], 115.0)
+        # row 1 のみ有効 (100+100=200)、row 2 は負数/小数で除外、row 3 は短縮行で除外。PmTarget=250 に対し 200 はちょうど 20.0%
+        self.assertEqual(res['ContPmMin'], 200.0)
+        self.assertEqual(res['ContPmMax'], 200.0)
+        self.assertEqual(res['ContPmDev'], 20.0)
+
+    def test_perf_stage_alignment_and_defensive_parsing_bugfixes(self):
+        """複数 ZIP で区間長が異なる場合のステージ別 API TPS 整合性、perf_windows 欠損時の負荷倍率補完、小数 ACTUAL_COUNT の照合検知、および異常 error_detail.xml / Apdex / PERF 許容値の防御処理を確認する。"""
+        import time
+        with workdir() as td:
+            # 1) 複数 ZIP でサーバごとに EVAL 区間長が異なるケース (Server1: 60s で 600 件 = 10 TPS, Server2: 120s で 1200 件 = 10 TPS)
+            def dt_str(ms):
+                return time.strftime('%Y/%m/%d %H:%M:%S', time.localtime(ms // 1000))
+
+            def make_win_zip(zpath, rid, api_id, label, sec, n_eval):
+                d = td / rid
+                d.mkdir()
+                t_start = T0
+                t_end = t_start + sec * 1000
+                (d / ('perf_windows_%s.csv' % rid)).write_text(
+                    'STAGE_NO,PHASE,FACTOR_M_START,FACTOR_M_END,FACTOR_B_START,FACTOR_B_END,START,END,DURATION_SEC,START_MS,END_MS,REPORT_START_DATE,REPORT_END_DATE\n'
+                    '1,EVAL,1.0000,1.0000,1.0000,1.0000,%s,%s,%d,%d,%d,x,y\n' % (dt_str(t_start), dt_str(t_end), sec, t_start, t_end),
+                    encoding='utf-8')
+                tps = n_eval / float(sec)
+                (d / ('perf_summary_%s.csv' % rid)).write_text(
+                    'STAGE_NO,PHASE,WINDOW_START,WINDOW_END,WINDOW_SEC,ROW_TYPE,API_ID,CONTAINER,CATEGORY,LABEL,TARGET_FACTOR,TARGET_TPS,TARGET_COUNT,ACTUAL_COUNT,ACTUAL_TPS,DEVIATION_PCT,JUDGE,ERROR_COUNT,ERROR_PCT,AVG_MS,MIN_MS,P50_MS,P90_MS,P95_MS,P99_MS,MAX_MS,AVG_LATENCY_MS,AVG_CONNECT_MS\n'
+                    '1,EVAL,%s,%s,%d,API,%s,IN,計測,%s,1.0000,%.4f,%.1f,%d,%.4f,0.00,OK,0,0.00,50.0,50,50,50,50,50,50,25.0,0.0\n'
+                    '1,EVAL,%s,%s,%d,SUBTOTAL,TOTAL,-,-,【総合計】全API,,%.4f,%.1f,%d,%.4f,0.00,OK,0,0.00,50.0,50,50,50,50,50,50,25.0,0.0\n'
+                    % (dt_str(t_start), dt_str(t_end), sec, api_id, label, tps, float(n_eval), n_eval, tps,
+                       dt_str(t_start), dt_str(t_end), sec, tps, float(n_eval), n_eval, tps),
+                    encoding='utf-8')
+                jtl = ['timeStamp,elapsed,label,responseCode,success,API_ID,CONTAINER,CATEGORY,STAGE_NO,PHASE']
+                step = (sec * 1000) // n_eval
+                for k in range(n_eval):
+                    jtl.append('%d,50,%s,200,true,%s,IN,計測,1,EVAL' % (t_start + k * step, label, api_id))
+                (d / ('result_%s.jtl' % rid)).write_text('\n'.join(jtl) + '\n', encoding='utf-8')
+                with zipfile.ZipFile(str(zpath), 'w') as zf:
+                    for fp in d.iterdir():
+                        zf.write(str(fp), '%s/%s' % (rid, fp.name))
+
+            z1, z2 = td / 'w60.zip', td / 'w120.zip'
+            l1, l2 = 'API01_IN_計測_短', 'API02_IN_計測_長'
+            make_win_zip(z1, 'W60', 'API01', l1, 60, 600)
+            make_win_zip(z2, 'W120', 'API02', l2, 120, 1200)
+            out_m = td / 'diff_win_merged.xlsx'
+            rc1, log1 = run_report('-MergeZip', '%s,%s' % (z1, z2), '-o', out_m)
+            self.assertEqual(rc1, 0, log1)
+            bm = Book(out_m)
+            stage_rows = list(bm.rows('ステージ別').values())
+            tps_rows = [r for r in stage_rows if r.get('B') in (l1, l2) and isinstance(r.get('E'), float) and abs(r['E'] - 10.0) < 0.01]
+            self.assertEqual({r['B'] for r in tps_rows}, {l1, l2}, bm.text('ステージ別'))
+
+            # 2) perf_windows 欠損 + TOTAL 倍率空欄 + 小数 ACTUAL_COUNT (10.5 vs 10) + 異常 error_detail.xml ts + 負 Apdex + 異常 PERF 許容値
+            d_def = td / 'defensive_run'
+            d_def.mkdir()
+            jtl_d = ['timeStamp,elapsed,label,responseCode,responseMessage,success,API_ID,CONTAINER,CATEGORY,STAGE_NO,PHASE']
+            for k in range(10):
+                ok_s = 'false' if k == 0 else 'true'
+                code_s = '500' if k == 0 else '200'
+                jtl_d.append('%d,100,API01_IN_計測_A,%s,Err,%s,API01,IN,計測,1,EVAL' % (T0 + k * 1000, code_s, ok_s))
+            (d_def / 'result_DEF1.jtl').write_text('\n'.join(jtl_d) + '\n', encoding='utf-8')
+            (d_def / 'perf_summary_DEF1.csv').write_text(
+                'STAGE_NO,PHASE,WINDOW_START,WINDOW_END,WINDOW_SEC,ROW_TYPE,API_ID,CONTAINER,CATEGORY,LABEL,TARGET_FACTOR,TARGET_TPS,TARGET_COUNT,ACTUAL_COUNT,ACTUAL_TPS,DEVIATION_PCT,JUDGE,ERROR_COUNT,ERROR_PCT,AVG_MS,MIN_MS,P50_MS,P90_MS,P95_MS,P99_MS,MAX_MS,AVG_LATENCY_MS,AVG_CONNECT_MS\n'
+                '1,EVAL,2026/11/08 10:00:00,2026/11/08 10:01:00,60,API,API01,IN,計測,API01_IN_計測_A,1.5000,0.5000,30.0,10.5,0.1750,-65.00,NG,1,10.00,100.0,100,100,100,100,100,100,50.0,0.0\n'
+                '1,EVAL,2026/11/08 10:00:00,2026/11/08 10:01:00,60,SUBTOTAL,TOTAL,-,-,【総合計】全API,,0.5000,30.0,10.5,0.1750,-65.00,NG,1,10.00,100.0,100,100,100,100,100,100,50.0,0.0\n',
+                encoding='utf-8')
+            (d_def / 'error_detail.xml').write_text(
+                '<?xml version="1.0" encoding="UTF-8"?><testResults version="1.2">'
+                '<httpSample t="100" ts="9999999999999999" s="false" lb="API01_IN_計測_A" rc="500"/>'
+                '<httpSample t="100" s="false" lb="API01_IN_計測_A" rc="500"/>'
+                '</testResults>\n', encoding='utf-8')
+            (d_def / 'jmeter_DEF1.log').write_text(
+                '2026-11-08 10:00:00,000 INFO o.a.j.JMeter: Version 5.6.3\n'
+                '2026-11-08 10:00:00,001 INFO o.a.j.JMeter: Setting JMeter property: jmeter.reportgenerator.apdex_satisfied_threshold=-10\n'
+                '2026-11-08 10:00:00,002 INFO o.a.j.JMeter: Setting JMeter property: jmeter.reportgenerator.apdex_tolerated_threshold=0\n'
+                '2026-11-08 10:00:00,003 INFO o.a.j.JMeter: Setting JMeter property: TOLERANCE_PCT=-5\n'
+                '2026-11-08 10:00:00,004 INFO o.a.j.e.J.Z01: PERF 判定 許容 ±.%\n',
+                encoding='utf-8')
+            out_def = td / 'defensive.xlsx'
+            rc2, log2 = run_report('-i', d_def, '-o', out_def)
+            self.assertEqual(rc2, 0, log2)
+            bd = Book(out_def)
+            # perf_windows 無しでもステージ別に負荷倍率 1.50 が補完される
+            self.assertIn('S1（×1.50）', bd.text('ステージ別'))
+            # 負の Apdex プロパティは無視されて既定値 T=500 / F=1500 を維持
+            self.assertIn('T=500 ms', bd.text('サマリー'))
+            # 小数 ACTUAL_COUNT (10.5 vs 10) が「差あり」として検知される
+            self.assertIn('差あり', bd.text('試験情報'))
+            self.assertIn('10.5', bd.text('試験情報'))
+            # 異常 ts の error_detail.xml が落ちず、1969/12/31 などの不正日時も出ない
+            err_rows = bd.rows('エラー分析')
+            det_rows = [r for r in err_rows.values() if r.get('D') == 'API01_IN_計測_A' and r.get('F') == '500']
+            self.assertEqual(len(det_rows), 2, bd.text('エラー分析'))
+            for dr in det_rows:
+                self.assertNotIn('B', dr)
+
 
 if __name__ == '__main__':
     unittest.main()

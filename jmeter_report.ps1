@@ -121,6 +121,11 @@ function Format-Limit([double]$v) {
     if ($v -eq [Math]::Truncate($v)) { return (N0 $v) }
     return $v.ToString('G15', $script:Inv)
 }
+# 判定基準に倍率（0.8 など）を掛けた値を 10 進精度で求める（lim * 0.8 の 2 進浮動小数点誤差で境界判定がずれるのを防ぐ）
+function Get-ScaledLimit([double]$v, [decimal]$factor) {
+    if ([Math]::Abs($v) -le 1e27) { return [double]([decimal]$v * $factor) }
+    return ($v * [double]$factor)
+}
 # 数値 → 小数 1 桁の表示（3 桁区切り。$null は -）
 function N1($v) { if ($null -eq $v) { return '-' }; return (Format-Num ([double]$v) '#,##0.0') }
 # 数値 → 小数 2 桁の表示（3 桁区切り。$null は -）
@@ -2020,21 +2025,22 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
                 $a = @{}
                 foreach ($nm in @('t', 'lt', 'ct', 'ts', 's', 'lb', 'rc', 'rm', 'tn', 'by', 'sby', 'ng', 'na')) { $a[$nm] = $xr.GetAttribute($nm) }
                 $ts = 0L
-                if (-not [long]::TryParse([string]$a.ts, [ref]$ts)) {
+                if (-not [long]::TryParse([string]$a.ts, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$ts)) {
                     try { $ts = ParseJtlTime ([string]$a.ts) } catch { $ts = -1L }
                 }
+                if ($null -eq $D -and ($ts -lt 0 -or $ts -gt $script:MaxEpochMs)) { $ts = -1L }
                 $el = 0
-                $hasElapsed = [int]::TryParse([string]$a.t, [ref]$el)
+                $hasElapsed = [int]::TryParse([string]$a.t, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$el)
                 if ($null -ne $D) {
                     # 属性の省略は認める。値がある場合の条件は CSV の数値列とそろえる。
                     $by = 0L; $sb = 0L; $lt = 0; $cn = 0; $ng = 0; $na = 0
                     $valid = ($hasElapsed -and $ts -ge 0 -and $el -ge 0 -and $ts -le ($script:MaxEpochMs - $el) -and
-                        ($null -eq $a.by -or ([long]::TryParse($a.by, [ref]$by) -and $by -ge 0)) -and
-                        ($null -eq $a.sby -or ([long]::TryParse($a.sby, [ref]$sb) -and $sb -ge 0)) -and
-                        ($null -eq $a.lt -or ([int]::TryParse($a.lt, [ref]$lt) -and $lt -ge 0)) -and
-                        ($null -eq $a.ct -or ([int]::TryParse($a.ct, [ref]$cn) -and $cn -ge 0)) -and
-                        ($null -eq $a.ng -or ([int]::TryParse($a.ng, [ref]$ng) -and $ng -ge 0)) -and
-                        ($null -eq $a.na -or ([int]::TryParse($a.na, [ref]$na) -and $na -ge 0)))
+                        ($null -eq $a.by -or ([long]::TryParse($a.by, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$by) -and $by -ge 0)) -and
+                        ($null -eq $a.sby -or ([long]::TryParse($a.sby, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$sb) -and $sb -ge 0)) -and
+                        ($null -eq $a.lt -or ([int]::TryParse($a.lt, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$lt) -and $lt -ge 0)) -and
+                        ($null -eq $a.ct -or ([int]::TryParse($a.ct, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$cn) -and $cn -ge 0)) -and
+                        ($null -eq $a.ng -or ([int]::TryParse($a.ng, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$ng) -and $ng -ge 0)) -and
+                        ($null -eq $a.na -or ([int]::TryParse($a.na, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$na) -and $na -ge 0)))
                 }
                 if ($null -ne $D -and -not $valid) {
                     $D.Bad++
@@ -2132,10 +2138,10 @@ function Read-ApiResultLog([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) 
                 $ts = -1L
                 if ([DateTimeOffset]::TryParseExact($f[0], 'yyyy-MM-dd HH:mm:ss.fff', $script:Inv, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$dt)) { $ts = $dt.ToUnixTimeMilliseconds() }
                 $el = 0
-                $hasElapsed = [int]::TryParse($f[3], [ref]$el)
+                $hasElapsed = [int]::TryParse($f[3], [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$el)
                 if ($null -ne $D -and (-not $hasElapsed -or $ts -lt 0 -or $el -lt 0 -or $ts -gt ($script:MaxEpochMs - $el))) { $D.Bad++; continue }
                 $by = 0L
-                if ($null -ne $D -and (-not [long]::TryParse($f[4], [ref]$by) -or $by -lt 0)) { $D.Bad++; continue }
+                if ($null -ne $D -and (-not [long]::TryParse($f[4], [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$by) -or $by -lt 0)) { $D.Bad++; continue }
                 $msg = ''
                 if ($f.Length -gt 8) { $msg = $f[8] }
                 if (-not $ok -and $res.Details.Count -lt $maxDetail) {
@@ -2224,7 +2230,8 @@ function Read-PerfPlan([string]$path) {
 # SEND_ONLY 実行時の一時 JMX 名（.run_<RUN_ID>__<元のJMX名>.jmx）から元の JMX ファイル名を復元する
 function Get-OriginalJmxFileName([string]$jmxPath) {
     if (-not $jmxPath) { return '' }
-    $nm = [System.IO.Path]::GetFileName($jmxPath.Replace('/', '\'))
+    $sep = [System.IO.Path]::DirectorySeparatorChar
+    $nm = [System.IO.Path]::GetFileName($jmxPath.Replace('\', $sep).Replace('/', $sep))
     if ($nm -match '^\.run_.+?__(.+\.jmx)$') { return $Matches[1] }
     return $nm
 }
@@ -2232,16 +2239,18 @@ function Read-JmxInfo([string]$jmxPath, [string]$resultDir) {
     # テストプラン名（JMX の TestPlan の testname）。JMX はログの Loading file のパス → 結果フォルダの 1～2 つ上を探す
     $cands = New-Object System.Collections.Generic.List[string]
     if ($jmxPath) {
+        $sep = [System.IO.Path]::DirectorySeparatorChar
+        $normJmx = $jmxPath.Replace('\', $sep).Replace('/', $sep)
         $cands.Add($jmxPath)
-        $nmRaw = [System.IO.Path]::GetFileName($jmxPath.Replace('/', '\'))
+        $nmRaw = [System.IO.Path]::GetFileName($normJmx)
         $nmOrig = Get-OriginalJmxFileName $jmxPath
         $names = New-Object System.Collections.Generic.List[string]
         if ($nmOrig) { $names.Add($nmOrig) }
         if ($nmRaw -and $nmRaw -ne $nmOrig) { $names.Add($nmRaw) }
-        $dirOf = [System.IO.Path]::GetDirectoryName($jmxPath.Replace('/', '\'))
+        $dirOf = [System.IO.Path]::GetDirectoryName($normJmx)
         if ($dirOf -and $nmOrig -and $nmOrig -ne $nmRaw) { $cands.Add((Join-Path $dirOf $nmOrig)) }
         foreach ($nm in $names) {
-            foreach ($up in @('.', '..', '..\..')) { $cands.Add((Join-Path (Join-Path $resultDir $up) $nm)) }
+            foreach ($up in @('.', '..', (Join-Path '..' '..'))) { $cands.Add((Join-Path (Join-Path $resultDir $up) $nm)) }
         }
     }
     foreach ($p in $cands) {
@@ -2465,7 +2474,11 @@ function Get-Analysis($D, $opt) {
         # スレッドごとの直前の新規接続・遅延の時刻 → 間隔（ミリ秒）
         $zivNew = New-Object 'System.Collections.Generic.List[long]'
         $zivSlow = New-Object 'System.Collections.Generic.List[long]'
-        if ($zHasTh) { $zthA = $D.Th.ToArray(); $zthNew = New-Object long[] $D.ThTg.Count; $zthSlow = New-Object long[] $D.ThTg.Count }
+        $zNewUnsorted = $false; $zSlowUnsorted = $false
+        if ($zHasTh) {
+            $zthA = $D.Th.ToArray(); $zthNew = New-Object long[] $D.ThTg.Count; $zthSlow = New-Object long[] $D.ThTg.Count
+            for ($k = 0; $k -lt $D.ThTg.Count; $k++) { $zthNew[$k] = -1L; $zthSlow[$k] = -1L }
+        }
     }
     $bk = New-Object int[] $n
     # 区間の番号 = Floor((時刻 − 区切りの時刻) ÷ 間隔)。1 件ごとの [Math]::Floor（メソッドの呼び出し）は PowerShell 7 で遅いため、
@@ -2506,7 +2519,17 @@ function Get-Analysis($D, $opt) {
             if ($zSecLab) { $zsecLabN[$zs * $L + $zli]++ }
             if ($zc -gt 0) {
                 $zsecNew[$zs]++
-                if ($zHasTh) { $zi = $zthA[$i]; if ($zi -ge 0) { $zp = $zthNew[$zi]; if ($zp -gt 0 -and $zt -gt $zp) { $zivNew.Add($zt - $zp) }; $zthNew[$zi] = $zt } }
+                if ($zHasTh) {
+                    $zi = $zthA[$i]
+                    if ($zi -ge 0) {
+                        $zp = $zthNew[$zi]
+                        if ($zp -ge 0) {
+                            if ($zt -gt $zp) { $zivNew.Add($zt - $zp) }
+                            elseif ($zt -lt $zp) { $zNewUnsorted = $true }
+                        }
+                        $zthNew[$zi] = $zt
+                    }
+                }
             }
             if ($e -ge $zThr[$zli]) {
                 $zsecSlow[$zs]++
@@ -2515,9 +2538,45 @@ function Get-Analysis($D, $opt) {
                 $zlabSlow[$zli]++; $zlabSlowEl[$zli] += $e; $zlabSlowCn[$zli] += $zc; $zlabSlowLt[$zli] += $zl
                 if ($zc -gt 0) { $zsecSlowNew[$zs]++; $zlabSlowNew[$zli]++ }
                 if ($zSecLab) { $zsecLabSlow[$zs * $L + $zli]++ }
-                if ($zHasTh) { $zi = $zthA[$i]; if ($zi -ge 0) { $zp = $zthSlow[$zi]; if ($zp -gt 0 -and $zt -gt $zp) { $zivSlow.Add($zt - $zp) }; $zthSlow[$zi] = $zt } }
+                if ($zHasTh) {
+                    $zi = $zthA[$i]
+                    if ($zi -ge 0) {
+                        $zp = $zthSlow[$zi]
+                        if ($zp -ge 0) {
+                            if ($zt -gt $zp) { $zivSlow.Add($zt - $zp) }
+                            elseif ($zt -lt $zp) { $zSlowUnsorted = $true }
+                        }
+                        $zthSlow[$zi] = $zt
+                    }
+                }
             }
         }
+    }
+    # 同一スレッドの行が時系列順でない JTL（並べ替え済み・TransactionController の親子など）では、スレッド別に昇順ソートして間隔を求める
+    if ($zDo -and $zHasTh -and ($zNewUnsorted -or $zSlowUnsorted)) {
+        $rebuildIv = {
+            param([bool]$isSlow)
+            $perTh = New-Object 'System.Collections.Generic.Dictionary[int,object]'
+            for ($i = 0; $i -lt $n; $i++) {
+                $zi = $zthA[$i]
+                if ($zi -lt 0) { continue }
+                $hit = if ($isSlow) { $elA[$i] -ge $zThr[$liA[$i]] } else { $cnA[$i] -gt 0 }
+                if (-not $hit) { continue }
+                $lst = $null
+                if (-not $perTh.TryGetValue($zi, [ref]$lst)) { $lst = New-Object 'System.Collections.Generic.List[long]'; $perTh[$zi] = $lst }
+                $lst.Add($tsA[$i])
+            }
+            $resIv = New-Object 'System.Collections.Generic.List[long]'
+            foreach ($lst in $perTh.Values) {
+                if ($lst.Count -lt 2) { continue }
+                $arr = $lst.ToArray()
+                [Array]::Sort($arr)
+                for ($j = 1; $j -lt $arr.Length; $j++) { if ($arr[$j] -gt $arr[$j - 1]) { $resIv.Add($arr[$j] - $arr[$j - 1]) } }
+            }
+            return , $resIv
+        }
+        if ($zNewUnsorted) { $zivNew = & $rebuildIv $false }
+        if ($zSlowUnsorted) { $zivSlow = & $rebuildIv $true }
     }
     $totalM2 = 0.0
     for ($k = 0; $k -lt $L; $k++) {
@@ -2589,6 +2648,7 @@ function Get-Analysis($D, $opt) {
     $A.Thirds = New-Object System.Collections.Generic.List[object]
     if ($opt.EvalWindows -and $opt.EvalWindows.Count -gt 0) {
         foreach ($w in $opt.EvalWindows) {
+            if ($null -eq $w.StartMs -or $null -eq $w.EndMs) { continue }
             $r = Compare-Thirds $bucketList $w.StartMs $w.EndMs $bms
             if ($r) { $r.Name = 'ステージ' + $w.Stage + ' 評価区間'; $A.Thirds.Add($r) }
         }
@@ -2850,7 +2910,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         for ($q = 0; $q -lt $nSec; $q++) {
             $isSp[$q] = $false
             $v = $secSlow[$q]
-            if ($v -lt 3 -or $v -lt 0.1 * $secN[$q]) { continue }
+            if ($v -lt 3 -or ([long]$v * 10L) -lt [long]$secN[$q]) { continue }
             $lam = $secN[$q] * $rBg
             if ($v -ge $lam + 4.0 * [Math]::Sqrt($lam) + 1.0) { $isSp[$q] = $true; $spSec++ }
         }
@@ -2902,7 +2962,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         $ev.Som = [int](($baseSec + $pk) % 60)
         $ev.Dur = $ev.E - $ev.S + 1
         $ev.SlowAvg = $null; $ev.SlowCn = $null; $ev.SlowWait = $null; $ev.NewShare = $null
-        if ($ns -gt 0) { $ev.SlowAvg = $se / $ns; $ev.SlowCn = $sc / $ns; $ev.SlowWait = ($sl - $sc) / $ns; $ev.NewShare = $nsNew / [double]$ns }
+        if ($ns -gt 0) { $ev.SlowAvg = $se / $ns; $ev.SlowCn = $sc / $ns; $ev.SlowWait = [Math]::Max(0.0, ($sl - $sc) / $ns); $ev.NewShare = $nsNew / [double]$ns }
         $ev.Gap = $null; $ev.StartGap = $null; $ev.Stall = $false
         # 遅延の多い API（上位 3 つ）と、遅延のあった API・集計グループ
         $ev.Top = New-Object System.Collections.Generic.List[object]
@@ -3047,7 +3107,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
             if (-not $near) { $cand.Add($q) }
         }
         $step = [Math]::Max(1, [int][Math]::Ceiling($cand.Count / 200.0))
-        $baseGaps = New-Object double[] $starts.Count
+        $baseGaps = New-Object object[] $starts.Count
         $allBase = New-Object 'System.Collections.Generic.List[long]'
         for ($si = 0; $si -lt $starts.Count; $si++) {
             $gl = New-Object 'System.Collections.Generic.List[long]'
@@ -3057,7 +3117,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
                 if ($null -ne $g0) { $gl.Add([long]$g0); $allBase.Add([long]$g0) }
             }
             $qq = Get-Quantiles $gl
-            $baseGaps[$si] = $(if ($qq.N -gt 0) { [double]$qq.P50 } else { 0.0 })
+            $baseGaps[$si] = $(if ($qq.N -gt 0) { [double]$qq.P50 } else { $null })
         }
         if ($allBase.Count -gt 0) { $R.GapBase = (Get-Quantiles $allBase).P50 }
         $evGaps = New-Object 'System.Collections.Generic.List[long]'
@@ -3071,7 +3131,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
                 $g0 = Get-StartGapMs $starts[$si] $f0 $t0
                 if ($null -eq $g0) { continue }
                 if ($null -eq $gMax -or $g0 -gt $gMax) { $gMax = $g0 }
-                if ($baseGaps[$si] -gt 0 -and $g0 -ge [Math]::Max(300.0, 4.0 * $baseGaps[$si])) { $flag = $true }
+                if ($null -ne $baseGaps[$si] -and $g0 -ge [Math]::Max(300.0, 4.0 * [double]$baseGaps[$si])) { $flag = $true }
             }
             $ev.StartGap = $gMax
             $ev.Stall = $flag
@@ -3119,10 +3179,14 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         }
         if ($z.SecLab) {
             if ($row.SpN -gt 0) { $row.SpRate = $row.SpSlow / [double]$row.SpN }
-            $outN = $nk - $row.SpN
-            if ($outN -gt 0) { $row.OutRate = ($sk - $row.SpSlow) / $outN }
+            $outN = [long]$row.N - [long]$row.SpN
+            $outSlow = [long]$row.Slow - [long]$row.SpSlow
+            if ($outN -gt 0) { $row.OutRate = $outSlow / [double]$outN }
             # スパイクで遅延した API: スパイク中の件数が 5 件以上で、スパイク中の遅延の割合が 10% 以上かつスパイク外の 3 倍以上
-            if ($nEv -gt 0 -and $row.SpN -ge 5) { $row.Part = ($null -ne $row.SpRate -and $row.SpRate -ge 0.1 -and ($null -eq $row.OutRate -or $row.SpRate -ge 3 * $row.OutRate)) }
+            # 3/5 (0.6) >= 3 * 1/5 (0.6000000000000001) が浮動小数点誤差で偽になるのを防ぐため、正確な積で比べる
+            if ($nEv -gt 0 -and $row.SpN -ge 5) {
+                $row.Part = (($row.SpSlow * 10L) -ge $row.SpN -and ($outN -le 0 -or ([decimal]$row.SpSlow * $outN) -ge ([decimal]3 * $outSlow * $row.SpN)))
+            }
         }
         $R.Labels.Add($row)
     }
@@ -3137,7 +3201,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         if ($cConn -ge $cWait -and $cConn -ge $cRecv) { $R.Cause = 'connect' } elseif ($cWait -ge $cRecv) { $R.Cause = 'wait' } else { $R.Cause = 'recv' }
     }
     # 新規接続の遅延: 遅延サンプルの半数以上が新規接続で、全体の新規接続の割合の 2 倍以上
-    $R.ConnSlow = ($R.HasConnect -and $slowTot -ge 20 -and $null -ne $R.NewSlow -and $R.NewSlow -ge 0.5 -and $R.NewSlow -ge 2 * $R.NewAll)
+    $R.ConnSlow = ($R.HasConnect -and $slowTot -ge 20 -and ($slowNew * 2L) -ge $slowTot -and ([decimal]$slowNew * $A.N) -ge ([decimal]2 * [long]$cnPos * $slowTot))
     # ---- 集計グループ別（perf 構成の CONTAINER。2 つ以上ある場合）
     $grp = [ordered]@{}
     foreach ($row in $R.Labels) {
@@ -3152,9 +3216,12 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         # 集計グループの名前の順（JTL の行の順に左右されない）
         foreach ($gr in @($grp.Values | Sort-Object -Property @{ Expression = { [string]$_.Name } })) {
             if ($gr.SpN -gt 0) { $gr.SpRate = $gr.SpSlow / [double]$gr.SpN }
-            $outN = $gr.N - $gr.SpN
-            if ($outN -gt 0) { $gr.OutRate = ($gr.Slow - $gr.SpSlow) / [double]$outN }
-            if ($nEv -gt 0 -and $gr.SpN -ge 5) { $gr.Part = ($null -ne $gr.SpRate -and $gr.SpRate -ge 0.1 -and ($null -eq $gr.OutRate -or $gr.SpRate -ge 3 * $gr.OutRate)) }
+            $outN = [long]$gr.N - [long]$gr.SpN
+            $outSlow = [long]$gr.Slow - [long]$gr.SpSlow
+            if ($outN -gt 0) { $gr.OutRate = $outSlow / [double]$outN }
+            if ($nEv -gt 0 -and $gr.SpN -ge 5) {
+                $gr.Part = (($gr.SpSlow * 10L) -ge $gr.SpN -and ($outN -le 0 -or ([decimal]$gr.SpSlow * $outN) -ge ([decimal]3 * $outSlow * $gr.SpN)))
+            }
             $R.Groups.Add($gr)
         }
     }
@@ -3201,8 +3268,8 @@ function Get-PerfRows($records, $plan = $null) {
         foreach ($pa in $plan.Apis) { $byLabel[$pa.Label] = $pa }
         foreach ($row in $list) {
             if ($row.RowType -ne 'API' -or $null -eq $row.Factor -or $row.WinSec -le 0) { continue }
-            $pa = $byLabel[$row.Label]
-            if (-not $pa -or $pa.Tps -ne ($pa.RatePh / 3600.0)) { continue }
+            $pa = $null
+            if (-not $byLabel.TryGetValue($row.Label, [ref]$pa) -or $pa.Tps -ne ($pa.RatePh / 3600.0)) { continue }
             $target = $pa.Tps * $row.Factor
             if ((Round-HalfUp $target 4) -eq $row.TargetTps -and (Round-HalfUp ($target * $row.WinSec) 1) -eq $row.TargetCount) {
                 $row.PlanTps = $target
@@ -3250,6 +3317,17 @@ function Set-PerfJudge($row, [double]$tol) {
     elseif ([Math]::Abs($row.Dev) -le $tol) { $row.Judge = 'OK' }
     else { $row.Judge = 'NG' }
 }
+# perf_summary の ACTUAL_TPS（小数 4 桁）を、実績件数 ÷ 区間長から復元する（端数のある区間などで 4 桁一致しない場合は ACTUAL_TPS のまま）
+function Get-RestoredPerfTps($row) {
+    $rate = $row.ActualTps
+    if ($row.Source -ne 'perf_summary(merged)' -and $null -ne $row.WinSec) {
+        $restored = if ($row.WinSec -gt 0) { Div $row.ActualCount $row.WinSec } else { $null }
+        if ($null -eq $row.ActualTps -or ($null -ne $restored -and (Round-HalfUp $restored 4) -eq (Round-HalfUp $row.ActualTps 4))) {
+            $rate = $restored
+        }
+    }
+    return $rate
+}
 # API・ステージ・小計で同じ規則を使う。合算に必要な値が一部だけ欠ける場合も、0 で補わない。
 function Get-PerfTotal($rows, [string]$phase, [double]$tol) {
     $total = @{ Phase = $phase; TargetTps = 0.0; TargetCount = 0.0; ActualTps = 0.0; ActualCount = 0.0; Err = 0.0
@@ -3269,16 +3347,7 @@ function Get-PerfTotal($rows, [string]$phase, [double]$tol) {
         }
         # perf_summary の ACTUAL_TPS は小数 4 桁。各送信元の実績件数と区間長から復元して加算する。
         # 統合済みの行は、送信元ごとに区間長が違う場合があるため、そのまま用いる。
-        # WINDOW_SEC は四捨五入した整数秒のため、端数のある区間（途中で締めた区間など）では、件数 ÷ WINDOW_SEC が実際の件/秒と合わない。
-        # 復元した値は、ACTUAL_TPS と小数 4 桁まで一致する場合だけ使う（合わない場合は ACTUAL_TPS。ACTUAL_TPS が無い場合は復元した値）
-        $rate = $row.ActualTps
-        if ($row.Source -ne 'perf_summary(merged)' -and $null -ne $row.WinSec) {
-            $restored = if ($row.WinSec -gt 0) { Div $row.ActualCount $row.WinSec } else { $null }
-            if ($null -eq $row.ActualTps -or ($null -ne $restored -and
-                    [Math]::Round([double]$restored, 4, [System.MidpointRounding]::AwayFromZero) -eq [Math]::Round([double]$row.ActualTps, 4, [System.MidpointRounding]::AwayFromZero))) {
-                $rate = $restored
-            }
-        }
+        $rate = Get-RestoredPerfTps $row
         if ($null -eq $rate) { $total.ActualTps = $null }
         elseif ($null -ne $total.ActualTps) { $total.ActualTps += $rate }
         if ($row.ActualCount -gt 0) {
@@ -3326,7 +3395,8 @@ function Get-PerfRowsFromJtl($A, $D, $windows, $plan, [double]$tol) {
             }
             $pa = $null
             if ($planByLabel.TryGetValue($lbl, [ref]$pa)) {
-                $cont = $pa.Cont; $cat = $pa.Cat
+                if ($pa.Cont) { $cont = $pa.Cont }
+                if ($pa.Cat) { $cat = $pa.Cat }
                 if (-not $apiId -and $lbl -match '^([A-Za-z0-9]+)_') { $apiId = $Matches[1] }
             }
             $fac = $w.Fm0; $facEnd = $w.Fm1
@@ -3444,10 +3514,10 @@ function Get-Findings($A, $D, $ctx) {
             if ($s.Pct -gt $lim) {
                 $over.Add($s)
                 $act = 'サーバ側の処理時間（AP・DB・外部連携）を確認してください。'
-                if ($D.Has.Latency -and $s.AvgLat -gt 0 -and $s.AvgLat -ge $s.Avg * 0.8) { $act = '応答時間の大半が最初の 1 バイトを受け取るまで（Latency）で、サーバ側の処理待ちが主な要因です。AP・DB・外部連携の処理時間を確認してください。' }
-                if ($D.Has.Connect -and $s.AvgCon -gt 0 -and $s.AvgCon -ge $s.Avg * 0.3) { $act = '接続の確立（Connect）に時間がかかっています。KeepAlive・TLS・ロードバランサの設定を確認してください。' }
+                if ($D.Has.Latency -and $s.AvgLat -gt 0 -and ($s.Avg -le 0 -or [Math]::Round($s.AvgLat / $s.Avg, 12) -ge 0.8)) { $act = '応答時間の大半が最初の 1 バイトを受け取るまで（Latency）で、サーバ側の処理待ちが主な要因です。AP・DB・外部連携の処理時間を確認してください。' }
+                if ($D.Has.Connect -and $s.AvgCon -gt 0 -and ($s.Avg -le 0 -or [Math]::Round($s.AvgCon / $s.Avg, 12) -ge 0.3)) { $act = '接続の確立（Connect）に時間がかかっています。KeepAlive・TLS・ロードバランサの設定を確認してください。' }
                 Add-Finding $A '重大' '応答時間' $s.Label ($P.ToString() + '%tile が ' + (Ms $s.Pct) + ' で、基準（' + ((Format-Limit $lim) + ' ms') + ' 以下）を超えています（平均 ' + (Ms $s.Avg) + '・最大 ' + (Ms $s.Max) + '）。') $act
-            } elseif ($s.Pct -gt $lim * 0.8) {
+            } elseif ($s.Pct -gt (Get-ScaledLimit $lim 0.8)) {
                 Add-Finding $A '注意' '応答時間' $s.Label ($P.ToString() + '%tile が ' + (Ms $s.Pct) + ' で、基準の ' + (Pc ($s.Pct / $lim) 0) + ' に達しており余裕が少ない状態です。') '負荷を増やした場合に基準を超える可能性があります。段階増加（perf 構成の P3）などで余裕を確認してください。'
             }
         }
@@ -3455,9 +3525,9 @@ function Get-Findings($A, $D, $ctx) {
             Add-Finding $A '情報' '応答時間' '全体' ('全 ' + $A.L + ' API の ' + $P + '%tile が基準（' + ((Format-Limit $lim) + ' ms') + ' 以下）を満たしています（最も遅い API: ' + $worst.Label + ' ' + (Ms $worst.Pct) + '）。') '-'
         }
         foreach ($s in $A.Labels) {
-            if ($s.N -ge 30 -and $null -ne $s.Tail -and $s.Tail -ge 5 -and $s.P99 -ge 500) {
+            if ($s.N -ge 30 -and $null -ne $s.Tail -and [Math]::Round($s.Tail, 12) -ge 5 -and $s.P99 -ge 500) {
                 Add-Finding $A '注意' 'ばらつき' $s.Label ('応答時間のばらつきが大きく、中央値 ' + (Ms $s.Med) + ' に対して 99%tile が ' + (Ms $s.P99) + '（' + (N1 $s.Tail) + ' 倍）です。') '一部のリクエストだけが遅くなる要因（GC の停止・ロック待ち・DB の遅いクエリ・接続プールの待ち・外部 API の遅延）を確認してください。'
-            } elseif ($s.N -ge 30 -and $s.Max -ge 3000 -and $s.P90 -gt 0 -and $s.Max -ge $s.P90 * 10) {
+            } elseif ($s.N -ge 30 -and $s.Max -ge 3000 -and $s.P90 -gt 0 -and [Math]::Round($s.Max / $s.P90, 12) -ge 10) {
                 Add-Finding $A '注意' '突出' $s.Label ('最大応答時間 ' + (Ms $s.Max) + ' が 90%tile（' + (Ms $s.P90) + '）の ' + (N1 ($s.Max / $s.P90)) + ' 倍と突出しています。') '突出した時刻（時系列シート）のサーバのログ・リソース（CPU・GC・ディスク）を確認してください。'
             }
         }
@@ -3466,21 +3536,21 @@ function Get-Findings($A, $D, $ctx) {
         foreach ($r in $A.Thirds) {
             if ($null -eq $r.RtRatio) { continue }
             $periodL = '（' + $r.Name + ' ' + (FromEpoch $r.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $r.To).ToString('HH:mm:ss', $script:Inv) + '）'
-            foreach ($x in @($r.Labels | Where-Object { $null -ne $_.Ratio -and $_.Ratio -ge 1.2 -and ($_.Last - $_.First) -ge 30 } | Sort-Object { - $_.Ratio } | Select-Object -First 5)) {
+            foreach ($x in @($r.Labels | Where-Object { $null -ne $_.Ratio -and [Math]::Round($_.Ratio, 12) -ge 1.2 -and [Math]::Round(($_.Last - $_.First), 12) -ge 30 } | Sort-Object { - $_.Ratio } | Select-Object -First 5)) {
                 if ($degCount -ge 8) { break }
                 Add-Finding $A '警告' '安定性' $D.Labels[$x.Ix] ('前半と後半で平均応答時間が ' + (Ms $x.First) + ' → ' + (Ms $x.Last) + '（' + (SgnPc (($x.Ratio - 1) * 100)) + '）に増えています' + $periodL + '。') 'この API が時間とともに遅くなっています。処理の内容（DB の検索・データ量の増加・接続プール・キャッシュ）を確認し、長時間の試験（ロングラン）で再確認してください。'
                 $degCount++
             }
             $chg = ($r.RtRatio - 1) * 100
             $period = '（' + $r.Name + ' ' + (FromEpoch $r.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $r.To).ToString('HH:mm:ss', $script:Inv) + '）'
-            if ($r.RtRatio -ge 1.2 -and ($r.AvgLast - $r.AvgFirst) -ge 30) {
+            if ([Math]::Round($r.RtRatio, 12) -ge 1.2 -and [Math]::Round(($r.AvgLast - $r.AvgFirst), 12) -ge 30) {
                 Add-Finding $A '警告' '安定性' $r.Name ('前半と後半で平均応答時間が ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc $chg) + '）に増えています' + $period + '。') 'メモリリーク・接続プールの枯渇・キャッシュや DB の肥大化など、時間とともに悪化する要因を確認してください。長時間の試験（ロングラン）での再確認をお勧めします。'
-            } elseif ($r.RtRatio -le 0.8 -and ($r.AvgFirst - $r.AvgLast) -ge 30) {
+            } elseif ([Math]::Round($r.RtRatio, 12) -le 0.8 -and [Math]::Round(($r.AvgFirst - $r.AvgLast), 12) -ge 30) {
                 Add-Finding $A '情報' '安定性' $r.Name ('後半の平均応答時間が前半より ' + (SgnPc $chg) + '（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '）で、ウォームアップやキャッシュの効果と考えられます' + $period + '。') '-'
             } else {
                 Add-Finding $A '情報' '安定性' $r.Name ('前半と後半の平均応答時間は ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc $chg) + '）で安定しています' + $period + '。') '-'
             }
-            if (-not $ctx.IsPerf -and $null -ne $r.TpsRatio -and $r.TpsRatio -lt 0.8) {
+            if (-not $ctx.IsPerf -and $null -ne $r.TpsRatio -and [Math]::Round($r.TpsRatio, 12) -lt 0.8) {
                 Add-Finding $A '注意' '安定性' $r.Name ('スループットが前半 ' + (Tps $r.TpsFirst) + ' → 後半 ' + (Tps $r.TpsLast) + '（' + (SgnPc (($r.TpsRatio - 1) * 100)) + '）に低下しています。') '同じスレッド数でスループットが下がる場合は、応答時間の増加（サーバの処理能力の低下）が原因です。時系列シートで変化した時刻を確認してください。'
             }
         }
@@ -3517,7 +3587,7 @@ function Get-Findings($A, $D, $ctx) {
             }
         }
         # ---- 接続・Apdex・件数
-        if ($D.Has.Connect -and $T.AvgCon -ge 50 -and $T.Avg -gt 0 -and $T.AvgCon -ge $T.Avg * 0.2) {
+        if ($D.Has.Connect -and $T.AvgCon -ge 50 -and $T.Avg -gt 0 -and [Math]::Round($T.AvgCon / $T.Avg, 12) -ge 0.2) {
             Add-Finding $A '注意' '接続' '全体' ('接続の確立（Connect）に平均 ' + (Ms $T.AvgCon) + '（応答時間の ' + (Pc ($T.AvgCon / $T.Avg) 0) + '）かかっています。新規に接続したリクエストの割合は ' + (Pc $T.CnRatio 1) + ' です。') 'KeepAlive（接続の再利用）が無効になっていないか、TLS のハンドシェイク・ロードバランサ・プロキシの処理を確認してください。'
         }
         $rating = Get-ApdexRating $T.Apdex
@@ -3593,7 +3663,7 @@ function Get-Findings($A, $D, $ctx) {
             $iv = & $stageIv $r
             $pa = & $planApi $r
             if ($null -ne $r.ActualTps -and $null -ne $r.TargetTps -and $r.ActualTps -lt $r.TargetTps) {
-                if ($null -ne $iv -and $null -ne $r.Avg -and $r.Avg / 1000.0 -ge $iv * 0.9) {
+                if ($null -ne $iv -and $iv -gt 0 -and $null -ne $r.Avg -and [Math]::Round([double]$r.Avg / ($iv * 1000.0), 12) -ge 0.9) {
                     $suffix = 'M'
                     if ($r.Cat -eq '背景') { $suffix = 'B' }
                     $act = '応答時間（平均 ' + (Ms $r.Avg) + '）が 1 スレッドの送信間隔（ステージ' + $r.Stage + ': ' + $iv.ToString('0.00', $script:Inv) + ' 秒）に近い・超えているため、スレッド数が足りず目標の件数を送れていません。' +
@@ -3623,11 +3693,11 @@ function Get-Findings($A, $D, $ctx) {
             Add-Finding $A '情報' '送信量' '全体' ('目標件数が 20 件未満のため参考扱いの区間（' + $names.Count + ' 件）: ' + (($names | Select-Object -First 12) -join '、') + $more + '。') '送信量が少ない API は評価区間を長くする（HOLD_SEC）と判定できます。'
         }
         foreach ($r in $evalApi) {
-            if ($null -ne $r.PmDev -and $r.PmDev -gt 20 -and $null -ne $r.TargetTps -and $r.TargetTps -ge 1 -and $r.Judge -ne 'NG') {
+            if ($null -ne $r.PmDev -and [Math]::Round([double]$r.PmDev, 12) -gt 20 -and $null -ne $r.TargetTps -and $r.TargetTps -ge 1 -and $r.Judge -ne 'NG') {
                 Add-Finding $A '注意' '送信量の安定性' $r.Label ('ステージ' + $r.Stage + ' で 1 分ごとの送信件数が目標から最大 ' + (N1 $r.PmDev) + '% ずれています（1 分値 ' + (N0 $r.PmMin) + ' ～ ' + (N0 $r.PmMax) + ' 件・目標 ' + (N1 $r.PmTarget) + ' 件）。') '応答時間の一時的な増加やエラーで送信が滞っていないか、時系列シートで確認してください。'
             }
             $iv = & $stageIv $r
-            if ($r.Judge -eq 'OK' -and $null -ne $iv -and $iv -gt 0 -and $null -ne $r.Avg -and $r.Avg / 1000.0 -ge $iv * 0.8) {
+            if ($r.Judge -eq 'OK' -and $null -ne $iv -and $iv -gt 0 -and $null -ne $r.Avg -and [Math]::Round([double]$r.Avg / ($iv * 1000.0), 12) -ge 0.8) {
                 Add-Finding $A '注意' 'スレッド数' $r.Label ('ステージ' + $r.Stage + ' の平均応答時間 ' + (Ms $r.Avg) + ' が、そのステージの 1 スレッドの送信間隔（' + $iv.ToString('0.00', $script:Inv) + ' 秒）の ' + (Pc ($r.Avg / 1000.0 / $iv) 0) + ' に達しています。これ以上遅くなると目標の件数を送れなくなります。') ($r.ApiId + '_THREADS でスレッド数に余裕を持たせてください。')
             }
         }
@@ -3641,10 +3711,31 @@ function Get-Findings($A, $D, $ctx) {
             $v2 = Get-PercentileField $a2 $P
             $who = '計測 API'
             if ($a1.ApiId -eq 'TOTAL') { $who = '全 API' }
+            $stageFac = {
+                param($row)
+                if ($null -ne $row.Factor) { return $row.Factor }
+                $ar = @($rows | Where-Object { $_.Phase -eq 'EVAL' -and $_.Stage -eq $row.Stage -and $_.RowType -eq 'API' -and $null -ne $_.Factor })
+                if ($ar.Count -gt 0) {
+                    $mRow = @($ar | Where-Object { $_.Cat -ne '背景' })
+                    if ($mRow.Count -gt 0) { return $mRow[0].Factor }
+                    return $ar[0].Factor
+                }
+                if ($ctx.Windows) {
+                    foreach ($w in $ctx.Windows) {
+                        if ($w.Stage -eq $row.Stage -and $w.Phase -eq 'EVAL') {
+                            if ($null -ne $w.Fm0) { return $w.Fm0 }
+                            if ($null -ne $w.Fb0) { return $w.Fb0 }
+                        }
+                    }
+                }
+                return $null
+            }
             if ($null -ne $v1 -and $null -ne $v2 -and $v1 -gt 0) {
                 $ratio = $v2 / $v1
-                $txt = '負荷倍率 ' + (N2 $a1.Factor) + ' → ' + (N2 $a2.Factor) + ' で、' + $who + ' の ' + $P + '%tile が ' + (Ms $v1) + ' → ' + (Ms $v2) + '（' + (SgnPc (($ratio - 1) * 100)) + '）に変化しました。'
-                if ($ratio -ge 1.5) {
+                $f1 = & $stageFac $a1
+                $f2 = & $stageFac $a2
+                $txt = '負荷倍率 ' + (N2 $f1) + ' → ' + (N2 $f2) + ' で、' + $who + ' の ' + $P + '%tile が ' + (Ms $v1) + ' → ' + (Ms $v2) + '（' + (SgnPc (($ratio - 1) * 100)) + '）に変化しました。'
+                if ([Math]::Round($ratio, 12) -ge 1.5) {
                     Add-Finding $A '警告' 'キャパシティ' $who ($txt + '負荷の増加に対して応答時間が大きく伸びており、処理能力の上限に近づいている可能性があります。') 'ボトルネック（CPU・DB の接続数・スレッドプール・外部 API）を特定し、基準を満たす最大の負荷倍率を確認してください。'
                 } else {
                     Add-Finding $A '情報' 'キャパシティ' $who $txt '-'
@@ -3862,9 +3953,9 @@ function Get-LabelJudge($s, $Rep) {
     if ($s.ErrPct -gt [double]$Rep.Opt.ErrLimit) { $j = 'NG'; $notes.Add('エラー率が基準超過') }
     elseif ($s.Err -gt 0) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add('エラーあり（' + (N0 $s.Err) + ' 件）') }
     if ($s.Pct -gt $lim) { $j = 'NG'; $notes.Add($P.ToString() + '%tile が基準超過') }
-    elseif ($s.Pct -gt $lim * 0.8) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add($P.ToString() + '%tile が基準の 80% 超') }
+    elseif ($s.Pct -gt (Get-ScaledLimit $lim 0.8)) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add($P.ToString() + '%tile が基準の 80% 超') }
     if ($Rep.PerfNg -and $Rep.PerfNg.ContainsKey($s.Label)) { $j = 'NG'; $notes.Add('送信量 NG（' + $Rep.PerfNg[$s.Label] + '）') }
-    if ($s.N -ge 30 -and $null -ne $s.Tail -and $s.Tail -ge 5 -and $s.P99 -ge 500) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add('ばらつき大（99%tile÷中央値 ' + (N1 $s.Tail) + ' 倍）') }
+    if ($s.N -ge 30 -and $null -ne $s.Tail -and [Math]::Round($s.Tail, 12) -ge 5 -and $s.P99 -ge 500) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add('ばらつき大（99%tile÷中央値 ' + (N1 $s.Tail) + ' 倍）') }
     if ($null -ne $s.Apdex -and $s.Apdex -lt 0.85) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add('Apdex ' + $s.Apdex.ToString('0.00', $script:Inv)) }
     if ($s.N -lt 30) { $notes.Add('件数が少なく参考値') }
     if ($s.Kind -eq 'HTTP 以外') { $notes.Add('HTTP 以外のサンプル') }
@@ -3994,7 +4085,7 @@ function Get-Criteria($Rep) {
         foreach ($s in $act) { if ($null -eq $worst -or $s.Pct -gt $worst.Pct) { $worst = $s } }
         $over = @($act | Where-Object { $_.Pct -gt $lim }).Count
         $j = 'OK'
-        if ($worst.Pct -gt $lim) { $j = 'NG' } elseif ($worst.Pct -gt $lim * 0.8) { $j = '注意' }
+        if ($worst.Pct -gt $lim) { $j = 'NG' } elseif ($worst.Pct -gt (Get-ScaledLimit $lim 0.8)) { $j = '注意' }
         $list.Add(@{ Item = '応答時間 ' + $P + '%tile（API 別の最大）'; Key = '応答時間のパーセンタイル（API 別の最大）'; Std = '≦ ' + (Format-Limit $lim) + ' ms'; Act = (Ms $worst.Pct); Judge = $j; Note = '最も遅い API: ' + $worst.Label })
         $j = 'OK'
         if ($over -gt 0) { $j = 'NG' }
@@ -4025,7 +4116,7 @@ function Get-Criteria($Rep) {
         foreach ($x in $A.Thirds) { if ($null -ne $x.RtRatio -and ($null -eq $r -or $x.RtRatio -gt $r.RtRatio)) { $r = $x } }
         if ($r) {
             $j = 'OK'
-            if ($r.RtRatio -ge 1.2 -and ($r.AvgLast - $r.AvgFirst) -ge 30) { $j = '注意' }
+            if ([Math]::Round($r.RtRatio, 12) -ge 1.2 -and [Math]::Round(($r.AvgLast - $r.AvgFirst), 12) -ge 30) { $j = '注意' }
             $act2 = (SgnPc (($r.RtRatio - 1) * 100)) + '（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '）'
             $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加 20% 未満 または 30 ms 未満'; Act = $act2; Judge = $j; Note = $r.Name + 'の前半 1/3 と後半 1/3 の平均応答時間の比較（全 API）' })
         } else {
@@ -4405,8 +4496,8 @@ function Build-TimeSeries($book, $Rep) {
         $vals.Add($tm); $vals.Add((Hms (($o.Start - $t0) / 1000.0)))
         if ($hasPhase) {
             $ph = ''
-            $mid = $o.Start + $A.BucketSec * 500
-            foreach ($w in $Rep.Windows) { if ($mid -ge $w.StartMs -and $mid -lt $w.EndMs) { $ph = 'S' + $w.Stage + ' ' + $w.Phase } }
+            $mid = $o.Start + [long]$A.BucketSec * 500L
+            foreach ($w in $Rep.Windows) { if ($null -ne $w.StartMs -and $null -ne $w.EndMs -and $mid -ge $w.StartMs -and $mid -lt $w.EndMs) { $ph = 'S' + $w.Stage + ' ' + $w.Phase } }
             $vals.Add($ph)
         }
         $er = $o.Err
@@ -4734,7 +4825,7 @@ function Build-SpikeSheet($book, $Rep) {
         $spr = $row.SpRate
         if ($row.Part -eq $true) { $spr = Cv $row.SpRate 'wb' }
         $thrV = $null
-        if ($row.Thr -ne [int]::MaxValue) { $thrV = $row.Thr }
+        if ($row.Thr -ne [long]::MaxValue) { $thrV = $row.Thr }
         $incCn = '-'; $incW = '-'; $incR = '-'; $newS = '-'; $newA = '-'
         if ($con) { $incCn = $row.IncCn; $newS = $row.NewSlow; $newA = $row.NewAll }
         if ($lat) { $incW = $row.IncWait; $incR = $row.IncRecv }
@@ -4780,7 +4871,7 @@ function Build-SpikeSheet($book, $Rep) {
             $vals.Add($no); $vals.Add((FromEpoch $ev.PeakMs)); $vals.Add($ev.Dur); $vals.Add($ev.Gap); $vals.Add($ev.Som)
             if ($hasPh) {
                 $ph = ''
-                foreach ($w in $Rep.Windows) { if ($ev.PeakMs -ge $w.StartMs -and $ev.PeakMs -lt $w.EndMs) { $ph = 'S' + $w.Stage + ' ' + $w.Phase } }
+                foreach ($w in $Rep.Windows) { if ($null -ne $w.StartMs -and $null -ne $w.EndMs -and $ev.PeakMs -ge $w.StartMs -and $ev.PeakMs -lt $w.EndMs) { $ph = 'S' + $w.Stage + ' ' + $w.Phase } }
                 $vals.Add($ph)
             }
             $rt = $null
@@ -4826,7 +4917,7 @@ function Build-SpikeSheet($book, $Rep) {
         if ($nq -gt 0) { $rq = $sq0 / [double]$nq }
         $ev0 = [int]$SP.SomEv[$q]
         $evV = $ev0
-        if ($ev0 -gt 0 -and $nEv -ge 3 -and $ev0 -ge 0.3 * $nEv) { $evV = Cv $ev0 'wb' }
+        if ($ev0 -gt 0 -and $nEv -ge 3 -and ([long]$ev0 * 10L) -ge ([long]$nEv * 3L)) { $evV = Cv $ev0 'wb' }
         $nm = (Sec2 $q) + ' 秒'
         $cats.Add($nm); $vr.Add($rq)
         $rows.Add(@($nm, $nq, $sq0, $rq, $evV))
@@ -5102,7 +5193,8 @@ function Build-Errors($book, $Rep) {
             if ($e.Request) { $req = $e.Request }
             $body = $e.Query
             if (-not $body) { $body = $e.Sampler }
-            $rows.Add(@((FromEpoch $e.Ts), $e.Label, $e.Code, $req, $body, $e.Response, $e.Assertions))
+            $dtVal = if ($null -ne $e.Ts -and [long]$e.Ts -ge 0 -and [long]$e.Ts -le $script:MaxEpochMs) { FromEpoch $e.Ts } else { $null }
+            $rows.Add(@($dtVal, $e.Label, $e.Code, $req, $body, $e.Response, $e.Assertions))
         }
         $tb = Write-Table $sh $r 2 @((Col '発生日時' 'dt' 'c' 2), (Col 'API（ラベル）' '' '' 2 $true), (Col '応答コード' '' 'c'), (Col 'リクエスト' '' '' 3 $true), (Col '送信した内容（先頭）' '' '' 3 $true),
             (Col '応答本文（先頭）' '' '' 3 $true), (Col '検証の結果' '' '' 3 $true)) $rows
@@ -5327,6 +5419,16 @@ function Build-PerfStage($book, $Rep) {
             }
         }
         if ($null -eq $fac -and $Rep.Windows) { foreach ($w in $Rep.Windows) { if ($w.Stage -eq $s -and $w.Phase -eq 'EVAL') { $fac = $w.Fm0 } } }
+        if ($null -eq $fac) {
+            $arFac = @($evalRows | Where-Object { $_.Stage -eq $s -and $_.RowType -eq 'API' -and $null -ne $_.Factor })
+            if ($arFac.Count -gt 0) {
+                $mFac = @($arFac | Where-Object { $_.Cat -ne '背景' })
+                $fac = if ($mFac.Count -gt 0) { $mFac[0].Factor } else { $arFac[0].Factor }
+            } else {
+                $subFac = @($evalRows | Where-Object { $_.Stage -eq $s -and $null -ne $_.Factor })
+                if ($subFac.Count -gt 0) { $fac = $subFac[0].Factor }
+            }
+        }
         $cat = 'S' + $s
         if ($null -ne $fac) { $cat += '（×' + (N2 $fac) + '）' }
         $cats.Add($cat)
@@ -5390,12 +5492,15 @@ function Build-PerfStage($book, $Rep) {
                     $v = $null
                     if ($x) {
                         if ($kind -eq 'pct') { $v = $x.Pct } else {
-                            $win = $evalWinSec[$s]
-                            if (-not $win) {
-                                $prS = $evalApiMap[([string]$s + '|' + $sx.Label)]
-                                if ($prS -and $null -ne $prS.WinSec -and $prS.WinSec -gt 0) { $win = $prS.WinSec }
+                            $prS = $evalApiMap[([string]$s + '|' + $sx.Label)]
+                            if ($D.SourceCount -gt 1 -and $prS -and $null -ne $prS.ActualCount -and [long]$prS.ActualCount -eq $x.N) {
+                                $v = Get-RestoredPerfTps $prS
                             }
-                            if ($win -and $win -gt 0) { $v = $x.N / [double]$win }
+                            if ($null -eq $v) {
+                                $win = $evalWinSec[$s]
+                                if (-not $win -and $prS -and $null -ne $prS.WinSec -and $prS.WinSec -gt 0) { $win = $prS.WinSec }
+                                if ($null -ne $win -and $win -gt 0) { $v = $x.N / [double]$win }
+                            }
                         }
                     }
                     if ($null -eq $firstV) { $firstV = $v }
@@ -5407,7 +5512,7 @@ function Build-PerfStage($book, $Rep) {
                     # 変化率は、値のあるステージが 2 つ以上ある場合だけ（1 つだけでは比べられない）
                     $ch = $null
                     if ($nV -ge 2 -and $null -ne $firstV -and $firstV -gt 0 -and $null -ne $lastV) { $ch = $lastV / $firstV }
-                    if ($null -ne $ch -and $ch -ge 1.5) { $ch = Cv $ch 'w' }
+                    if ($null -ne $ch -and [Math]::Round($ch, 12) -ge 1.5) { $ch = Cv $ch 'w' }
                     $vals.Add($ch)
                 } else {
                     $ratio = $null
@@ -5416,7 +5521,7 @@ function Build-PerfStage($book, $Rep) {
                         $useV = if ($null -ne $finalV) { $finalV } elseif ($null -ne $pr0.ActualTps) { [double]$pr0.ActualTps } else { $null }
                         if ($null -ne $useV) { $ratio = $useV / $pr0.TargetTps }
                     }
-                    if ($null -ne $ratio -and [Math]::Abs($ratio - 1) * 100 -gt $Rep.Tol -and $pr0.Judge -eq 'NG') { $ratio = Cv $ratio 'wb' }
+                    if ($null -ne $ratio -and [Math]::Round([Math]::Abs($ratio - 1) * 100.0, 12) -gt $Rep.Tol -and $pr0.Judge -eq 'NG') { $ratio = Cv $ratio 'wb' }
                     $vals.Add($ratio)
                 }
                 $rows.Add($vals.ToArray())
@@ -5438,7 +5543,7 @@ function Build-PerfStage($book, $Rep) {
         if ($Rep.Windows) { foreach ($w in $Rep.Windows) { if ($w.Stage -eq $s -and $w.Phase -eq $ph) { $win = $w.Sec; $ws = $w.Start; $we = $w.End } } }
         $tps = $null
         # 区間時刻表が無いときは、全体のスループットと同じく「最後の終了 − 最初の開始」で割る
-        if ($win) { $tps = $x.N / [double]$win } elseif ($x.LastEnd -gt $x.FirstTs) { $tps = $x.N / (($x.LastEnd - $x.FirstTs) / 1000.0) }
+        if ($null -ne $win -and $win -gt 0) { $tps = $x.N / [double]$win } elseif ($x.LastEnd -gt $x.FirstTs) { $tps = $x.N / (($x.LastEnd - $x.FirstTs) / 1000.0) }
         $phJa = $ph
         if ($script:PhaseJa.ContainsKey($ph)) { $phJa = $script:PhaseJa[$ph] }
         if (-not $ph) { $phJa = '（区間なし）' }
@@ -5453,7 +5558,7 @@ function Build-PerfStage($book, $Rep) {
 # ============================================================================= レポート: 1分値推移（perf 構成）
 function Get-MinuteCount([string]$value) {
     $count = 0L
-    if ([long]::TryParse($value, [ref]$count) -and $count -ge 0) { return $count }
+    if ([long]::TryParse($value, [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$count) -and $count -ge 0) { return $count }
     return $null
 }
 function Build-PerfMinutely($book, $Rep) {
@@ -5481,7 +5586,7 @@ function Build-PerfMinutely($book, $Rep) {
     $times = New-Object System.Collections.Generic.List[object]
     foreach ($rec in $mm.Rows) {
         $dt = [datetime]::MinValue
-        if ([datetime]::TryParseExact([string]$rec[1], 'yyyy/MM/dd HH:mm:ss', $script:Inv, [System.Globalization.DateTimeStyles]::None, [ref]$dt)) { $times.Add($dt) } else { $times.Add($null) }
+        if ($rec.Length -gt 1 -and [datetime]::TryParseExact(([string]$rec[1]).Trim(), 'yyyy/MM/dd HH:mm:ss', $script:Inv, [System.Globalization.DateTimeStyles]::None, [ref]$dt)) { $times.Add($dt) } else { $times.Add($null) }
     }
     $multi = $false
     $d0 = $null
@@ -5553,7 +5658,7 @@ function Build-PerfMinutely($book, $Rep) {
             if ($null -eq $times[$i]) { continue }
             if ($hasWinDt) {
                 if ($times[$i] -ge $wsDt -and $times[$i].AddMinutes(1) -le $weDt) { $full.Add($i) }
-            } else {
+            } elseif ($null -ne $w.StartMs -and $null -ne $w.EndMs) {
                 $t1 = ToEpoch $times[$i]
                 if ($t1 -ge $w.StartMs - 999 -and ($t1 + 60000) -le $w.EndMs + 999) { $full.Add($i) }
             }
@@ -5561,7 +5666,7 @@ function Build-PerfMinutely($book, $Rep) {
         for ($k = 4; $k -lt $nCol; $k++) {
             $hn = $head[$k]
             $vals = New-Object System.Collections.Generic.List[double]
-            foreach ($i in $full) { $v = Get-MinuteCount ([string]$mm.Rows[$i][$k]); if ($null -ne $v) { $vals.Add($v) } }
+            foreach ($i in $full) { if ($k -lt $mm.Rows[$i].Length) { $v = Get-MinuteCount ([string]$mm.Rows[$i][$k]); if ($null -ne $v) { $vals.Add([double]$v) } } }
             $tgt = $null
             foreach ($pr in $Rep.PerfRows) {
                 if ($pr.Phase -eq 'EVAL' -and $pr.Stage -eq $w.Stage -and $pr.ApiId -eq $hn) {
@@ -5578,7 +5683,7 @@ function Build-PerfMinutely($book, $Rep) {
             $cv = $null
             if ($avg -gt 0) { $cv = $sd / $avg }
             $cvv = $cv
-            if ($null -ne $cv -and $cv -gt 0.1 -and $avg -ge 60) { $cvv = Cv $cv 'w' }
+            if ($null -ne $cv -and [Math]::Round($cv, 12) -gt 0.1 -and $avg -ge 60) { $cvv = Cv $cv 'w' }
             $rows.Add(@(('S' + $w.Stage), $colName[$k], (Get-ApiLabel $Rep $hn), $arr.Length, $tgt, $avg, [System.Linq.Enumerable]::Min([double[]]$arr), [System.Linq.Enumerable]::Max([double[]]$arr), $sd, $cvv))
         }
     }
@@ -5773,16 +5878,18 @@ function Invoke-Report([string]$TargetInput = $InputPath, [string]$TargetOut = $
     }
     $props = @{}
     if ($log) {
+        $sep = [System.IO.Path]::DirectorySeparatorChar
         foreach ($pf in $log.PropFiles) {
-            $cands = @($pf, (Join-Path $inp.Dir ([System.IO.Path]::GetFileName($pf.Replace('/', '\')))), (Join-Path (Join-Path $inp.Dir '..\..\props') ([System.IO.Path]::GetFileName($pf.Replace('/', '\')))))
+            $pfLeaf = [System.IO.Path]::GetFileName($pf.Replace('\', $sep).Replace('/', $sep))
+            $cands = @($pf, (Join-Path $inp.Dir $pfLeaf), (Join-Path (Join-Path $inp.Dir ('..' + $sep + '..' + $sep + 'props')) $pfLeaf))
             foreach ($cf in $cands) { if (Test-Path -LiteralPath $cf -PathType Leaf) { $h = Read-PropFile $cf; foreach ($k in $h.Keys) { $props[$k] = $h[$k] }; break } }
         }
         foreach ($k in $log.Props.Keys) { $props[[string]$k] = [string]$log.Props[$k] }
     }
     $apT = 500; $apF = 1500; $apSrc = 'JMeter の既定値'
     $x = 0
-    if ($props.ContainsKey('jmeter.reportgenerator.apdex_satisfied_threshold') -and [int]::TryParse($props['jmeter.reportgenerator.apdex_satisfied_threshold'], [ref]$x)) { $apT = $x; $apSrc = 'プロパティの値' }
-    if ($props.ContainsKey('jmeter.reportgenerator.apdex_tolerated_threshold') -and [int]::TryParse($props['jmeter.reportgenerator.apdex_tolerated_threshold'], [ref]$x)) { $apF = $x; $apSrc = 'プロパティの値' }
+    if ($props.ContainsKey('jmeter.reportgenerator.apdex_satisfied_threshold') -and [int]::TryParse($props['jmeter.reportgenerator.apdex_satisfied_threshold'], [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$x) -and $x -gt 0) { $apT = $x; $apSrc = 'プロパティの値' }
+    if ($props.ContainsKey('jmeter.reportgenerator.apdex_tolerated_threshold') -and [int]::TryParse($props['jmeter.reportgenerator.apdex_tolerated_threshold'], [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$x) -and $x -gt 0) { $apF = $x; $apSrc = 'プロパティの値' }
     if ($ApdexSatisfied -gt 0) { $apT = $ApdexSatisfied; $apSrc = 'パラメータで指定' }
     if ($ApdexTolerated -gt 0) { $apF = $ApdexTolerated; $apSrc = 'パラメータで指定' }
     if ($apF -lt $apT) { $apF = [long]$apT * 3 }
@@ -5869,8 +5976,8 @@ function Complete-ReportBook($ctx) {
     $A = Get-Analysis $D $opt
     Write-Info ([string]::Format($script:Inv, '集計しました（{0:N1} 秒）', $t1.Elapsed.TotalSeconds))
     $tol = 5.0
-    if ($props.ContainsKey('TOLERANCE_PCT')) { $tv = ParseD $props['TOLERANCE_PCT']; if ($null -ne $tv) { $tol = $tv } }
-    if ($log) { foreach ($line in $log.Perf) { if ($line -match '許容 ±([0-9.]+)%') { $tol = [double]::Parse($Matches[1], $script:Inv); break } } }
+    if ($props.ContainsKey('TOLERANCE_PCT')) { $tv = ParseD $props['TOLERANCE_PCT']; if ($null -ne $tv -and $tv -ge 0) { $tol = $tv } }
+    if ($log) { foreach ($line in $log.Perf) { if ($line -match '許容 ±([0-9.]+)%') { $tv = ParseD $Matches[1]; if ($null -ne $tv -and $tv -ge 0) { $tol = $tv; break } } } }
     $perfRows = New-Object System.Collections.Generic.List[object]
     if ($summary) { $perfRows = $summary } elseif ($isPerf) { $perfRows = Get-PerfRowsFromJtl $A $D $windows $plan $tol }
     $perfNg = @{}
@@ -5905,8 +6012,9 @@ function Complete-ReportBook($ctx) {
             $sumEval = 0.0
             foreach ($pr in $totals) { $sumEval += $pr.ActualCount }
             $res = '一致'
-            if ([long]$sumEval -ne $jtlEval) { $res = '差あり' }
-            $checks.Add(@{ Item = 'JTL と集計 CSV（perf_summary）の評価区間の件数'; A = (N0 $jtlEval); B = (N0 $sumEval); Result = $res; Note = 'perf 構成のリスナーが数えた評価区間（EVAL）の件数（総合計）。'; Other = '集計 CSV' })
+            if ($sumEval -ne [double]$jtlEval) { $res = '差あり' }
+            $sumDisp = if ([Math]::Floor($sumEval) -ne $sumEval) { $sumEval.ToString('#,##0.###', $script:Inv) } else { N0 $sumEval }
+            $checks.Add(@{ Item = 'JTL と集計 CSV（perf_summary）の評価区間の件数'; A = (N0 $jtlEval); B = $sumDisp; Result = $res; Note = 'perf 構成のリスナーが数えた評価区間（EVAL）の件数（総合計）。'; Other = '集計 CSV' })
         }
     }
     if (-not $hasMerged -and $inp.JtlAll -and [System.IO.Path]::GetFileName([string]$inp.Jtl) -eq 'result.jtl' -and
@@ -6123,16 +6231,17 @@ function Expand-ResultZipSafe([string]$zipPath, [string]$destDir) {
         throw (New-ToolError ('ZIP ファイルが見つかりません: ' + $zipPath))
     }
     [void][System.IO.Directory]::CreateDirectory($destDir)
+    $sep = [System.IO.Path]::DirectorySeparatorChar
     $destFull = [System.IO.Path]::GetFullPath($destDir)
-    if (-not $destFull.EndsWith('\')) { $destFull += '\' }
+    if (-not $destFull.EndsWith([string]$sep)) { $destFull += $sep }
     $archive = [System.IO.Compression.ZipFile]::OpenRead($fullZip)
     try {
         foreach ($entry in $archive.Entries) {
             $rawName = [string]$entry.FullName
             if (-not $rawName) { continue }
-            $normRel = $rawName.Replace('/', '\')
-            if ($normRel.EndsWith('\')) { continue }
-            $cleanRel = $normRel.TrimStart('\')
+            $normRel = $rawName.Replace('\', $sep).Replace('/', $sep)
+            if ($normRel.EndsWith([string]$sep)) { continue }
+            $cleanRel = $normRel.TrimStart($sep)
             if (-not $cleanRel) { continue }
             if ($cleanRel.IndexOf(':') -ge 0) {
                 throw (New-ToolError ('ZIP 内に不正なパス（ドライブ文字・代替ストリーム）が含まれています: ' + $rawName + ' (' + [System.IO.Path]::GetFileName($fullZip) + ')'))
@@ -6229,6 +6338,7 @@ function Inspect-ResultZip([string]$zipPath) {
     try {
         $archive = [System.IO.Compression.ZipFile]::OpenRead($fullZip)
         try {
+            $sep = [System.IO.Path]::DirectorySeparatorChar
             $entries = New-Object System.Collections.Generic.List[object]
             foreach ($e in $archive.Entries) {
                 $fn = [string]$e.FullName
@@ -6238,8 +6348,9 @@ function Inspect-ResultZip([string]$zipPath) {
                     $baseObj.Error = '不正なパスを含む ZIP です'
                     return $baseObj
                 }
-                $leaf = [System.IO.Path]::GetFileName($norm)
-                $dirPart = [System.IO.Path]::GetDirectoryName($norm)
+                $normSys = $fn.Replace('\', $sep).Replace('/', $sep).TrimStart($sep)
+                $leaf = [System.IO.Path]::GetFileName($normSys)
+                $dirPart = [System.IO.Path]::GetDirectoryName($normSys)
                 $entries.Add(@{ Entry = $e; Norm = $norm; Leaf = $leaf; Dir = $dirPart })
             }
             $jtlE = $null; $apiLogE = $null; $logE = $null; $errXmlE = $null; $statsE = $null
@@ -6572,24 +6683,47 @@ function Merge-JMeterLogs($logItems, [int]$summInt = 30) {
             $pfStr = [string]$pf
             if ($pfSeen.Add($pfStr)) { $m.PropFiles.Add($pfStr) }
         }
+        $srcSlots = @{}
         foreach ($sr in $lg.Summ) {
             $slotMs = [long][Math]::Floor((ToEpoch $sr.Time) / $slotWidth) * $slotWidth
+            if (-not $srcSlots.ContainsKey($slotMs)) {
+                $srcSlots[$slotMs] = @{ Time = $sr.Time; LastThrTime = [datetime]::MinValue; N = 0L; Err = 0L; AvgSum = 0.0; Min = [double]::MaxValue; Max = 0.0; HasN = $false; Sec = 0; Active = 0; Started = 0; Finished = 0; HasThr = $false }
+            }
+            $ss = $srcSlots[$slotMs]
+            if ($sr.Time -lt $ss.Time) { $ss.Time = $sr.Time }
+            $ss.N += $sr.N; $ss.Err += $sr.Err; $ss.AvgSum += ($sr.Avg * $sr.N)
+            if ($sr.N -gt 0) {
+                $ss.HasN = $true
+                if ($sr.Min -lt $ss.Min) { $ss.Min = $sr.Min }
+                if ($sr.Max -gt $ss.Max) { $ss.Max = $sr.Max }
+            }
+            $ss.Sec += [int]$sr.Sec
+            if ($null -ne $sr.Active -and (-not $ss.HasThr -or $sr.Time -ge $ss.LastThrTime)) {
+                $ss.Active = [int]$sr.Active; $ss.Started = [int]$sr.Started; $ss.Finished = [int]$sr.Finished; $ss.HasThr = $true; $ss.LastThrTime = $sr.Time
+            }
+        }
+        foreach ($slotMs in $srcSlots.Keys) {
+            $ss = $srcSlots[$slotMs]
             if (-not $summSlots.ContainsKey($slotMs)) {
-                $summSlots[$slotMs] = @{ Slot = $slotMs; Time = $sr.Time; N = 0L; Err = 0L; AvgSum = 0.0; Min = [double]::MaxValue; Max = 0.0; Sec = 0; Active = 0; Started = 0; Finished = 0; HasThr = $false }
+                $summSlots[$slotMs] = @{ Slot = $slotMs; Time = $ss.Time; N = 0L; Err = 0L; AvgSum = 0.0; Min = [double]::MaxValue; Max = 0.0; Sec = 0; Active = 0; Started = 0; Finished = 0; HasThr = $false }
             }
             $sl = $summSlots[$slotMs]
-            if ($sr.Time -lt $sl.Time) { $sl.Time = $sr.Time }
-            $sl.N += $sr.N; $sl.Err += $sr.Err; $sl.AvgSum += ($sr.Avg * $sr.N)
-            if ($sr.Min -lt $sl.Min) { $sl.Min = $sr.Min }
-            if ($sr.Max -gt $sl.Max) { $sl.Max = $sr.Max }
-            if ($sr.Sec -gt $sl.Sec) { $sl.Sec = $sr.Sec }
-            if ($null -ne $sr.Active) { $sl.Active += [int]$sr.Active; $sl.Started += [int]$sr.Started; $sl.Finished += [int]$sr.Finished; $sl.HasThr = $true }
+            if ($ss.Time -lt $sl.Time) { $sl.Time = $ss.Time }
+            $sl.N += $ss.N; $sl.Err += $ss.Err; $sl.AvgSum += $ss.AvgSum
+            if ($ss.HasN) {
+                if ($ss.Min -lt $sl.Min) { $sl.Min = $ss.Min }
+                if ($ss.Max -gt $sl.Max) { $sl.Max = $ss.Max }
+            }
+            if ($ss.Sec -gt $sl.Sec) { $sl.Sec = $ss.Sec }
+            if ($ss.HasThr) { $sl.Active += $ss.Active; $sl.Started += $ss.Started; $sl.Finished += $ss.Finished; $sl.HasThr = $true }
         }
         if ($lg.SummTotal) {
             $st = $lg.SummTotal; $hasSt = $true
             $stN += $st.N; $stErr += $st.Err; $stAvgSum += ($st.Avg * $st.N)
-            if ($st.Min -lt $stMin) { $stMin = $st.Min }
-            if ($st.Max -gt $stMax) { $stMax = $st.Max }
+            if ($st.N -gt 0) {
+                if ($st.Min -lt $stMin) { $stMin = $st.Min }
+                if ($st.Max -gt $stMax) { $stMax = $st.Max }
+            }
             if ($st.Sec -gt $stSec) { $stSec = $st.Sec }
             if ($null -eq $stLastT -or $st.Time -gt $stLastT) { $stLastT = $st.Time }
         }
@@ -6930,11 +7064,21 @@ function Merge-PerfSummaries($summaryLists, $D, $mergedWindows, $mergedMinutely,
             $lbCont = New-Object int[] $L
             $contMap = @{}
             $contNames = New-Object System.Collections.Generic.List[string]
+            $rawMeta = @{}
+            foreach ($r in $apiRowsRaw) {
+                $rl = [string]$r.Label
+                if ($rl -and -not $rawMeta.ContainsKey($rl)) { $rawMeta[$rl] = $r }
+            }
             for ($li = 0; $li -lt $L; $li++) {
                 $inf = $D.LInfo[$li]
                 $ct = [string]$inf.Cat
-                $lbCat[$li] = if ($ct -eq '計測') { 0 } elseif ($ct -eq '背景') { 1 } else { -1 }
                 $cnm = [string]$inf.Cont
+                if ((-not $ct -or -not $cnm) -and $rawMeta.ContainsKey($D.Labels[$li])) {
+                    $rm0 = $rawMeta[$D.Labels[$li]]
+                    if (-not $ct) { $ct = [string]$rm0.Cat }
+                    if (-not $cnm) { $cnm = [string]$rm0.Cont }
+                }
+                $lbCat[$li] = if ($ct -eq '計測') { 0 } elseif ($ct -eq '背景') { 1 } else { -1 }
                 if ($cnm -and $cnm -ne '-') {
                     $ci0 = $contMap[$cnm]
                     if ($null -eq $ci0) {
@@ -7116,15 +7260,16 @@ function Merge-PerfSummaries($summaryLists, $D, $mergedWindows, $mergedMinutely,
             elseif ([string]$mr[2].Trim() -eq [string]$stage -and [string]$mr[3].Trim() -eq 'EVAL') { $inWin = $true }
             if (-not $inWin) { continue }
             if ($ix -ge 0 -and $ix -lt $mr.Length) {
-                $v = ParseD ([string]$mr[$ix]); if ($null -ne $v) { $vals.Add($v) }
+                $v = Get-MinuteCount ([string]$mr[$ix]); if ($null -ne $v) { $vals.Add([double]$v) }
             } elseif ($contFilter) {
                 $s0 = 0.0; $any0 = $false
-                for ($c = 4; $c -lt $hd.Length -and $c -lt $mr.Length; $c++) {
+                for ($c = 4; $c -lt $hd.Length; $c++) {
                     $cn = $hd[$c]
                     if ($apiMetaMap.ContainsKey($cn) -and $apiMetaMap[$cn] -eq $contFilter) {
-                        $v = ParseD ([string]$mr[$c])
+                        if ($c -ge $mr.Length) { $any0 = $false; break }
+                        $v = Get-MinuteCount ([string]$mr[$c])
                         if ($null -eq $v) { $any0 = $false; break }
-                        $s0 += $v; $any0 = $true
+                        $s0 += [double]$v; $any0 = $true
                     }
                 }
                 if ($any0) { $vals.Add($s0) }
@@ -7136,7 +7281,7 @@ function Merge-PerfSummaries($summaryLists, $D, $mergedWindows, $mergedMinutely,
         $devV = $null
         if ($null -ne $pmTgt -and $pmTgt -gt 0) {
             $maxD = 0.0
-            foreach ($v in $vals) { $d0 = [Math]::Abs($v - $pmTgt) / $pmTgt * 100.0; if ($d0 -gt $maxD) { $maxD = $d0 } }
+            foreach ($v in $vals) { $d0 = [Math]::Round([Math]::Abs($v - $pmTgt) / $pmTgt * 100.0, 12); if ($d0 -gt $maxD) { $maxD = $d0 } }
             $devV = $maxD
         }
         return @($pmTgt, $mnV, $mxV, $devV)
@@ -7179,7 +7324,7 @@ function Merge-PerfSummaries($summaryLists, $D, $mergedWindows, $mergedMinutely,
         $winEnd = if ($mw) { $mw.End } else { ($list | Sort-Object WinEnd -Descending | Select-Object -First 1).WinEnd }
         $winSec = if ($mw -and $null -ne $mw.Sec) { [double]$mw.Sec } else {
             $wsArr = @($list | Where-Object { $null -ne $_.WinSec } | ForEach-Object { [double]$_.WinSec })
-            if ($wsArr.Count -gt 0) { Round-HalfUp ([System.Linq.Enumerable]::Average([double[]]$wsArr)) } else { $null }
+            if ($wsArr.Count -gt 0) { [System.Linq.Enumerable]::Average([double[]]$wsArr) } else { $null }
         }
         # API 行をラベル単位で統合（通常は 1 ZIP に 1 API だが、同一 API の複数サーバ分割にも対応）
         $byApi = @{}
@@ -7216,8 +7361,8 @@ function Merge-PerfSummaries($summaryLists, $D, $mergedWindows, $mergedMinutely,
         $bConts = @($bApis | Where-Object { $_.Cont -and $_.Cont -ne '-' } | ForEach-Object { $_.Cont } | Sort-Object -Unique)
         $allConts = @($apiOut | Where-Object { $_.Cont -and $_.Cont -ne '-' } | ForEach-Object { $_.Cont } | Sort-Object -Unique)
         $oneCont = { param($arr) $u = @($arr | Where-Object { $_.Cont -and $_.Cont -ne '-' } | ForEach-Object { $_.Cont } | Select-Object -Unique); if ($u.Count -eq 1) { return $u[0] }; return '-' }
-        $fmVal = if ($mw -and $null -ne $mw.Fm0) { ($mw.Fm0 + $mw.Fm1) / 2.0 } elseif ($mApis.Count -gt 0) { $mApis[0].Factor } else { $null }
-        $fbVal = if ($mw -and $null -ne $mw.Fb0) { ($mw.Fb0 + $mw.Fb1) / 2.0 } elseif ($bApis.Count -gt 0) { $bApis[0].Factor } else { $null }
+        $fmVal = if ($mw -and $ph -eq 'RAMP' -and $null -ne $mw.Fm1) { $mw.Fm1 / 2.0 } elseif ($mw -and $null -ne $mw.Fm0 -and $null -ne $mw.Fm1) { ($mw.Fm0 + $mw.Fm1) / 2.0 } elseif ($mApis.Count -gt 0) { $mApis[0].Factor } else { $null }
+        $fbVal = if ($mw -and $ph -eq 'RAMP' -and $null -ne $mw.Fb1) { $mw.Fb1 / 2.0 } elseif ($mw -and $null -ne $mw.Fb0 -and $null -ne $mw.Fb1) { ($mw.Fb0 + $mw.Fb1) / 2.0 } elseif ($bApis.Count -gt 0) { $bApis[0].Factor } else { $null }
         $subSpecs = New-Object System.Collections.Generic.List[object]
         if ($mApis.Count -gt 0) { $subSpecs.Add(@{ Key = 'SUB_M'; Cont = (& $oneCont $mApis); Cat = '計測'; Label = '【小計】計測API'; Factor = $fmVal; Rows = $mApis; ContFilter = '' }) }
         foreach ($bc in $bConts) { $subSpecs.Add(@{ Key = ('SUB_B_' + $bc); Cont = $bc; Cat = '背景'; Label = ('【小計】背景負荷 ' + $bc); Factor = $fbVal; Rows = @($bApis | Where-Object { $_.Cont -eq $bc }); ContFilter = '' }) }
@@ -7357,8 +7502,10 @@ function Invoke-MergedZipReport([string[]]$ZipPaths, [string]$TargetOut = $OutFi
                     $lg = Read-JMeterLog $inp.Log
                     $logItems.Add(@{ Tag = $tag; Name = [System.IO.Path]::GetFileName($inp.Log); Log = $lg })
                     if (-not $firstJmxInfo -and $lg.Jmx) { $firstJmxInfo = Read-JmxInfo $lg.Jmx $inp.Dir }
+                    $sep = [System.IO.Path]::DirectorySeparatorChar
                     foreach ($pf in $lg.PropFiles) {
-                        $cands = @($pf, (Join-Path $inp.Dir ([System.IO.Path]::GetFileName($pf.Replace('/', '\')))), (Join-Path (Join-Path $inp.Dir '..\..\props') ([System.IO.Path]::GetFileName($pf.Replace('/', '\')))))
+                        $pfLeaf = [System.IO.Path]::GetFileName($pf.Replace('\', $sep).Replace('/', $sep))
+                        $cands = @($pf, (Join-Path $inp.Dir $pfLeaf), (Join-Path (Join-Path $inp.Dir ('..' + $sep + '..' + $sep + 'props')) $pfLeaf))
                         foreach ($cf in $cands) { if (Test-Path -LiteralPath $cf -PathType Leaf) { $h = Read-PropFile $cf; foreach ($k in $h.Keys) { if (-not $propsMerged.ContainsKey($k)) { $propsMerged[$k] = $h[$k] } }; break } }
                     }
                     foreach ($k in $lg.Props.Keys) { $propsMerged[[string]$k] = [string]$lg.Props[$k] }
@@ -7367,8 +7514,8 @@ function Invoke-MergedZipReport([string[]]$ZipPaths, [string]$TargetOut = $OutFi
             # Apdex（最初の ZIP の設定を採用）
             if ($srcIdx -eq 0) {
                 $x = 0
-                if ($propsMerged.ContainsKey('jmeter.reportgenerator.apdex_satisfied_threshold') -and [int]::TryParse($propsMerged['jmeter.reportgenerator.apdex_satisfied_threshold'], [ref]$x)) { $apT = $x; $apSrc = 'プロパティの値' }
-                if ($propsMerged.ContainsKey('jmeter.reportgenerator.apdex_tolerated_threshold') -and [int]::TryParse($propsMerged['jmeter.reportgenerator.apdex_tolerated_threshold'], [ref]$x)) { $apF = $x; $apSrc = 'プロパティの値' }
+                if ($propsMerged.ContainsKey('jmeter.reportgenerator.apdex_satisfied_threshold') -and [int]::TryParse($propsMerged['jmeter.reportgenerator.apdex_satisfied_threshold'], [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$x) -and $x -gt 0) { $apT = $x; $apSrc = 'プロパティの値' }
+                if ($propsMerged.ContainsKey('jmeter.reportgenerator.apdex_tolerated_threshold') -and [int]::TryParse($propsMerged['jmeter.reportgenerator.apdex_tolerated_threshold'], [System.Globalization.NumberStyles]::Integer, $script:Inv, [ref]$x) -and $x -gt 0) { $apF = $x; $apSrc = 'プロパティの値' }
                 if ($ApdexSatisfied -gt 0) { $apT = $ApdexSatisfied; $apSrc = 'パラメータで指定' }
                 if ($ApdexTolerated -gt 0) { $apF = $ApdexTolerated; $apSrc = 'パラメータで指定' }
                 if ($apF -lt $apT) { $apF = [long]$apT * 3 }
@@ -7444,8 +7591,8 @@ function Invoke-MergedZipReport([string[]]$ZipPaths, [string]$TargetOut = $OutFi
         $plan = Merge-PerfPlans $plans
         $windows = Merge-PerfWindows $winLists
         $tol = 5.0
-        if ($propsMerged.ContainsKey('TOLERANCE_PCT')) { $tv = ParseD $propsMerged['TOLERANCE_PCT']; if ($null -ne $tv) { $tol = $tv } }
-        if ($log) { foreach ($line in $log.Perf) { if ($line -match '許容 ±([0-9.]+)%') { $tol = [double]::Parse($Matches[1], $script:Inv); break } } }
+        if ($propsMerged.ContainsKey('TOLERANCE_PCT')) { $tv = ParseD $propsMerged['TOLERANCE_PCT']; if ($null -ne $tv -and $tv -ge 0) { $tol = $tv } }
+        if ($log) { foreach ($line in $log.Perf) { if ($line -match '許容 ±([0-9.]+)%') { $tv = ParseD $Matches[1]; if ($null -ne $tv -and $tv -ge 0) { $tol = $tv; break } } } }
         $minutely = $null
         if ($minutelyLists.Count -eq $expanded.Count) {
             $minutely = Merge-PerfMinutely $minutelyLists $plan $D $summaryLists
@@ -7892,7 +8039,7 @@ function Get-ItemVars($Rep) {
     $P = [int]$Rep.Opt.Pct
     $p2 = 99
     if ($P -eq 99) { $p2 = 95 }
-    return @{ '{P}' = [string]$P; '{P2}' = [string]$p2; '{RT}' = (Format-Limit $Rep.Opt.RtLimit); '{RT80}' = (Format-Limit ([double]$Rep.Opt.RtLimit * 0.8)); '{ERR}' = ([double]$Rep.Opt.ErrLimit).ToString($script:Inv)
+    return @{ '{P}' = [string]$P; '{P2}' = [string]$p2; '{RT}' = (Format-Limit $Rep.Opt.RtLimit); '{RT80}' = (Format-Limit (Get-ScaledLimit $Rep.Opt.RtLimit 0.8)); '{ERR}' = ([double]$Rep.Opt.ErrLimit).ToString($script:Inv)
         '{T}' = (N0 $Rep.D.ApdexT); '{F}' = (N0 $Rep.D.ApdexF); '{TOL}' = ([double]$Rep.Tol).ToString($script:Inv); '{SEC}' = [string]$Rep.A.BucketSec }
 }
 function Expand-ItemText([string]$s, $vars) {
@@ -8693,8 +8840,9 @@ function Inspect-CandidateDir([string]$dir, [string]$rootDir) {
     $relDisplay = '(' + $rootLabel + ' 直下)'
     $parentCtx = ''
     if (-not $dirNorm.Equals($rootNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
-        if ($dirNorm.StartsWith($rootNorm + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-            $relPath = $dirNorm.Substring($rootNorm.Length + 1)
+        $sep = [System.IO.Path]::DirectorySeparatorChar
+        if ($dirNorm.StartsWith($rootNorm + $sep, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $relPath = $dirNorm.Substring($rootNorm.Length + 1).Replace('/', '\')
         } else {
             $relPath = $leafName
         }
