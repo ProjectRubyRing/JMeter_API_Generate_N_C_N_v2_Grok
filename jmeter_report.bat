@@ -21,5 +21,11 @@ if not exist "%JR_PS1%" (
   echo [ERROR] jmeter_report.ps1 not found: "%JR_PS1%"
   exit /b 1
 )
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File "%JR_PS1%" %*
+set "JR_PS=powershell.exe"
+if defined PROCESSOR_ARCHITEW6432 (
+  if exist "%SystemRoot%\SysNative\WindowsPowerShell\v1.0\powershell.exe" (
+    set "JR_PS=%SystemRoot%\SysNative\WindowsPowerShell\v1.0\powershell.exe"
+  )
+)
+"%JR_PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File "%JR_PS1%" %*
 exit /b %ERRORLEVEL%
