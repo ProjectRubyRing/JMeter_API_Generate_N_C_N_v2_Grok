@@ -556,6 +556,7 @@ class RatioCheckTests(unittest.TestCase):
         rs = rep['ratio_summaries'][0]
         self.assertEqual(rs['verdict'], '問題なし（有意な差なし）')
         self.assertGreaterEqual(rs['pval'], 0.05)
+        self.assertNotIn('設定どおりの送信量比率です', rs['comment'])
         self.assertTrue(rep['overall_ok'])
         self.assertEqual(rep['counts']['issues_total'], 0)
 
@@ -573,6 +574,35 @@ class RatioCheckTests(unittest.TestCase):
         self.assertEqual(rs['verdict'], '判定対象外（必要件数未達）')
         self.assertEqual(rs['n_min'], 16)
         self.assertIn('最低 16 件', rs['comment'])
+        self.assertIn('件数が不足', rep['overall_msg'])
+
+    def test_expected_count_just_below_minimum_is_not_rounded_up(self):
+        rep = self._run_ratio_case('35.7', '64.3', 5, 9)
+        rs = rep['ratio_summaries'][0]
+        self.assertEqual(rs['n_min'], 15)
+        self.assertIn('4.998', rs['comment'])
+        self.assertEqual(rs['verdict'], '判定対象外（必要件数未達）')
+        with workdir() as td:
+            path = td / 'boundary.xlsx'
+            core.dc_build_excel(rep, str(path))
+            rows = _xlsx_read_sheets(path)['送信量比率チェック']
+            summary = next(r for r in rows if r and rs['verdict'] in r)
+            detail = next(r for r in rows if len(r) > 1 and r[1] == 'パターン1')
+            self.assertAlmostEqual(float(summary[7]), 4.998)
+            self.assertAlmostEqual(float(detail[7]), 4.998)
+
+    def test_small_positive_p_value_is_not_reported_as_zero(self):
+        rep = self._run_ratio_case('50', '50', 48, 2)
+        rs = rep['ratio_summaries'][0]
+        self.assertTrue(0 < rs['pval'] < 1e-10)
+        self.assertNotIn('p=0.0000 ', rs['comment'])
+        with workdir() as td:
+            xlsx = td / 'small.xlsx'
+            core.dc_build_excel(rep, str(xlsx))
+            sheets = _xlsx_read_sheets(xlsx)
+            for name, col in [('サマリー', 8), ('送信量比率チェック', 10)]:
+                row = next(r for r in sheets[name] if r and r[0] == 'API01' and '問題あり（有意な差あり）' in r)
+                self.assertAlmostEqual(float(row[col]) / rs['pval'], 1.0, places=5)
 
     def test_ratio_zero_weight_pattern_sent(self):
         rep = self._run_ratio_case('100.0', '0.0', 10, 2)
@@ -1399,6 +1429,15 @@ class AuditBugfixTests(unittest.TestCase):
                     self.assertIn('α=0.001', s1_a)
                     self.assertIn('0.001', s3_a)
                     self.assertNotIn('α=0.00 ', s1_a)
+
+                    xlsx_b = td / ('tiny_alpha_%s.xlsx' % rt)
+                    rc_b, log_b = cli(rt, 'check-data', '-t', jmx, option(rt, 'result-dir'), trace,
+                                      option(rt, 'alpha'), '0.0000000001', '-o', xlsx_b, cwd=td)
+                    self.assertEqual(rc_b, 0, log_b)
+                    small = _xlsx_read_sheets(xlsx_b)
+                    threshold = next(r[11] for r in small['送信量比率チェック'] if r and r[0] == 'API01')
+                    self.assertEqual(float(threshold), 1e-10)
+                    self.assertIn('α=' + threshold, '\n'.join(' '.join(r) for r in small['サマリー']))
 
     def test_unicode_superscript_sequence_surrogate_props_and_large_jtl_summary(self):
         # 上付き数字 m² / m³ で ValueError にならないこと

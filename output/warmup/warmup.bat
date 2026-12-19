@@ -13,7 +13,8 @@ rem         warmup.bat -TargetFile targets.txt -MaxAttempts 20
 rem         warmup.bat -RequestFile requests.txt -SkipCertificateCheck
 rem         warmup.bat -Help
 rem ===========================================================================
-setlocal
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
 set "WU_PS1=%~dp0warmup.ps1"
 if not exist "%WU_PS1%" (
   echo [ERROR] warmup.ps1 not found: "%WU_PS1%"

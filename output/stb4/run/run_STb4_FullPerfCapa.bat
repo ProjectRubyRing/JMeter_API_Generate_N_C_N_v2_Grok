@@ -43,7 +43,8 @@ rem  JMeter : JMETER_HOME\bin\jmeter.bat (default C:\apache-jmeter-5.6.3)
 rem  exit code : 0 = ok / 1 = error (including a failed warm-up) / 2 = canceled at the y/N question
 rem              / other = exit code of JMeter
 rem =====================================================================
-setlocal
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
 set "RUN_PS1=%~dp0run_STb4_FullPerfCapa.ps1"
 if not exist "%RUN_PS1%" (
   echo [ERROR] run_STb4_FullPerfCapa.ps1 not found: "%RUN_PS1%"

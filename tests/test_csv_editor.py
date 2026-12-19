@@ -543,9 +543,9 @@ class CheckCommandTests(unittest.TestCase):
             blank = [i for i in rep['issues'] if i['code'] == 'E_BLANK'][0]
             self.assertEqual(blank['locations'][0]['dataRow'], 2)
             self.assertEqual(blank['fixCode'], 'DELETE_BLANK')
-            # コマンドで設定を上書き（1 行目を読み飛ばさない）→ 見出しがデータとして読まれる警告
-            code, out = run_ps('-File', EDITOR, '-Check', data / 'users.csv', '-IgnoreFirstLine', 'false', '-ReportJson', tmp / 'r2.json')
-            rep = json.loads((tmp / 'r2.json').read_text(encoding='utf-8'))
+            # 同じ JSON 出力先で設定を上書き（1 行目を読み飛ばさない）→ 見出しがデータとして読まれる警告
+            code, out = run_ps('-File', EDITOR, '-Check', data / 'users.csv', '-IgnoreFirstLine', 'false', '-ReportJson', tmp / 'r.json')
+            rep = json.loads((tmp / 'r.json').read_text(encoding='utf-8'))
             self.assertEqual(rep['names'], ['USER', 'PASS'])
             self.assertIn('W_HEADER_AS_DATA', [i['code'] for i in rep['issues']])
             self.assertIn('コマンドで指定', rep['source'])
@@ -774,6 +774,26 @@ class DataGeneratorTests(unittest.TestCase):
 
 @unittest.skipUnless(WINDOWS and POWERSHELL, 'Windows PowerShell が必要です')
 class BatchFillCommandTests(unittest.TestCase):
+    def test_update_respects_replace_lock_and_can_retry_after_close(self):
+        with workdir() as tmp:
+            src = tmp / 'values.csv'
+            original = b'ID,VALUE\r\n1,old\r\n'
+            src.write_bytes(original)
+            args = ('-File', EDITOR, '-UpdateColumn', src, '-Column', 'VALUE',
+                    '-Pattern', 'fixed', '-Values', 'new', '-NoBackup')
+            # Windows の通常の読み取りハンドルは書き込みを許可するが、置換を許可しない。
+            # 置換に失敗しても、上書きコピーで元のデータを書き換えてはいけない。
+            with src.open('rb') as handle:
+                code, out = run_ps(*args)
+                self.assertEqual(code, 3, out)
+                self.assertEqual(handle.read(), original)
+            self.assertEqual(src.read_bytes(), original)
+            self.assertEqual(list(tmp.glob('*.tmp')), [])
+            code, out = run_ps(*args)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(src.read_bytes(), original.replace(b'old', b'new'))
+            self.assertEqual(list(tmp.glob('*.tmp')), [])
+
     def test_cli_autoadd_and_update_column(self):
         with workdir() as tmp:
             csv_path = tmp / 'users.csv'
@@ -1551,6 +1571,27 @@ class AnalyzeDistributionTests(unittest.TestCase):
         (sub_dir / 'extra.tsv').write_bytes(b'K\tV\n1\tx\n2\ty\n')
         return data_dir
 
+    def test_histogram_counts_and_labels_use_the_same_decimal_boundaries(self):
+        with workdir() as tmp:
+            src = tmp / 'steps.csv'
+            src.write_text('value,small\n' + ''.join(f'0.{i},1.00000{i}\n' for i in range(1, 7)),
+                           encoding='utf-8')
+            path = tmp / 'dist.xlsx'
+            result = subprocess.run([POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                                     str(EDITOR), '-Analyze', str(src), '-OutPath', str(path)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            zf, names, strings, _ = self._read_xlsx(path)
+            with zf:
+                _, cells = self._sheet_cells(zf, names, strings, '数値分布・ヒストグラム')
+                start = next(int(k[1:]) for k, v in cells.items() if v == '階級区間') + 1
+                for offset, prefix in [(0, '0.'), (5, '1.00000')]:
+                    rows = range(start + offset, start + offset + 5)
+                    self.assertEqual([cells['J%d' % r] for r in rows], [1, 1, 1, 1, 2])
+                    self.assertEqual([cells['F%d' % r] for r in rows],
+                                     [f'{prefix}{i} 以上 {prefix}{i + 1} ' + ('未満' if i < 5 else '以下')
+                                      for i in range(1, 6)])
+
     def test_analyze_folder_statistics_and_excel_design(self):
         with workdir() as tmp:
             data_dir = self._create_sample_folder(tmp)
@@ -1970,7 +2011,7 @@ $res = @{
             self.assertEqual(r['exact'], 'ABCDE')
             self.assertEqual(r['over'], 'ABCDE…')
             self.assertEqual(r['smallLabels'], ['1', '2', '3', '4', '5'])
-            self.assertEqual(r['h10Last'], '9 ～ 10')
+            self.assertEqual(r['h10Last'], '9 以上 10 以下')
             self.assertEqual(r['jsonInvalid'], 0)
             self.assertAlmostEqual(r['avgUnique'], r['expectedColWeighted'], places=5)
             self.assertIn('5,995 行', r['whereText'])

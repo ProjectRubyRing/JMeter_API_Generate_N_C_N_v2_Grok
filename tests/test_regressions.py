@@ -388,6 +388,10 @@ class FileTests(unittest.TestCase):
             # ヘッダ無し旧形式 JTL（成功のみ）→ 終了コード 0
             path.write_text('1700000000001,10,GET /a,200,OK,TG 1-1,text,true,\n', encoding='utf-8')
             self.assertEqual(core.cmd_jtl_summary(str(path)), 0)
+            # ラベルや応答メッセージが success でも先頭のサンプルを見出しと誤認しない。
+            path.write_text('  \t\n1700000000001,10,success,500,NG,TG 1-1,text,false,\n'
+                            '1700000000002,10,b,200,success,TG 1-1,text,true,\n', encoding='utf-8')
+            self.assertEqual(core.cmd_jtl_summary(str(path)), 3)
             path.write_text('<testResults/>\n', encoding='utf-8')
             self.assertEqual(core.cmd_jtl_summary(str(path)), 0)
             self.assertTrue(core.WARNINGS)
@@ -2134,6 +2138,9 @@ public class MockJava {
                  ('1700000000001,10,"GET /a,b",500,NG,TG 1-1,text,false,err\n'
                   '1700000000002,12,GET /c,200,OK,TG 1-1,text,true,\n').encode('utf-8'),
                  2, '件数: 2 / エラー（概算）: 1'),
+                ('headerless_success_label',
+                 b'  \t\n1700000000001,10,success,500,NG,TG 1-1,text,false,\n',
+                 2, '件数: 1 / エラー（概算）: 1'),
                 # 8. XML 形式 JTL（success 列なし → 警告のみ・終了コード 0）
                 ('xml_no_success',
                  b'<testResults/>\n',
@@ -2265,7 +2272,8 @@ public class MockRedJava {
                 'PROXY_PASS_995', 'PROXY_USER_996', 'HPASS_997', 'RAW_MARKER_998',
             ]
             jtl_hdrless = td / 'headerless_err.jtl'
-            jtl_hdrless.write_text('1700000000001,10,"GET /a,b",500,"line1\nline2",TG 1-1,text,false,err\n', encoding='utf-8')
+            jtl_hdrless.write_text('  \t\n1700000000001,10,success,500,"line1\nline2",TG 1-1,text,false,err\n'
+                                    '1700000000002,10,"GET /a,b",200,OK,TG 1-1,text,true,\n', encoding='utf-8')
             jtl_hdr_only = td / 'header_only.jtl'
             jtl_hdr_only.write_text('timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage\n', encoding='utf-8')
 

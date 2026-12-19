@@ -640,6 +640,59 @@ class ReportTests(unittest.TestCase):
                 self.assertNotEqual(rc, 0, out)
                 self.assertIn(option[1:], ''.join(out.split()))
 
+    def test_batch_reserves_report_and_item_names_together(self):
+        with workdir() as td:
+            for run in ('A', 'A_Items', 'A_Items_2'):
+                write_simple_jtl(td / run, [(0, 10, 'API', True)])
+            rc, out = self._run_ps_harness(
+                f". '{REPORT}'\n$c = Get-ReportCandidates '{td}'\n"
+                "$sets = @{}\n$sets.auto = @($c | ForEach-Object { $_.SuggestedBaseName })\n"
+                "foreach ($order in @('first','last')) {\n"
+                "  $runs = if ($order -eq 'first') { 'A','A_iTeMs','A_Items_2' } else { 'A_Items','A','A_2' }\n"
+                "  $candidates = @($runs | ForEach-Object { @{RunId=$_} })\n"
+                f"  $plan = Resolve-BatchOutputPaths $candidates '{td / 'out.xlsx'}'\n"
+                "  $sets[$order] = @($plan | ForEach-Object { $_.OutPath; $_.ItemsPath })\n"
+                "}\n$sets | ConvertTo-Json -Compress\n")
+            self.assertEqual(rc, 0, out)
+            sets = json.loads(out)
+            bases = sets.pop('auto')
+            sets['auto'] = [base + suffix for base in bases for suffix in ('.xlsx', '_Items.xlsx')]
+            for order, paths in sets.items():
+                with self.subTest(order=order):
+                    self.assertEqual(len({p.lower() for p in paths}), 6, paths)
+                    for main, items in zip(paths[::2], paths[1::2]):
+                        self.assertEqual(items, main[:-5] + '_Items.xlsx')
+
+    def test_jtl_readers_skip_leading_blanks_and_accept_mixed_timestamp_formats(self):
+        with workdir() as td:
+            csv = td / 'samples.csv'
+            xml = td / 'samples.jtl'
+            csv.write_text('\ufeff\n \t\ntimeStamp;elapsed;label;success\n'
+                           f'{T0};10;a;true\n2026-11-09 00:01:02.003;20;b;false\n'
+                           f'{T0 + 300};30;c;true\n', encoding='utf-8')
+            xml.write_text('\n  \n<testResults><sample ts="1700000000000" t="10" lb="x" s="true"/></testResults>',
+                           encoding='utf-8')
+            rc, out = self._run_ps_harness(
+                f". '{REPORT}'\n$D = New-Data\nRead-JtlCsv '{csv}' $D\n"
+                f"@{{Csv=(Test-JtlHeader '{csv}'); Xml=(Test-XmlFile '{xml}'); "
+                "N=$D.N; Bad=$D.Bad; Labels=$D.Labels; Errors=$D.LErr} | ConvertTo-Json -Compress\n")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(out), dict(Csv=True, Xml=True, N=3, Bad=0,
+                                                   Labels=['a', 'b', 'c'], Errors=[0, 1, 0]))
+
+    def test_result_log_does_not_attach_truncated_rows_to_previous_error(self):
+        with workdir() as td:
+            log = td / 'api_result.log'
+            log.write_text('time\tstatus\tcode\telapsed\tbytes\tlabel\turl\tthread\n'
+                           '2026-11-08 00:00:00.000\tNG\t500\t10\t12\tAPI01\tGET /a\tTG 1-1\n'
+                           '\t[RESPONSE] first\n2026-11-08 00:00:01.000\tNG\t500\n\t[RESPONSE] second\n',
+                           encoding='utf-8')
+            rc, out = self._run_ps_harness(
+                f". '{REPORT}'\n$D = New-Data\n$r = Read-ApiResultLog '{log}' $D 5\n"
+                "@{N=$D.N; Bad=$D.Bad; Response=$r.Details[0].Response} | ConvertTo-Json -Compress\n")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(out), dict(N=1, Bad=1, Response='first'))
+
     def test_declared_numeric_fields_are_nonnegative_integers(self):
         with workdir() as td:
             fields = ['bytes', 'sentBytes', 'Latency', 'Connect', 'grpThreads', 'allThreads']
@@ -2877,6 +2930,10 @@ $cEq = @($critEq | Where-Object { $_.Item -like '応答時間 90%tile*' })[0].Ju
 Get-Findings $A_eq $D1 @{ Opt = $opt1; IsPerf = $false; PerfRows = @(); HasSummary = $false; RunId = 'R'; Tol = 5.0; Plan = $null; Log = $null; Checks = @(); Windows = @() }
 $fEq = @($A_eq.Findings | Where-Object { $_.Area -eq '応答時間' -and $_.Sev -eq '注意' }).Count
 $rt80_1297 = (Get-ItemVars $Rep_eq)['{RT80}']
+# 99.9 × (1999 + 1) ÷ 100 = 1998。位置は整数なので最後の要素の影響は受けない。
+$sorted = New-Object 'int[]' 1999
+$sorted[1998] = 2000000000
+$p999 = Get-LinearPct $sorted 0 1999 99.9
 
 $A_gt = & $mkA 103.77
 $Rep_gt = @{ A = $A_gt; D = $D1; Opt = $opt1; IsPerf = $false; PerfRows = @(); HasSummary = $false; Tol = 5.0; Log = $null; PerfNg = @{} }
@@ -2956,7 +3013,7 @@ $A3 = Get-Analysis $D3 @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0; Interval =
 
 @{
     JEq = $jEq[0]; CEq = $cEq; FEq = $fEq; Rt80 = $rt80_1297; JGt = $jGt[0]
-    J3Eq = $j3Eq[0]; J3Gt = $j3Gt[0]
+    J3Eq = $j3Eq[0]; J3Gt = $j3Gt[0]; P999 = $p999
     FStabApi = $fStabApi; FStabAll = $fStabAll; CStab = $cStab
     FR18 = $fR18; FR15HasThread = ($fR15Act -like '*スレッド数が足りず*'); FR17 = $fR17
     FR19Sev = $fR19.Sev; FR19Text = $fR19.Text
@@ -2973,6 +3030,7 @@ $A3 = Get-Analysis $D3 @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0; Interval =
         self.assertEqual(res['JGt'], '注意')
         self.assertEqual(res['J3Eq'], 'OK')
         self.assertEqual(res['J3Gt'], '注意')
+        self.assertEqual(res['P999'], 0)
         self.assertEqual(res['FStabApi'], 1)
         self.assertEqual(res['FStabAll'], 1)
         # 判定基準と結果の語は、同じ条件の問題点の重要度（R10 = 警告）と同じ
@@ -3326,6 +3384,43 @@ class SummaryJudgementTests(unittest.TestCase):
                 break
             out.append(m.group(1))
         return out
+
+    def test_missing_success_column_explains_inferred_result(self):
+        with workdir() as td:
+            src = td / 'result.jtl'
+            src.write_text('timeStamp,elapsed,label,responseCode\n'
+                           f'{T0},10,A,200\n{T0 + 100},20,B,302\n', encoding='utf-8')
+            _, book = self.report(td, 'inferred', src)
+            with book.zip:
+                _, actual, judge, note = self.criteria(book)['エラー率（全体）']
+                self.assertEqual(judge, 'OK')
+                self.assertIn('0 件', actual)
+                self.assertIn('success 列', note)
+                self.assertIn('2xx', note)
+                self.assertIn('3xx', note)
+                self.assertIn('応答コード', '\n'.join(self.points(book)))
+                self.assertIn('検証の成否', book.text('エラー分析'))
+
+    def test_points_explain_scope_ties_and_percentiles(self):
+        with workdir() as td:
+            src = td / 'result.jtl'
+            src.write_text('timeStamp,elapsed,label,success,Latency,Connect\n' + ''.join(
+                f'{T0 + i * 100},100,API{i % 2},true,65,30\n' for i in range(120)), encoding='utf-8')
+            for p in (50, 99):
+                with self.subTest(percentile=p):
+                    _, book = self.report(td, 'p%d' % p, src, '-Percentile', p)
+                    level, reason = self.verdict(book)
+                    self.assertEqual(level, '合格')
+                    self.assertIn('評価できなかった項目', reason)
+                    points = '\n'.join(self.points(book))
+                    self.assertNotIn('大半', points)
+                    self.assertNotIn('最も大きい API', points)
+                    self.assertIn('どの API も', points)
+                    stats = next(x for x in self.points(book) if '全体の平均応答時間' in x)
+                    self.assertEqual(stats.count('99%tile'), 1)
+                    self.assertEqual(stats.count('中央値'), 1)
+                    self.assertNotIn('50%tile', stats)
+                    book.zip.close()
 
     def test_api_error_rate_over_limit_is_a_criteria_row(self):
         """全体のエラー率 0.1%（基準 1% 以内）で API01 だけ 100%: 判定表の「エラー率が基準を超えた API」が NG、不合格の理由にその行名。

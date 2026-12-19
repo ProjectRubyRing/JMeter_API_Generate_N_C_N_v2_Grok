@@ -43,6 +43,7 @@ rem     0    = always exit/close after completion
 rem   [Optional env] JMETER_HOME / JAVA_HOME / HEAP can also be set in props\STb4_FullPerfCapa_env.properties
 rem =====================================================================
 setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
 
 rem =====================================================================
 rem  [EDIT HERE] Test parameters (save and double-click to run)

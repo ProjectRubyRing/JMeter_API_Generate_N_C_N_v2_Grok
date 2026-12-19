@@ -5,7 +5,8 @@ rem  Runs the PowerShell script with "-ExecutionPolicy Bypass" for this process
 rem  only, so it works even when running .ps1 files is restricted.
 rem  Usage: jmeter_api_tool.bat help
 rem ===========================================================================
-setlocal
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
 set "JAT_PS1=%~dp0jmeter_api_tool.ps1"
 if not exist "%JAT_PS1%" (
   echo [ERROR] jmeter_api_tool.ps1 not found: "%JAT_PS1%"

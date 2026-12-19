@@ -5711,12 +5711,10 @@ namespace JmCsvEditor
 
         static string FormatEdge(double v, bool integerLike)
         {
-            if (integerLike && Math.Abs(v - Math.Round(v)) < 1e-9 && Math.Abs(v) < 1e15)
+            if (integerLike && v == Math.Round(v) && Math.Abs(v) < 1e15)
                 return Math.Round(v).ToString("#,##0", CultureInfo.InvariantCulture);
-            double abs = Math.Abs(v);
-            if (abs >= 1000.0) return v.ToString("#,##0.##", CultureInfo.InvariantCulture);
-            if (abs >= 1.0 || abs == 0.0) return v.ToString("0.###", CultureInfo.InvariantCulture);
-            return v.ToString("0.####", CultureInfo.InvariantCulture);
+            // 小数桁を固定すると、細かい階級の上下限が同じ文字列になってしまう。
+            return v.ToString("R", CultureInfo.InvariantCulture);
         }
 
         static List<HistBin> BuildHistogram(double[] sorted, bool allInt)
@@ -5730,7 +5728,7 @@ namespace JmCsvEditor
             double range = max - min;
             if (double.IsNaN(range) || double.IsInfinity(range) || range <= 0.0) return bins;
 
-            if (allInt && range <= 9.0)
+            if (allInt && range <= 9.0 && min + 1.0 > min && max - 1.0 < max)
             {
                 int span = (int)Math.Round(range) + 1;
                 if (span >= 2 && span <= 10)
@@ -5765,40 +5763,38 @@ namespace JmCsvEditor
             if (k < 5) k = 5;
             if (k > 10) k = 10;
 
-            double width = range / k;
-            int[] counts = new int[k];
-            for (int i = 0; i < n; i++)
-            {
-                double v = sorted[i];
-                int bi = (int)Math.Floor((v - min) / width);
-                if (bi < 0) bi = 0;
-                if (bi >= k) bi = k - 1;
-                counts[bi]++;
-            }
-
-            bool intBin = allInt && Math.Abs(width - Math.Round(width)) < 1e-9;
+            // (値 - 最小値) / 幅 を切り捨てると、0.3 など境界上の値が一つ前の階級に入る。
+            // CSV の十進表記を復元できる範囲では境界を十進数で求め、表示にも集計にも同じ境界を使う。
+            var inv = CultureInfo.InvariantCulture;
+            decimal dmin = 0, dmax = 0;
+            bool useDecimal = Math.Abs(min) < 1e27 && Math.Abs(max) < 1e27 &&
+                decimal.TryParse(min.ToString("R", inv), NumberStyles.Float, inv, out dmin) &&
+                decimal.TryParse(max.ToString("R", inv), NumberStyles.Float, inv, out dmax) &&
+                double.Parse(dmin.ToString(inv), inv) == min && double.Parse(dmax.ToString(inv), inv) == max;
+            double lo = min;
             int cum = 0;
-            for (int b = 0; b < k; b++)
+            for (int b = 1; b <= k; b++)
             {
-                double lo = min + width * b;
-                double hi = (b == k - 1) ? max : (min + width * (b + 1));
-                cum += counts[b];
+                bool last = b == k;
+                double hi = max;
+                if (!last)
+                {
+                    hi = useDecimal
+                        ? double.Parse(((dmin * (k - b) + dmax * b) / k).ToString(inv), inv)
+                        : min + range * ((double)b / k);
+                    if (hi <= lo || hi >= max) continue;
+                }
+                int start = cum;
+                while (cum < n && (last || sorted[cum] < hi)) cum++;
                 HistBin hb = new HistBin();
                 hb.Low = lo;
                 hb.High = hi;
-                hb.Count = counts[b];
-                hb.Ratio = (double)counts[b] / n;
+                hb.Count = cum - start;
+                hb.Ratio = (double)hb.Count / n;
                 hb.CumRatio = (double)cum / n;
-                if (intBin && Math.Abs(width - 1.0) < 1e-9 && (b < k - 1 || Math.Abs(hi - lo) < 1e-9))
-                {
-                    hb.Label = FormatEdge(lo, true);
-                }
-                else
-                {
-                    string sep = (b == k - 1) ? " ～ " : " ～未満 ";
-                    hb.Label = FormatEdge(lo, intBin) + sep + FormatEdge(hi, intBin);
-                }
+                hb.Label = FormatEdge(lo, allInt) + " 以上 " + FormatEdge(hi, allInt) + (last ? " 以下" : " 未満");
                 bins.Add(hb);
+                lo = hi;
             }
             return bins;
         }
@@ -6412,6 +6408,30 @@ namespace JmCsvEditor
             for (int i = 0; i < indexed.Count; i++) res.AllAlerts.Add(indexed[i].Value);
 
             return res;
+        }
+    }
+
+    public static class SafeFile
+    {
+        static string AccessRules(string path)
+        {
+            var acl = new FileInfo(path).GetAccessControl();
+            return acl.GetSecurityDescriptorSddlForm(System.Security.AccessControl.AccessControlSections.All);
+        }
+
+        public static void Replace(string temp, string target)
+        {
+            try { File.Replace(temp, target, null); }
+            catch (UnauthorizedAccessException)
+            {
+                // Windows では権限の再適用だけが拒否される場合がある。レポートと同じく、
+                // 既に所有者・グループ・アクセス規則が一致する通常ファイルに限り再試行する。
+                const FileAttributes excluded = FileAttributes.ReadOnly | FileAttributes.ReparsePoint | FileAttributes.Encrypted;
+                if ((File.GetAttributes(target) & excluded) != 0 || (File.GetAttributes(temp) & excluded) != 0) throw;
+                string rules = AccessRules(target);
+                if (String.IsNullOrEmpty(rules) || rules != AccessRules(temp)) throw;
+                File.Replace(temp, target, null, true);
+            }
         }
     }
 
@@ -7497,7 +7517,7 @@ namespace JmCsvEditor
                 {
                     try
                     {
-                        File.Replace(tmp, full, null);
+                        SafeFile.Replace(tmp, full);
                     }
                     catch (PlatformNotSupportedException)
                     {
@@ -7680,8 +7700,8 @@ namespace JmCsvEditor
             sh.SetWs(2, 5.5, 30, 9.5, 11.5, 6.5, 8, 11, 7.5, 10, 10, 9.5, 8.5, 9, 9, 8, 34);
             string sub = "対象フォルダ: " + fd.TargetDir + "  ／  分析日時: " + fd.GeneratedAt.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture) +
                 "  ／  対象 CSV: " + fd.TotalFiles.ToString("N0") + " ファイル（総データ行数 " + fd.TotalDataRows.ToString("N0") + " 行）";
-            string desc = "指定フォルダ配下の CSV ファイルごとに、欠損（空白）・一意性・最頻値集中度・均等度（正規化エントロピー）・文字長・数値分布・JMeter 読み込み整合性を分析した結果です。" +
-                "アクセント色（ネイビー）は正常・見出し、バーガンディは警告・注意・偏りが大きい項目を示します。ファイル名をクリックすると詳細へ移動できます。";
+            string desc = "ファイルごとに空白や重複、値の偏り、文字数、数値の分布を調べ、JMeter で正しく読み込めるかを確認した結果です。" +
+                "赤紫色の項目は確認が必要です。ファイル名のリンクから詳細を確認できます。";
             int r = SheetHeader(sh, "CSV データ分布分析レポート", sub, desc, lastCol);
 
             // 総合判定バナー
@@ -7692,16 +7712,16 @@ namespace JmCsvEditor
             sh.SetM(r, 2, r + 2, 4, verdict, hasWarn ? "vng" : (hasCaution ? "vng" : "vok"));
             List<string> lines = new List<string>();
             if (!hasWarn && !hasCaution)
-                lines.Add("すべての対象 CSV で、重大な欠損・極端な偏り・JMeter 読み込みエラーは検出されませんでした。");
+                lines.Add("分析したファイルに警告や注意事項はありません。");
             else if (hasWarn)
-                lines.Add("警告（要確認）事項が " + fd.WarnAlertCount.ToString("N0") + " 件、注意事項が " + fd.CautionAlertCount.ToString("N0") + " 件検出されました。下のファイル別一覧および警告・注意一覧を確認してください。");
+                lines.Add("警告が " + fd.WarnAlertCount.ToString("N0") + " 件、注意事項が " + fd.CautionAlertCount.ToString("N0") + " 件あります。下の「検出された警告・注意一覧」で対象と対応方法を確認してください。");
             else
-                lines.Add("重大なエラーはありませんが、データ分布の偏り・単一値・重複行などの注意事項が " + fd.CautionAlertCount.ToString("N0") + " 件あります。");
-            lines.Add("分析対象: " + fd.TotalFiles.ToString("N0") + " ファイル（読込成功 " + fd.ReadableFiles.ToString("N0") + " / 失敗 " + fd.ErrorFiles.ToString("N0") +
-                "）・総データ行 " + fd.TotalDataRows.ToString("N0") + " 行・総列数 " + fd.TotalCols.ToString("N0") + " 列・全体空白率 " +
-                (fd.OverallEmptyRate * 100.0).ToString("0.00", CultureInfo.InvariantCulture) + "%");
-            lines.Add("JMeter チェック合計: エラー " + fd.TotalJmErrors.ToString("N0") + " 件・警告 " + fd.TotalJmWarnings.ToString("N0") +
-                " 件 ／ 重複行のあるファイル: " + fd.DupRowFileCount.ToString("N0") + " 件 ／ 偏り・注意検出列: " + fd.AlertColCount.ToString("N0") + " 列");
+                lines.Add("注意事項が " + fd.CautionAlertCount.ToString("N0") + " 件あります。値の偏りや重複が試験の目的に合っているか確認してください。");
+            lines.Add("対象 " + fd.TotalFiles.ToString("N0") + " ファイル（読み込み成功 " + fd.ReadableFiles.ToString("N0") + " 件、失敗 " + fd.ErrorFiles.ToString("N0") +
+                " 件）。データは合計 " + fd.TotalDataRows.ToString("N0") + " 行、" + fd.TotalCols.ToString("N0") + " 列で、空白の割合は " +
+                (fd.OverallEmptyRate * 100.0).ToString("0.00", CultureInfo.InvariantCulture) + "% です。");
+            lines.Add("JMeter の読み込みチェックでエラー " + fd.TotalJmErrors.ToString("N0") + " 件、警告 " + fd.TotalJmWarnings.ToString("N0") +
+                " 件。重複行を含むファイルは " + fd.DupRowFileCount.ToString("N0") + " 件、警告・注意のある列は " + fd.AlertColCount.ToString("N0") + " 列です。");
             sh.SetM(r, 5, r + 2, lastCol, string.Join("\n", lines.ToArray()), hasWarn ? "vtx.w" : "vtx");
             sh.SetH(r, 20.0); sh.SetH(r + 1, 20.0); sh.SetH(r + 2, 20.0);
             r += 4;
@@ -7731,7 +7751,7 @@ namespace JmCsvEditor
                 new object[] { "総データ行数", fd.TotalDataRows, "int", "合計レコード数（見出し除く）", fd.TotalDataRows == 0 },
                 new object[] { "分析対象列数", fd.TotalCols, "int", "うち数値列 " + fd.NumericColCount + " 列", false },
                 new object[] { "全体空白率", fd.OverallEmptyRate, "pct", "空白 " + fd.TotalEmptyCells.ToString("N0") + " / 全 " + fd.TotalCells.ToString("N0") + " セル", fd.OverallEmptyRate >= 0.05 },
-                new object[] { "注意・偏り検出列", fd.AlertColCount, "int", "欠損・空白大・単一値・偏り大など", fd.AlertColCount > 0 },
+                new object[] { "注意・偏り検出列", fd.AlertColCount, "int", "列の欠落、空白の多さ、値の偏りなど", fd.AlertColCount > 0 },
                 new object[] { "重複行ありファイル", fd.DupRowFileCount, "int", "完全一致の重複行を含む CSV 数", fd.DupRowFileCount > 0 },
                 new object[] { "JMeter チェック問題", fd.TotalJmErrors + fd.TotalJmWarnings, "int", "エラー " + fd.TotalJmErrors + " / 警告 " + fd.TotalJmWarnings, (fd.TotalJmErrors + fd.TotalJmWarnings) > 0 },
                 new object[] { "平均ユニーク率", double.IsNaN(fd.AvgUniqueRate) ? (object)"－" : (object)fd.AvgUniqueRate, double.IsNaN(fd.AvgUniqueRate) ? "" : "pct1", "有効列の平均一意性（100%=全件一意）", false }
@@ -7942,8 +7962,8 @@ namespace JmCsvEditor
             sh.SetH(r, 22.0);
             r++;
             List<string[]> toc = new List<string[]>();
-            toc.Add(new string[] { colsSheetName, "フォルダ配下の全 CSV × 全列の分布指標（型・空白率・ユニーク率・最頻値・Top1/Top3・均等度・文字長・数値要約・所見）を横断一覧化" });
-            toc.Add(new string[] { freqSheetName, "全 CSV × 全列の出現頻度 上位 " + topN + " 値と構成比・累積構成比の一覧（フィルタ対応）" });
+            toc.Add(new string[] { colsSheetName, "各ファイルの列ごとに、データ型、空白率、値の重複や偏り、文字数、数値の分布を比較できます。" });
+            toc.Add(new string[] { freqSheetName, "各列で出現回数が多い上位 " + topN + " 件の値とその割合、累積割合を確認できます。" });
             if (numSheetName != null)
                 toc.Add(new string[] { numSheetName, "数値列の詳細統計（最小・四分位・中央値・平均・90/95%tile・最大・標準偏差・IQR）および階級別ヒストグラム" });
             for (int i = 0; i < detailSheets.Count; i++)
@@ -7969,7 +7989,7 @@ namespace JmCsvEditor
             const int lastCol = 29; // B..AC (28 cols)
             sh.SetWs(2, 5.5, 28, 6.5, 20, 14, 10, 10, 9, 9.5, 8.5, 10, 9.5, 9.5, 24, 9.5, 9.5, 9.5, 9, 11.5, 8, 8.5, 8, 11, 11, 11, 11, 11, 30);
             string sub = "対象フォルダ: " + fd.TargetDir + "  ／  総列数: " + fd.TotalCols.ToString("N0") + " 列（全 " + fd.TotalFiles.ToString("N0") + " CSV ファイル）";
-            string desc = "全 CSV の全列を横断比較するシートです。均等度（正規化エントロピー）は 1.000 が完全均等、0.000 に近いほど一部値への偏りが大きいことを示します。オートフィルタで特定ファイル・分布特性・空白率の高い列を絞り込めます。";
+            string desc = "ファイルをまたいで列ごとの分布を比較できます。均等度は 1 に近いほど各値の出現回数が均等で、0 に近いほど特定の値に偏っています。フィルターでファイル名や分布特性、空白率を絞り込めます。";
             int r = SheetHeader(sh, "列別データ分布一覧（全 CSV 横断）", sub, desc, lastCol);
 
             string[] hdr = new string[]
@@ -8136,7 +8156,7 @@ namespace JmCsvEditor
             const int lastCol = 16; // B..P (15 cols)
             sh.SetWs(2, 26, 20, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 9, 9);
             string sub = "対象フォルダ: " + fd.TargetDir + "  ／  数値列数: " + fd.NumericColCount.ToString("N0") + " 列";
-            string desc = "数値型（整数・小数）と判定された列の要約統計量（四分位数・パーセンタイル・標準偏差・IQR）と、階級別ヒストグラム度数分布です。";
+            string desc = "数値列の代表値とばらつき、区間ごとの件数と割合を示します。空白や数値として読み取れない値は集計に含めません。";
             int r = SheetHeader(sh, "数値列の統計・ヒストグラム分布", sub, desc, lastCol);
 
             // 表1: 数値統計一覧
@@ -8207,7 +8227,7 @@ namespace JmCsvEditor
                         string z = (hIdx % 2 == 1) ? ".z" : "";
                         sh.SetM(r, 2, r, 3, f.RelPath, "td.l.wrap" + z);
                         sh.SetM(r, 4, r, 5, c.ColName, "td.l.wrap" + z);
-                        sh.SetM(r, 6, r, 9, hb.Label, "td.txt.l" + z);
+                        sh.SetM(r, 6, r, 9, hb.Label, "td.txt.l.wrap" + z);
                         sh.SetM(r, 10, r, 11, hb.Count, "td.int.r" + z);
                         sh.SetM(r, 12, r, 13, hb.Ratio, "td.pct1.r" + z);
                         sh.SetM(r, 14, r, lastCol, hb.CumRatio, "td.pct1.r" + z);
@@ -8421,7 +8441,7 @@ namespace JmCsvEditor
                             {
                                 HistBin hb = c.Histogram[bi];
                                 string z = (bi % 2 == 1) ? ".z" : "";
-                                sh.SetM(nr, 11, nr, 12, hb.Label, "td.txt.l" + z);
+                                sh.SetM(nr, 11, nr, 12, hb.Label, "td.txt.l.wrap" + z);
                                 sh.SetC(nr, 13, hb.Count, "td.int.r" + z);
                                 sh.SetC(nr, 14, hb.Ratio, "td.pct1.r" + z);
                                 sh.SetC(nr, 15, hb.CumRatio, "td.pct1.r" + z);
@@ -8865,7 +8885,7 @@ function Write-Utf8TextAtomic([string]$targetPath, [string]$text) {
         $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
         if ([IO.File]::Exists($full)) {
-            [IO.File]::Replace($tmp, $full, [NullString]::Value)
+            [JmCsvEditor.SafeFile]::Replace($tmp, $full)
         } else {
             [IO.File]::Move($tmp, $full)
         }
@@ -10015,12 +10035,7 @@ function Write-FileSafely([string]$target, [byte[]]$bytes, [switch]$NoBackup, [s
                     if ($r -ne 'Yes') { throw (New-Object System.OperationCanceledException('保存を中止しました')) }
                 }
             }
-            try { [IO.File]::Replace($tmp, $target, [NullString]::Value) }
-            catch [System.IO.IOException] {
-                # ネットワークのフォルダなどで置き換えできない場合は上書きコピー
-                [IO.File]::Copy($tmp, $target, $true)
-                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            }
+            [JmCsvEditor.SafeFile]::Replace($tmp, $target)
         } else {
             [IO.File]::Move($tmp, $target)
         }

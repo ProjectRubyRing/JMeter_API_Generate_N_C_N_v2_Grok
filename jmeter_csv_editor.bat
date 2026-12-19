@@ -21,7 +21,8 @@ rem         jmeter_csv_editor.bat -AutoAdd output\data\testdata.csv -Column 1 -P
 rem         jmeter_csv_editor.bat -UpdateColumn output\data\testdata.csv -Column 2 -Pattern random -Length 12
 rem         jmeter_csv_editor.bat -Help
 rem ===========================================================================
-setlocal
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
 set "JCE_PS1=%~dp0jmeter_csv_editor.ps1"
 if not exist "%JCE_PS1%" (
   echo [ERROR] jmeter_csv_editor.ps1 not found: "%JCE_PS1%"

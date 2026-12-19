@@ -203,7 +203,8 @@ if ($LASTEXITCODE -ne 0) { throw '試験が正常終了していません。実�
     次のブロックは run_p0.bat などに保存して実行できます。JAVA_HOME と配置先を環境に合わせて変更します。
     別の bat から呼ぶ場合は call を使い、終了コードを直後に確認します。
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
 set "JAVA_HOME=C:\tools\jdk-17"
 set "JMETER_HOME=C:\apache-jmeter-5.6.3"
 set "PATH=%JAVA_HOME%\bin;%JMETER_HOME%\bin;%PATH%"

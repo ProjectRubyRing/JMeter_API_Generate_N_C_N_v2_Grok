@@ -6,7 +6,7 @@ import re
 import subprocess
 import unittest
 
-from support import BASH, POWERSHELL, PS1, ROOT, SH, SOURCE
+from support import BASH, CORE, POWERSHELL, PS1, ROOT, SH, SOURCE, workdir
 
 
 # 各スクリプトの構文（Python 3.6・bash・PowerShell）と .bat の起動
@@ -43,6 +43,27 @@ class SyntaxTests(unittest.TestCase):
         result = subprocess.run(['cmd.exe', '/d', '/c', str(ROOT / 'jmeter_api_tool.bat'), 'version'],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows のみ')
+    def test_launchers_return_script_exit_code_even_with_inherited_errorlevel(self):
+        # 呼び出し元の環境変数 ERRORLEVEL が子プロセスの失敗を隠さないこと。
+        launchers = [
+            ('jmeter_api_tool', (ROOT / 'jmeter_api_tool.bat').read_bytes(), 'version'),
+            ('jmeter_csv_editor', (ROOT / 'jmeter_csv_editor.bat').read_bytes(), '-Help'),
+            ('warmup', (ROOT / 'warmup' / 'warmup.bat').read_bytes(), 'localhost'),
+        ]
+        for mode in (CORE.PERF, CORE.PERF['manual']):
+            bat = mode['files']['run_bat'].replace('@@STEM@@', 'demo').replace('\n', '\r\n')
+            launchers.append(('run_demo', bat.encode('utf-8'), 'p0'))
+        with workdir() as td:
+            for i, (name, bat, arg) in enumerate(launchers):
+                with self.subTest(launcher=name, index=i):
+                    (td / (name + '.bat')).write_bytes(bat)
+                    (td / (name + '.ps1')).write_bytes(b'exit 2\r\n')
+                    proc = subprocess.run(['cmd.exe', '/d', '/c', name + '.bat', arg],
+                                          cwd=td, env=dict(os.environ, ERRORLEVEL='0'),
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+                    self.assertEqual(proc.returncode, 2, proc.stdout)
 
 
 # ソースファイルの文字コード・改行コード、両スクリプトの共通データ（SPEC）と版数の一致
