@@ -15,6 +15,9 @@ rem  for this process, so it works even when running .ps1 files is restricted.
 rem  run_STb4_FullPerfCapa.ps1 shows the plan (duration and load), asks y/N before the start,
 rem  runs the warm-up (only when it is set, see below), runs JMeter, shows the result
 rem  (actual duration and load) and makes a zip of the result folder (results\RUN_ID.zip).
+rem  Then, with AUTO_REPORT=true in props\STb4_FullPerfCapa_env.properties (the default), it runs
+rem  jmeter_report.bat to create the Excel report in results\RUN_ID\ and opens that folder
+rem  (AUTO_REPORT=false = no report. AUTO_REPORT_TOOL = where jmeter_report.bat is).
 rem    -y, --yes : start without asking (or set PERF_YES=1)
 rem    --plan    : show the plan only (JMeter is not started)
 rem    --no-zip  : do not make the zip (or set PERF_NO_ZIP=1)

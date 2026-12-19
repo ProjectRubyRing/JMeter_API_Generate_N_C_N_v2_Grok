@@ -22,12 +22,16 @@
 #   流れ   : (1) 実行計画（負荷・送信する API・API 別のスレッド数とその決め方・接続先・定常稼働への移行のしかた・ウォームアップ）を表示 → (2) y を入力すると開始
 #            → (2b) ウォームアップ（設定した場合だけ。RESULT: OK の場合だけ次へ）
 #            → (3) JMeter を実行: Ramp-Up でスレッドを順に起動し、その後は 1 段目の負荷のまま定常稼働の指示を待つ（最大 STARTUP_WAIT_SEC 秒）
-#                  ・定常稼働の指示待ちの状態になると、実行コマンド付きの steady 用別コンソールを自動で起動する（--no-steady-console で無効化可）
+#                  ・定常稼働の指示待ちの状態になると、実行コマンド付きの steady 用別コンソールを自動で起動する（--no-steady-console で無効化可）。
+#                    この別コンソールは、元のコンソールと見分けられるように背景色を変えて表示し、STEADY_CONSOLE_REFRESH_SEC 秒ごと（既定 10 秒。
+#                    props\STb4_FullPerfCapa_env.properties で変更。0 = 自動で書き換えない）に r を入力したときと同じく状況を読み直して画面を書き換え、
+#                    立ち上がりの判定が ◎（READY_COUNT 回続けて条件を満たした）になると、定常稼働へ移行できることを緑の帯で強調して表示する
 #                  ・コンソールの [監視] の行で、API 別の Active スレッド数とその推移・送信量の達成率・平均応答時間・スレッドの使用率と、
 #                    立ち上がりの判定（全スレッドの起動・送信量が目標の ±TOLERANCE_PCT%・エラー率 READY_ERROR_PCT% 以下 を READY_COUNT 回続けて満たすと ◎）を確認する
 #                  ・OK と判断したら、別のウインドウで run\run_STb4_FullPerfCapa.bat steady を実行する → 負荷を止めずに定常稼働（評価区間 HOLD_SEC 秒）へ移行
 #                  ・中止する場合は run\run_STb4_FullPerfCapa.bat stop（指示が無いまま上限を過ぎた場合も、試験を終了する）
 #            → (4) 実行結果（実際の所要時間・かけた負荷・定常稼働への移行の時刻）を表示 → (5) 結果フォルダを zip にまとめてパスを表示
+#            → (6) Excel レポートを作成して、レポートを出力したフォルダを開く（AUTO_REPORT=true の場合。下記「終了後の Excel レポート」）
 #   このスクリプトのオプション（JMeter には渡さない）:
 #     -y, --yes : 開始前・指示の前の確認（y/N）を省略する（環境変数 PERF_YES=1 でも同じ）
 #     --plan    : 実行計画を表示して終了する
@@ -53,9 +57,15 @@
 #   定常稼働・中止の指示のしくみ: 実行中の JMeter（JMX の C01）が、結果フォルダの perf_status_<RUN_ID>.txt に約 2 秒ごとに状況を書き、
 #     steady / stop は、その結果フォルダに steady_<RUN_ID>.flag / stop_<RUN_ID>.flag を作る（C01 が 1 秒以内に受け付ける）。
 #     RUN_ID を省略した場合は、results\ の中で実行中（状況の更新が 30 秒以内）の試験を選ぶ
+#   終了後の Excel レポート（props\STb4_FullPerfCapa_env.properties の AUTO_REPORT・AUTO_REPORT_TOOL。-JAUTO_REPORT=false のように -J でも指定できる）:
+#     AUTO_REPORT=true（既定。未指定も同じ）の場合、結果フォルダの zip を作った後に jmeter_report.bat -i results\<RUN_ID> を続けて実行して
+#     Excel レポート（results\<RUN_ID>\JMeter_Report_<RUN_ID>.xlsx と _Items.xlsx）を作成し、レポートを出力したフォルダをエクスプローラーで開く
+#     （フォルダを開くのは対話型のコンソールで実行した場合だけ）。false = 作成しない。レポートの作成に失敗しても、終了コードは試験の結果のまま。
+#     jmeter_report.bat は AUTO_REPORT_TOOL（JMX のフォルダからの相対パス、または絶対パス。フォルダでもよい）。未指定の場合は、JMX のフォルダから
+#     上のフォルダへ順に、jmeter_report.bat と jmeter_report.ps1 があるフォルダを探す。作成するかは、実行計画の「終了後のレポート」の行に表示する
 #   JMeter : 環境変数 JMETER_HOME（既定 C:\apache-jmeter-5.6.3）の bin\jmeter.bat を使う（steady / status / stop は JMeter を使わない）
-#   結果   : results\<RUN_ID>\（JTL・jmeter.log・HTMLレポート・perf_summary_<RUN_ID>.csv・perf_status_<RUN_ID>.txt など。--debug の場合は debug_requests_<RUN_ID>.txt も）
-#            と results\<RUN_ID>.zip
+#   結果   : results\<RUN_ID>\（JTL・jmeter.log・HTMLレポート・perf_summary_<RUN_ID>.csv・perf_status_<RUN_ID>.txt など。--debug の場合は debug_requests_<RUN_ID>.txt も。
+#            AUTO_REPORT=true の場合は Excel レポートも）と results\<RUN_ID>.zip（zip には Excel レポートは入らない）
 #   終了コード: 0 = 正常 / 1 = エラー（引数・環境・入力値の誤り、ウォームアップの失敗、JMeter が実行できなかった、実行中の試験が見つからない）/ 2 = 確認で中止
 #               / それ以外 = JMeter の終了コード
 #   ※ このファイルは UTF-8（BOM 付き）。編集する場合も BOM 付き UTF-8 のまま保存する（Windows PowerShell 5.1 の文字化け防止）
@@ -281,6 +291,239 @@ function ConvertTo-Number([string]$s) {
 }
 function Get-Dash([string]$s) { if ($s -eq '') { return '-' }; return $s }
 
+# ---- コンソールの簡易編集モード（QuickEdit）を一時的に無効にする・元に戻す（Windows のコンソールだけ）
+#   簡易編集モードでは、画面をクリックすると選択の状態になり、その間は画面への表示が止まる（JMeter の実行中・steady 用コンソールの自動更新が止まらないようにする）
+function Disable-ConsoleQuickEdit {
+    if ([System.IO.Path]::DirectorySeparatorChar -ne [char]'\') { return }
+    try {
+        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return }
+    } catch { return }
+    try {
+        if (-not ('PerfWinConsole' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class PerfWinConsole {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+}
+"@ -ErrorAction Stop
+        }
+        $hIn = [PerfWinConsole]::GetStdHandle(-10)
+        if ($hIn -eq [IntPtr]::Zero -or $hIn.ToInt64() -eq -1) { return }
+        [uint32]$mode = 0
+        if ([PerfWinConsole]::GetConsoleMode($hIn, [ref]$mode)) {
+            if (($mode -band [uint32]0x0040) -ne 0) {
+                $newMode = ($mode -band (-bnot [uint32]0x0040)) -bor [uint32]0x0080
+                if ([PerfWinConsole]::SetConsoleMode($hIn, $newMode)) {
+                    $script:OrigConsoleMode = $mode
+                }
+            }
+        }
+    } catch { }
+}
+function Restore-ConsoleQuickEdit {
+    if ($null -ne $script:OrigConsoleMode) {
+        try {
+            $hIn = [PerfWinConsole]::GetStdHandle(-10)
+            if ($hIn -ne [IntPtr]::Zero -and $hIn.ToInt64() -ne -1) {
+                [void][PerfWinConsole]::SetConsoleMode($hIn, [uint32]$script:OrigConsoleMode)
+            }
+        } catch { }
+        $script:OrigConsoleMode = $null
+    }
+}
+$script:OrigConsoleMode = $null
+
+# ---- 定常稼働の指示用コンソール（steady を --auto-console 付きで実行。定常稼働の指示待ちになったときに自動で起動する別コンソール）の表示
+#   元のコンソールと見分けられるように背景色を変え（濃い青の背景・白い文字）、STEADY_CONSOLE_REFRESH_SEC 秒ごと（既定 10 秒）に、r を入力したときと
+#   同じく状況を読み直して画面を書き換える。立ち上がりの判定が ◎（READY_COUNT 回続けて条件を満たした）になると、移行できることを緑の帯で強調する
+function Get-SteadyRefreshSetting($cfg) {
+    # props\<JMX名>_env.properties の STEADY_CONSOLE_REFRESH_SEC → @(秒, 誤りの説明)。未指定 = 10 秒 ／ 0 = 自動で書き換えない ／ 誤り = 10 秒
+    $raw = ''
+    if ($null -ne $cfg -and $cfg.ContainsKey('STEADY_CONSOLE_REFRESH_SEC')) { $raw = (ConvertFrom-JavaPropText ([string]$cfg['STEADY_CONSOLE_REFRESH_SEC'])).Trim() }
+    if ($raw -eq '') { return @(10, '') }
+    $n = 0
+    if ($raw -match '^[0-9]{1,4}$' -and [int]::TryParse($raw, [ref]$n) -and $n -le 3600) { return @($n, '') }
+    return @(10, ('STEADY_CONSOLE_REFRESH_SEC=' + $raw + ' は 0～3600 の整数（秒）で指定してください（既定の 10 秒ごとに書き換えます）'))
+}
+function Read-SteadyEnvConfig {
+    # steady 用コンソールが読む props\<JMX名>_env.properties（無い・読めない場合は空）
+    $cfg = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+    $cfgSrc = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+    $file = [System.IO.Path]::Combine($baseDir, 'props', ($Stem + '_env.properties'))
+    try { if ([System.IO.File]::Exists($file)) { Read-PropFile $file $cfg $cfgSrc 'env' } } catch { }
+    return , $cfg
+}
+function Test-GateReady($st) {
+    # 立ち上がりの判定が ◎ か（READY が「n/n」= 条件を READY_COUNT 回続けて満たした。C01 は回数を READY_COUNT までで止めて書く）
+    $rp2 = (Get-GateField $st 'READY').Split('/')
+    return ($rp2.Length -eq 2 -and $rp2[0] -ne '' -and $rp2[0] -eq $rp2[1])
+}
+function New-SteadyConsoleUi([string]$cmd, [string]$runIdArg) {
+    # 表示と入力の状態。Mode: key = コンソールのキー入力（自動更新あり）／ pipe = 標準入力がファイル・パイプ（自動更新あり）／ host = Read-Host（自動更新なし）
+    $ui = @{ Cmd = $cmd; RunIdArg = $runIdArg; Console = $false; RefreshSec = 10; RefreshNote = ''; Mode = 'host'; Reader = $null; Task = $null
+        Buffer = (New-Object System.Text.StringBuilder); QuickEditOff = $false }
+    $refresh = Get-SteadyRefreshSetting (Read-SteadyEnvConfig)
+    $ui.RefreshSec = [int]$refresh[0]
+    $ui.RefreshNote = [string]$refresh[1]
+    try { $ui.Console = -not [Console]::IsOutputRedirected } catch { $ui.Console = $false }
+    $inRedir = $true
+    try { $inRedir = [Console]::IsInputRedirected } catch { $inRedir = $true }
+    if ($inRedir) {
+        try { $ui.Reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [Console]::InputEncoding); $ui.Mode = 'pipe' } catch { $ui.Mode = 'host' }
+    } else {
+        try { [void][Console]::KeyAvailable; $ui.Mode = 'key' } catch { $ui.Mode = 'host' }
+    }
+    if ($ui.Console) {
+        # 元のコンソール（JMeter を実行しているウインドウ）と見分けられるように、背景色・文字色を変えて画面全体を塗り直す
+        try {
+            $Host.UI.RawUI.BackgroundColor = 'DarkBlue'
+            $Host.UI.RawUI.ForegroundColor = 'White'
+            Clear-Host
+        } catch { }
+    }
+    if ($ui.Mode -eq 'key' -and $cmd -eq 'steady') {
+        Disable-ConsoleQuickEdit
+        $ui.QuickEditOff = ($null -ne $script:OrigConsoleMode)
+    }
+    return $ui
+}
+function Get-TextWidth([string]$s) {
+    # 画面に表示したときの幅（全角の文字・日本語の記号は 2 文字分として数える。帯の右端をそろえるため）
+    $w = 0
+    foreach ($ch in $s.ToCharArray()) {
+        $c = [int]$ch
+        if (($c -ge 0x1100 -and $c -le 0x115F) -or ($c -ge 0x2190 -and $c -le 0x2BFF) -or ($c -ge 0x2E80 -and $c -le 0xA4CF) -or ($c -ge 0xAC00 -and $c -le 0xD7A3) -or
+            ($c -ge 0xF900 -and $c -le 0xFAFF) -or ($c -ge 0xFE30 -and $c -le 0xFE4F) -or ($c -ge 0xFF00 -and $c -le 0xFF60) -or ($c -ge 0xFFE0 -and $c -le 0xFFE6)) { $w += 2 } else { $w += 1 }
+    }
+    return $w
+}
+function Write-SteadyBand($ui, [string[]]$lines, [string]$fg, [string]$bg) {
+    # 帯（行の右端まで同じ色で塗った数行）を書く。コンソールでない場合（表示をファイル・パイプに出している場合）は文字だけを書く
+    $width = 74
+    if ($ui.Console) {
+        try { $width = [Math]::Max(40, [Math]::Min(240, $Host.UI.RawUI.WindowSize.Width - 1)) } catch { $width = 74 }
+    }
+    foreach ($ln in $lines) {
+        if (-not $ui.Console) { Write-Host $ln; continue }
+        $txt = $ln
+        $pad = $width - (Get-TextWidth $ln)
+        if ($pad -gt 0) { $txt += (' ' * $pad) }
+        try { Write-Host $txt -ForegroundColor $fg -BackgroundColor $bg } catch { Write-Host $ln }
+    }
+}
+function Show-SteadyConsoleHeader($ui) {
+    $shownRun = if ($ui.RunIdArg -ne '') { ' ' + $ui.RunIdArg } else { '' }
+    $runCmd = 'run\run_' + $Stem + '.bat ' + $ui.Cmd + $shownRun
+    Write-Host '=========================================================================='
+    Write-Host '[定常稼働の指示用コンソール（自動起動）]'
+    if ($ui.RunIdArg -ne '') { Write-Host ('  RUN_ID       : ' + $ui.RunIdArg) }
+    Write-Host ('  実行コマンド : ' + $runCmd)
+    Write-Host ('  状況の確認   : run\run_' + $Stem + '.bat status' + $shownRun)
+    Write-Host ('  試験の中止   : run\run_' + $Stem + '.bat stop' + $shownRun)
+    if ($ui.Cmd -eq 'steady') {
+        if ($ui.RefreshSec -gt 0) {
+            Write-Host ('  自動更新     : ' + $ui.RefreshSec + ' 秒ごとに状況を読み直して、この画面を書き換えます（最終更新 ' + (Get-Date).ToString('HH:mm:ss', $Inv) +
+                '。すぐに書き換える場合は r を入力して Enter）')
+        } else {
+            Write-Host ('  自動更新     : しません（STEADY_CONSOLE_REFRESH_SEC=0。最新の状況は r を入力して Enter で表示します）')
+        }
+        if ($ui.QuickEditOff) { Write-Host '  ※ 画面のクリックで表示が止まらないように、待っている間はこのコンソールの簡易編集モードを無効にしています' }
+    }
+    Write-Host '=========================================================================='
+    if ($ui.RefreshNote -ne '') { Write-Host ('[警告] ' + $ui.RefreshNote) }
+    Write-Host ('> ' + $runCmd)
+}
+function Show-SteadyReadyBanner($ui, $st) {
+    # 立ち上がりの判定が ◎ になったら、定常稼働へ移行できることを緑の帯で強調する（確認の質問のすぐ上に表示する）
+    if (-not (Test-GateReady $st)) { return }
+    $need = (Get-GateField $st 'READY').Split('/')[1]
+    $since = Get-GateField $st 'READY_SINCE'
+    $sinceText = if ($since -ne '') { '。' + $since + ' から' } else { '' }
+    Write-SteadyBand $ui @('',
+        ('  ◎◎◎  定常稼働へ移行できます（立ち上がりの条件を ' + $need + ' 回続けて満たしました' + $sinceText + '）  ◎◎◎'),
+        '        y を入力して Enter を押すと、定常稼働（評価区間）を開始します',
+        '') 'Black' 'Green'
+}
+function Set-SteadyConsoleTitle($ui, $st) {
+    # ウインドウのタイトル（タスクバーからも、移行できる状態かが分かるようにする）
+    if (-not $ui.Console) { return }
+    $rid = Get-GateField $st 'RUN_ID'
+    if (Test-GateReady $st) { $title = '◎ 定常稼働へ移行できます（y で開始） - steady ' + $Stem + ' ' + $rid }
+    else { $title = '立ち上げ中（立ち上がりの判定 ' + (Get-GateField $st 'READY').Replace('/', ' / ') + '） - steady ' + $Stem + ' ' + $rid }
+    try { $Host.UI.RawUI.WindowTitle = $title } catch { }
+}
+function Read-SteadyAnswer($ui, [string]$question) {
+    # 確認の答え（Enter までの 1 行）を読む。自動更新の時刻（RefreshSec 秒後）までに入力が無い場合は $null を返す（入力の途中は、Enter まで待つ）
+    Write-Host -NoNewline $question
+    if ($ui.Mode -eq 'host') {
+        $ans = ''
+        try { $ans = [string](Read-Host) } catch { $ans = '' }
+        if ($null -eq $ans) { $ans = '' }
+        return $ans
+    }
+    $limit = [datetime]::MaxValue
+    if ($ui.RefreshSec -gt 0) { $limit = (Get-Date).AddSeconds($ui.RefreshSec) }
+    if ($ui.Mode -eq 'pipe') {
+        # 標準入力がファイル・パイプの場合: 1 行の読み取りを別のスレッドで待ち、自動更新の時刻になったら、読み取りを続けたまま $null を返す
+        if ($null -eq $ui.Task) {
+            try { $ui.Task = $ui.Reader.ReadLineAsync() } catch { Write-Host ''; return '' }
+        }
+        while ($true) {
+            $done = $true
+            try { $done = $ui.Task.Wait(200) } catch { $done = $true }
+            if ($done) { break }
+            if ((Get-Date) -ge $limit) { Write-Host ''; return $null }
+        }
+        $line = $null
+        try { $line = $ui.Task.Result } catch { $line = $null }
+        $ui.Task = $null
+        Write-Host ''
+        if ($null -eq $line) { return '' }    # 入力の終わり（標準入力が閉じている）
+        return [string]$line
+    }
+    # コンソールのキー入力: 入力した文字はここで表示する（自動更新で画面を書き換えても、入力の途中の文字は残る）
+    if ($ui.Buffer.Length -gt 0) { Write-Host -NoNewline $ui.Buffer.ToString() }
+    while ($true) {
+        try {
+            while ([Console]::KeyAvailable) {
+                $k = [Console]::ReadKey($true)
+                if ($k.Key -eq [ConsoleKey]::Enter) {
+                    Write-Host ''
+                    $line = $ui.Buffer.ToString()
+                    $ui.Buffer.Length = 0
+                    return $line
+                }
+                if ($k.Key -eq [ConsoleKey]::Backspace) {
+                    if ($ui.Buffer.Length -gt 0) { $ui.Buffer.Length = $ui.Buffer.Length - 1; Write-Host -NoNewline "`b `b" }
+                } elseif ($k.Key -eq [ConsoleKey]::Escape) {
+                    $n = $ui.Buffer.Length
+                    if ($n -gt 0) { Write-Host -NoNewline (("`b" * $n) + (' ' * $n) + ("`b" * $n)); $ui.Buffer.Length = 0 }
+                } elseif ([int]$k.KeyChar -ge 32 -and [int]$k.KeyChar -ne 127) {
+                    [void]$ui.Buffer.Append($k.KeyChar)
+                    Write-Host -NoNewline ([string]$k.KeyChar)
+                }
+            }
+        } catch {
+            # キー入力を読めない場合は、Read-Host で読む（自動更新しない）
+            $ui.Mode = 'host'
+            $ans = ''
+            try { $ans = [string](Read-Host) } catch { $ans = '' }
+            if ($null -eq $ans) { $ans = '' }
+            $ans = $ui.Buffer.ToString() + $ans
+            $ui.Buffer.Length = 0
+            return $ans
+        }
+        if ($ui.Buffer.Length -eq 0 -and (Get-Date) -ge $limit) { Write-Host ''; return $null }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 # ---- 定常稼働・中止の指示（steady / stop）と状況の表示（status）
 #   実行中の JMeter（JMX の C01）が結果フォルダに約 2 秒ごとに書く perf_status_<RUN_ID>.txt（名前=値 の行と、--- の後の最新の [監視] の表示）を読み、
 #   steady / stop は、その結果フォルダに steady_<RUN_ID>.flag / stop_<RUN_ID>.flag を作る（C01 が 1 秒以内に受け付ける）
@@ -422,7 +665,8 @@ function Get-GateStateText($st) {
     if ($s -ceq 'END') { return '終了処理中（' + (Get-GateField $st 'REASON') + '）' }
     return $s
 }
-function Show-GateStatus($st, [long]$nowSec) {
+function Show-GateStatus($st, [long]$nowSec, $ui = $null) {
+    # $ui = 定常稼働の指示用コンソール（自動起動）の表示の状態（それ以外は $null）。自動起動のコンソールでは、◎ の行を緑で表示する
     $age = $nowSec - [long]$st['_UPD']
     Write-Host '==================== 実行中の試験の状況（perf_manual） ===================='
     Write-Host ('RUN_ID            : ' + (Get-GateField $st 'RUN_ID') + '（結果フォルダ: ' + [System.IO.Path]::GetDirectoryName([string]$st['_PATH']) + '）')
@@ -435,7 +679,10 @@ function Show-GateStatus($st, [long]$nowSec) {
     $rp2 = $ready.Split('/')
     $readyText = '条件を続けて満たした回数 ' + $ready.Replace('/', ' / ')
     if ($rp2.Length -eq 2 -and $rp2[0] -ne '' -and $rp2[0] -eq $rp2[1]) { $readyText += '  ◎ 定常稼働へ移行できます（' + (Get-GateField $st 'READY_SINCE') + ' から）' }
-    if ((Get-GateField $st 'STATE') -ceq 'STARTUP') { Write-Host ('立ち上がりの判定  : ' + $readyText) }
+    if ((Get-GateField $st 'STATE') -ceq 'STARTUP') {
+        if ($null -ne $ui -and $ui.Console -and (Test-GateReady $st)) { Write-Host ('立ち上がりの判定  : ' + $readyText) -ForegroundColor Black -BackgroundColor Green }
+        else { Write-Host ('立ち上がりの判定  : ' + $readyText) }
+    }
     if ((Get-GateField $st 'STEADY_AT') -ne '') {
         Write-Host ('定常稼働          : 指示を受け付けた時刻 ' + (Get-GateField $st 'REQUESTED_AT') + ' ／ 評価区間の開始 ' + (Get-GateField $st 'STEADY_AT') + ' ／ 終了予定 ' + (Get-GateField $st 'END_AT'))
     }
@@ -444,33 +691,30 @@ function Show-GateStatus($st, [long]$nowSec) {
     Write-Host ([string]$st['_BODY'])
     Write-Host '=========================================================================='
 }
-function Show-SteadyNotices($st) {
+function Show-SteadyNotices($st, $ui = $null) {
+    # $ui = 定常稼働の指示用コンソール（自動起動）の表示の状態（それ以外は $null）。自動起動のコンソールでは [注意] を黄色で表示する
+    $noteColor = ($null -ne $ui -and $ui.Console)
     $rampEnd = [datetime]::MinValue
     $reStr = Get-GateField $st 'RAMP_END'
     if ($reStr -ne '' -and [datetime]::TryParseExact($reStr, 'yyyy/MM/dd HH:mm:ss', $Inv, [System.Globalization.DateTimeStyles]::None, [ref]$rampEnd) -and $rampEnd -gt (Get-Date)) {
-        Write-Host ('[注意] まだ Ramp-Up 中です（全スレッドの起動予定 ' + $reStr + '）。指示すると、Ramp-Up の終わりから評価区間（定常稼働）を開始します。')
+        $msg = '[注意] まだ Ramp-Up 中です（全スレッドの起動予定 ' + $reStr + '）。指示すると、Ramp-Up の終わりから評価区間（定常稼働）を開始します。'
+        if ($noteColor) { Write-Host $msg -ForegroundColor Yellow } else { Write-Host $msg }
     }
     $readyRaw = Get-GateField $st 'READY'
-    $ready = $readyRaw.Split('/')
-    if (-not ($ready.Length -eq 2 -and $ready[0] -ne '' -and $ready[0] -eq $ready[1])) {
-        Write-Host ('[注意] 立ち上がりの条件をまだ満たしていません（続けて満たした回数 ' + $readyRaw.Replace('/', ' / ') + '）。このまま移行すると、評価区間の送信量が目標に届かない可能性があります。')
+    if (-not (Test-GateReady $st)) {
+        $msg = '[注意] 立ち上がりの条件をまだ満たしていません（続けて満たした回数 ' + $readyRaw.Replace('/', ' / ') + '）。このまま移行すると、評価区間の送信量が目標に届かない可能性があります。'
+        if ($noteColor) { Write-Host $msg -ForegroundColor Yellow } else { Write-Host $msg }
     }
 }
 function Invoke-Gate([string]$cmd, [string]$runIdArg, [bool]$yes, [bool]$autoConsole) {
     # 戻り値 = 終了コード（0 = 正常 / 1 = 実行中の試験が無い・受け付けを確認できない / 2 = 確認で中止）
+    $ui = $null
     if ($autoConsole) {
         # 自動起動コンソールからは PERF_YES=1 等を引き継いで自動移行させない（必ず人の y 入力を待つ）
         $yes = $false
-        $shownRun = if ($runIdArg -ne '') { ' ' + $runIdArg } else { '' }
-        $runCmd = 'run\run_' + $Stem + '.bat ' + $cmd + $shownRun
-        Write-Host '=========================================================================='
-        Write-Host '[定常稼働の指示用コンソール（自動起動）]'
-        if ($runIdArg -ne '') { Write-Host ('  RUN_ID       : ' + $runIdArg) }
-        Write-Host ('  実行コマンド : ' + $runCmd)
-        Write-Host ('  状況の確認   : run\run_' + $Stem + '.bat status' + $shownRun)
-        Write-Host ('  試験の中止   : run\run_' + $Stem + '.bat stop' + $shownRun)
-        Write-Host '=========================================================================='
-        Write-Host ('> ' + $runCmd)
+        # 背景色を変え、STEADY_CONSOLE_REFRESH_SEC 秒ごとに状況を書き換える（上記「定常稼働の指示用コンソール」）
+        $ui = New-SteadyConsoleUi $cmd $runIdArg
+        Show-SteadyConsoleHeader $ui
     }
     $resultsDir = [System.IO.Path]::Combine($baseDir, 'results')
     $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -509,7 +753,7 @@ function Invoke-Gate([string]$cmd, [string]$runIdArg, [bool]$yes, [bool]$autoCon
         return 1
     }
     $st = $live[0]
-    Show-GateStatus $st $nowSec
+    Show-GateStatus $st $nowSec $ui
     if ($cmd -eq 'status') { return 0 }
     $state = Get-GateField $st 'STATE'
     if ($state -ceq 'END') {
@@ -527,7 +771,8 @@ function Invoke-Gate([string]$cmd, [string]$runIdArg, [bool]$yes, [bool]$autoCon
     $dir = [System.IO.Path]::GetDirectoryName([string]$st['_PATH'])
     $runId1 = Get-GateField $st 'RUN_ID'
     if ($cmd -eq 'steady') {
-        Show-SteadyNotices $st
+        Show-SteadyNotices $st $ui
+        if ($null -ne $ui) { Show-SteadyReadyBanner $ui $st; Set-SteadyConsoleTitle $ui $st }
         $question = '定常稼働（評価区間）を開始しますか？ 開始する場合は y（最新表示は r）を入力して Enter [y/r/N]: '
         $flag = [System.IO.Path]::Combine($dir, ('steady_' + $runId1 + '.flag'))
     } else {
@@ -537,20 +782,37 @@ function Invoke-Gate([string]$cmd, [string]$runIdArg, [bool]$yes, [bool]$autoCon
     if (-not $yes) {
         while ($true) {
             $ans = ''
-            Write-Host -NoNewline $question
-            try { $ans = [string](Read-Host) } catch { $ans = '' }
-            if ($null -eq $ans) { $ans = '' }
+            $autoRefresh = $false
+            if ($null -ne $ui -and $cmd -eq 'steady') {
+                # 定常稼働の指示用コンソール: STEADY_CONSOLE_REFRESH_SEC 秒たっても入力が無い場合は、r と同じく状況を読み直して画面を書き換える
+                $ans = Read-SteadyAnswer $ui $question
+                if ($null -eq $ans) { $ans = 'r'; $autoRefresh = $true }
+            } else {
+                Write-Host -NoNewline $question
+                try { $ans = [string](Read-Host) } catch { $ans = '' }
+                if ($null -eq $ans) { $ans = '' }
+            }
             $ans = $ans.Trim().ToLowerInvariant()
             if ($cmd -eq 'steady' -and ($ans -eq 'r' -or $ans -eq 'reload')) {
                 $nowReload = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
                 $stReload = Read-GateStatus ([string]$st['_PATH'])
+                if ($null -eq $stReload -and $autoRefresh) {
+                    # 自動更新で読み取れなかった場合（JMeter が書き換えている途中など）は、画面をそのままにして次の自動更新で読み直す
+                    Write-Host '[注意] 実行状況のファイルを読み取れませんでした（次の自動更新で読み直します）。'
+                    continue
+                }
                 if ($null -eq $stReload -or ($nowReload - [long]$stReload['_UPD']) -gt 30) {
                     Write-Host ('[ERROR] 実行中の試験（RUN_ID=' + $runId1 + '）が停止または終了しました（30 秒以内に更新されていません）。')
                     Write-Host ('[警告] 定常稼働の指示を待っている途中で試験が終了または停止したため、ログを確認のうえ最初から試験をやり直してください（run\run_' + $Stem + '.bat p0～p3）。')
                     return 1
                 }
                 $st = $stReload
-                Show-GateStatus $st $nowReload
+                if ($null -ne $ui) {
+                    # 画面を消して、最新の状況で書き換える（表示をファイル・パイプに出している場合は消さずに続けて書く）
+                    if ($ui.Console) { try { Clear-Host } catch { } }
+                    Show-SteadyConsoleHeader $ui
+                }
+                Show-GateStatus $st $nowReload $ui
                 $state = Get-GateField $st 'STATE'
                 if ($state -ceq 'END') {
                     Write-Host '試験は既に終了処理中です（指示は不要です）。'
@@ -562,7 +824,8 @@ function Invoke-Gate([string]$cmd, [string]$runIdArg, [bool]$yes, [bool]$autoCon
                     Write-Host ('[警告] 定常稼働の指示を出していないのに定常処理が起動している場合は、run\run_' + $Stem + '.bat stop で試験を中止し、ログを確認のうえ最初から試験をやり直してください（run\run_' + $Stem + '.bat p0～p3）。')
                     return 1
                 }
-                Show-SteadyNotices $st
+                Show-SteadyNotices $st $ui
+                if ($null -ne $ui) { Show-SteadyReadyBanner $ui $st; Set-SteadyConsoleTitle $ui $st }
                 continue
             }
             if ($ans -eq 'y' -or $ans -eq 'yes') { break }
@@ -607,7 +870,13 @@ function Invoke-Gate([string]$cmd, [string]$runIdArg, [bool]$yes, [bool]$autoCon
         $st2 = Read-GateStatus ([string]$st['_PATH'])
         if ($null -ne $st2 -and ((Get-GateField $st2 'STATE') -ceq $want -or ($want -eq 'STEADY' -and (Get-GateField $st2 'STATE') -ceq 'END'))) {
             if ((Get-GateField $st2 'STATE') -ceq 'STEADY') {
-                Write-Host ('定常稼働の指示が受け付けられました: 評価区間の開始 ' + (Get-GateField $st2 'STEADY_AT') + ' ／ 試験の終了予定 ' + (Get-GateField $st2 'END_AT') + '（JMeter のウインドウに ★ を表示します）')
+                $ackMsg = '定常稼働の指示が受け付けられました: 評価区間の開始 ' + (Get-GateField $st2 'STEADY_AT') + ' ／ 試験の終了予定 ' + (Get-GateField $st2 'END_AT') + '（JMeter のウインドウに ★ を表示します）'
+                if ($null -ne $ui -and $ui.Console) {
+                    Write-Host $ackMsg -ForegroundColor Green
+                    try { $Host.UI.RawUI.WindowTitle = '★ 定常稼働の指示を受け付けました - steady ' + $Stem + ' ' + $runId1 } catch { }
+                } else {
+                    Write-Host $ackMsg
+                }
             } else {
                 Write-Host ('試験は終了処理に入りました: ' + (Get-GateField $st2 'REASON'))
                 if ($cmd -eq 'steady') {
@@ -682,7 +951,14 @@ if ($gateCmd -ne '') {
     }
     $gateRun = ''
     if ($jargs.Count -eq 1) { $gateRun = $jargs[0] }
-    exit (Invoke-Gate $gateCmd $gateRun $assumeYes $autoConsole)
+    $gateRc = 1
+    try {
+        $gateRc = Invoke-Gate $gateCmd $gateRun $assumeYes $autoConsole
+    } finally {
+        # 定常稼働の指示用コンソールで無効にした簡易編集モードを元に戻す
+        Restore-ConsoleQuickEdit
+    }
+    exit $gateRc
 }
 $pf = $Stem + [string]$patFiles[$rp]
 $jmxPath = [System.IO.Path]::Combine($baseDir, $JmxName)
@@ -798,50 +1074,6 @@ function Get-AutoHeapSpec {
     $spec = '-Xms' + $xms + 'm -Xmx' + $xmx + 'm -XX:MaxMetaspaceSize=' + $meta + 'm'
     $note = '。空きメモリ ' + $avlMB + 'MB / 総メモリ ' + $totMB + 'MB に合わせて自動調整'
     return @($spec, $note)
-}
-function Disable-ConsoleQuickEdit {
-    if ([System.IO.Path]::DirectorySeparatorChar -ne [char]'\') { return }
-    try {
-        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return }
-    } catch { return }
-    try {
-        if (-not ('PerfWinConsole' -as [type])) {
-            Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class PerfWinConsole {
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr GetStdHandle(int nStdHandle);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
-}
-"@ -ErrorAction Stop
-        }
-        $hIn = [PerfWinConsole]::GetStdHandle(-10)
-        if ($hIn -eq [IntPtr]::Zero -or $hIn.ToInt64() -eq -1) { return }
-        [uint32]$mode = 0
-        if ([PerfWinConsole]::GetConsoleMode($hIn, [ref]$mode)) {
-            if (($mode -band [uint32]0x0040) -ne 0) {
-                $newMode = ($mode -band (-bnot [uint32]0x0040)) -bor [uint32]0x0080
-                if ([PerfWinConsole]::SetConsoleMode($hIn, $newMode)) {
-                    $script:OrigConsoleMode = $mode
-                }
-            }
-        }
-    } catch { }
-}
-function Restore-ConsoleQuickEdit {
-    if ($null -ne $script:OrigConsoleMode) {
-        try {
-            $hIn = [PerfWinConsole]::GetStdHandle(-10)
-            if ($hIn -ne [IntPtr]::Zero -and $hIn.ToInt64() -ne -1) {
-                [void][PerfWinConsole]::SetConsoleMode($hIn, [uint32]$script:OrigConsoleMode)
-            }
-        } catch { }
-        $script:OrigConsoleMode = $null
-    }
 }
 function Set-ConsolePhaseTitle([string]$titleText) {
     if ([System.IO.Path]::DirectorySeparatorChar -ne [char]'\') { return }
@@ -1570,7 +1802,14 @@ if ($manualOk) {
     if ($noSteadyConsole) {
         Say 'steady 用コンソール: 自動起動しません（--no-steady-console / PERF_NO_STEADY_CONSOLE=1）'
     } else {
-        Say 'steady 用コンソール: 定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します（無効化: --no-steady-console）'
+        # 別コンソールは背景色を変え、STEADY_CONSOLE_REFRESH_SEC 秒ごとに状況を書き換える（props\ の env のファイルの値。別コンソールも同じファイルを読む）
+        $scSet = Get-SteadyRefreshSetting $envCfg
+        if ([string]$scSet[1] -ne '') { Say ('[警告] ' + [string]$scSet[1]) }
+        $scRef = 'STEADY_CONSOLE_REFRESH_SEC 未指定のため既定値'
+        if ($envCfg.ContainsKey('STEADY_CONSOLE_REFRESH_SEC') -and ([string]$envCfg['STEADY_CONSOLE_REFRESH_SEC']).Trim() -ne '') { $scRef = 'STEADY_CONSOLE_REFRESH_SEC=' + ([string]$envCfg['STEADY_CONSOLE_REFRESH_SEC']).Trim() + ' [env]' }
+        if ([int]$scSet[0] -gt 0) { $scText = '状況を ' + $scSet[0] + ' 秒ごとに自動で書き換え（' + $scRef + '）' }
+        else { $scText = '状況は r の入力で書き換え（自動では書き換えない: ' + $scRef + '）' }
+        Say ('steady 用コンソール: 定常稼働の指示待ちになった時点で、実行コマンド付きの別コンソールを自動で起動します（無効化: --no-steady-console）。別コンソールは背景色を変えて表示し、' + $scText + '、立ち上がりの判定が ◎ になると強調して表示します')
     }
 } else {
     Say '[エラー] この JMX は perf_manual 構成ではありません（定常稼働の指示を待つ処理・プロパティ STARTUP_WAIT_SEC がありません）。設定 jmx_structure を perf_manual にして generate で生成し直すか、perf 構成の実行スクリプトで実行してください'
@@ -1600,6 +1839,65 @@ if (-not $wuSet) {
         Say '  リクエスト      : なし（WARMUP_REQUEST_FILE は未設定。HTTP チェックはしません）'
     }
     foreach ($wuErr in $wuErrs) { Say ('[エラー] ' + $wuErr) }
+}
+# 終了後の Excel レポート（props\ の AUTO_REPORT・AUTO_REPORT_TOOL。-J でも指定できる）: 試験の終了後に jmeter_report.bat で作成するか・使う jmeter_report.bat
+#   $arState: run = 作成する（jmeter_report.bat が見つかった）/ off = AUTO_REPORT=false / error = 設定の誤り（[警告]）/ notfound = 見つからない / nowin = Windows 以外
+function Get-RunPropValue([string]$k) {
+    # $P の値（props\・-q のファイルの値は \\ などの書き方を戻す。-J の値はそのまま）。未指定・空は ''
+    if (-not $P.ContainsKey($k)) { return '' }
+    $v = [string]$P[$k]
+    if ([string]$PSrc[$k] -cne '-J') { $v = ConvertFrom-JavaPropText $v }
+    return (Trim-OuterQuotes $v)
+}
+$arState = 'notfound'
+$arTool = ''
+$arWarn = ''
+$arVal = (Get-RunPropValue 'AUTO_REPORT').ToLowerInvariant()
+if ([System.IO.Path]::DirectorySeparatorChar -ne [char]'\') {
+    $arState = 'nowin'
+} elseif (@('false', '0', 'no', 'off') -contains $arVal) {
+    $arState = 'off'
+} elseif ($arVal -ne '' -and @('true', '1', 'yes', 'on') -notcontains $arVal) {
+    $arState = 'error'
+    $arWarn = (Get-PropRef 'AUTO_REPORT') + ' は true / false で指定してください（終了後の Excel レポートは作成しません）'
+} else {
+    $arToolCfg = Get-RunPropValue 'AUTO_REPORT_TOOL'
+    if ($arToolCfg -ne '') {
+        # JMX のフォルダからの相対パス、または絶対パス（ウォームアップのファイルと同じ規則）。フォルダを指定した場合は、その中の jmeter_report.bat
+        $arCand = Resolve-WarmupPath $arToolCfg
+        if ([System.IO.Directory]::Exists($arCand)) { $arCand = [System.IO.Path]::Combine($arCand, 'jmeter_report.bat') }
+        if ([System.IO.File]::Exists($arCand)) {
+            $arState = 'run'
+            $arTool = [System.IO.Path]::GetFullPath($arCand)
+        } else {
+            $arState = 'error'
+            $arWarn = 'AUTO_REPORT_TOOL の jmeter_report.bat がありません: ' + $arCand + '（' + (Get-PropRef 'AUTO_REPORT_TOOL') + '。終了後の Excel レポートは作成しません）'
+        }
+    } else {
+        # 未指定: JMX のフォルダから上のフォルダへ順に、jmeter_report.bat と jmeter_report.ps1 があるフォルダを探す
+        $arDir = $baseDir
+        for ($arLv = 0; $arLv -lt 32 -and -not [string]::IsNullOrEmpty($arDir); $arLv++) {
+            $arCand = [System.IO.Path]::Combine($arDir, 'jmeter_report.bat')
+            if ([System.IO.File]::Exists($arCand) -and [System.IO.File]::Exists([System.IO.Path]::Combine($arDir, 'jmeter_report.ps1'))) {
+                $arState = 'run'
+                $arTool = $arCand
+                break
+            }
+            $arDir = [System.IO.Path]::GetDirectoryName($arDir)
+        }
+    }
+}
+if ($arWarn -ne '') { Say ('[警告] ' + $arWarn) }
+if ($arState -eq 'run') {
+    Say ('終了後のレポート  : 作成します（試験の終了後に jmeter_report.bat で Excel レポートを結果フォルダに作成し、そのフォルダを開きます: ' + $arTool + '。作成しない場合は AUTO_REPORT=false）')
+} elseif ($arState -eq 'off') {
+    Say ('終了後のレポート  : 作成しません（' + (Get-PropRef 'AUTO_REPORT') + '。作成する場合は AUTO_REPORT=true）')
+} elseif ($arState -eq 'error') {
+    Say '終了後のレポート  : 作成しません（上の [警告] を確認してください）'
+} elseif ($arState -eq 'nowin') {
+    Say '終了後のレポート  : 作成しません（jmeter_report.bat は Windows でだけ実行できます）'
+} else {
+    Say ('終了後のレポート  : 作成しません（jmeter_report.bat が見つかりません。JMX のフォルダとその上のフォルダを探しました。作成する場合は props\' + $Stem + '_env.properties の AUTO_REPORT_TOOL に jmeter_report.bat の場所を書いてください）')
 }
 # 送信対象の絞り込み（SEND_ONLY を指定した場合）: JMX に絞り込みの処理（プロパティ SEND_ONLY）があるかを確かめる
 #   （jmeter_api_tool の前の版で生成した JMX には無く、指定しても、すべての API を送信してしまうため）
@@ -2256,14 +2554,119 @@ if (-not [System.IO.File]::Exists($jtl)) {
     if ($zipOk) {
         $mb = (New-Object System.IO.FileInfo($zipPath)).Length / 1048576
         Write-Host ('結果のアーカイブ  : ' + $zipPath + '（' + (Format-Num '{0:F1}' $mb) + ' MB。中身は ' + $runId + '\ フォルダ）')
-        Write-Host ('  Excel レポート            : jmeter_report.bat -i "' + $out + '"')
+        if ($arState -eq 'off' -or $arState -eq 'nowin') { Write-Host ('  Excel レポート            : jmeter_report.bat -i "' + $out + '"') }
+    }
+}
+
+# ---- (6) Excel レポート（AUTO_REPORT=true の場合。jmeter_report.bat -i <結果フォルダ> で結果フォルダに作成）と、レポートを出力したフォルダの表示
+#   jmeter_report.bat は別のプロセスで動かし、表示はこのウインドウにそのまま出す（終了コード 0 = 作成した）。
+#   フォルダは、対話型のコンソールで実行している場合だけエクスプローラーで開く（レポートのファイルを選んだ状態）。
+#   環境変数 PERF_REPORT_OPEN_CMD を指定した場合は、エクスプローラーの代わりにそのコマンドを実行する（PERF_REPORT_DIR・PERF_REPORT_FILE を渡す）
+function Invoke-ReportTool([string]$tool, [string[]]$toolArgs) {
+    $rtParts = New-Object System.Collections.Generic.List[string]
+    $rtParts.Add((Quote-WinArg $tool))
+    foreach ($x in $toolArgs) { $rtParts.Add((Quote-WinArg $x)) }
+    $rtPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $rtPsi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+    $rtPsi.Arguments = '/d /s /c "' + ($rtParts -join ' ') + '"'
+    $rtPsi.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    $rtPsi.UseShellExecute = $false
+    $rtPsi.RedirectStandardInput = $true
+    try { [Console]::Out.Flush() } catch { }
+    $rtProc = [System.Diagnostics.Process]::Start($rtPsi)
+    # 入力を待つことがないよう標準入力を閉じる（-i を指定した jmeter_report.ps1 は入力を使わない）
+    try { $rtProc.StandardInput.Close() } catch { }
+    try {
+        $rtProc.WaitForExit()
+        return [int]$rtProc.ExitCode
+    } finally {
+        $rtProc.Dispose()
+    }
+}
+function Open-ReportFolder([string]$dir, [string]$file) {
+    $hook = [string]$env:PERF_REPORT_OPEN_CMD
+    if ($hook -ne '') {
+        $prevDir = $env:PERF_REPORT_DIR
+        $prevFile = $env:PERF_REPORT_FILE
+        try {
+            $env:PERF_REPORT_DIR = $dir
+            $env:PERF_REPORT_FILE = $file
+            $hpsi = New-Object System.Diagnostics.ProcessStartInfo
+            $hpsi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+            $hpsi.Arguments = '/d /s /c "' + $hook + '"'
+            $hpsi.WorkingDirectory = $baseDir
+            $hpsi.UseShellExecute = $false
+            $hp = [System.Diagnostics.Process]::Start($hpsi)
+            try { [void]$hp.WaitForExit(10000) } finally { $hp.Dispose() }
+            Write-Host ('レポートのフォルダ: ' + $dir + '（フォルダを開きました）')
+        } catch {
+            Write-Host ('[警告] レポートのフォルダを開けませんでした（' + $_.Exception.Message + '）: ' + $dir)
+        } finally {
+            $env:PERF_REPORT_DIR = $prevDir
+            $env:PERF_REPORT_FILE = $prevFile
+        }
+        return
+    }
+    $canOpen = $false
+    try { $canOpen = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected } catch { $canOpen = $false }
+    if (-not $canOpen) {
+        Write-Host ('レポートのフォルダ: ' + $dir + '（対話型のコンソールではないため、フォルダは開いていません）')
+        return
+    }
+    try {
+        $epsi = New-Object System.Diagnostics.ProcessStartInfo
+        $epsi.FileName = 'explorer.exe'
+        if ($env:SystemRoot -and [System.IO.File]::Exists([System.IO.Path]::Combine($env:SystemRoot, 'explorer.exe'))) { $epsi.FileName = [System.IO.Path]::Combine($env:SystemRoot, 'explorer.exe') }
+        $epsi.Arguments = '/select,"' + $file + '"'
+        $epsi.UseShellExecute = $true
+        $ep = [System.Diagnostics.Process]::Start($epsi)
+        if ($null -ne $ep) { $ep.Dispose() }
+        Write-Host ('レポートのフォルダ: ' + $dir + '（エクスプローラーで開きました）')
+    } catch {
+        Write-Host ('[警告] レポートのフォルダを開けませんでした（' + $_.Exception.Message + '）: ' + $dir)
+    }
+}
+$arFailed = $false
+if ($arState -eq 'run') {
+    if (-not [System.IO.File]::Exists($jtl)) {
+        Write-Host '（テストを実行していないため、Excel レポートは作成していません）'
+    } else {
+        $arFile = [System.IO.Path]::Combine($out, ('JMeter_Report_' + $runId + '.xlsx'))
+        Set-ConsolePhaseTitle ('[レポート作成中] ' + $runId)
+        Write-Host ''
+        Write-Host ('Excel レポートを作成しています（AUTO_REPORT）: ' + $arTool + ' -i "' + $out + '"')
+        $arRc = -1
+        $ErrorActionPreference = 'Continue'
+        try {
+            $arRc = Invoke-ReportTool $arTool @('-i', $out, '-o', $arFile)
+        } catch {
+            Write-Host ('[ERROR] jmeter_report.bat を起動できません: ' + $_.Exception.Message)
+        }
+        $ErrorActionPreference = 'Stop'
+        if ($arRc -eq 0 -and [System.IO.File]::Exists($arFile)) {
+            Write-Host ('Excel レポート    : ' + $arFile)
+            Open-ReportFolder $out $arFile
+        } else {
+            $arFailed = $true
+            Write-Host ('[警告] Excel レポートを作成できませんでした（jmeter_report.bat の終了コード ' + $arRc + '）。上の表示を確認し、後から jmeter_report.bat -i "' + $out + '" を実行してください')
+        }
+    }
+} elseif ([System.IO.File]::Exists($jtl)) {
+    if ($arState -eq 'notfound') {
+        Write-Host ('（jmeter_report.bat が見つからないため、Excel レポートは作成していません。作成する場合は jmeter_report.bat -i "' + $out + '" を実行してください）')
+    } elseif ($arState -eq 'error') {
+        Write-Host ('（AUTO_REPORT の設定に誤りがあるため、Excel レポートは作成していません（実行計画の [警告] を参照）。作成する場合は jmeter_report.bat -i "' + $out + '" を実行してください）')
     }
 }
 Write-Host ''
 Write-Host '=========================================================================='
 if ($status -eq 0) {
     Set-ConsolePhaseTitle ('[完了] ' + $runId)
-    Write-Host '[完了] すべての処理が正常に終了しました（終了コード 0）。'
+    if ($arFailed) {
+        Write-Host '[完了] 性能試験は正常に終了しました（終了コード 0）。ただし、Excel レポートは作成できませんでした（上の [警告] を確認してください）。'
+    } else {
+        Write-Host '[完了] すべての処理が正常に終了しました（終了コード 0）。'
+    }
     Write-Host '       このコンソールは閉じて大丈夫です。'
 } else {
     Set-ConsolePhaseTitle ('[エラー終了] ' + $runId)

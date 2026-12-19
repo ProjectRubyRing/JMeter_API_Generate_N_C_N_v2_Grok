@@ -10,6 +10,43 @@ REST API の定義（URL・HTTP メソッド・クエリパラメータ・ヘッ
 
 詳しい使い方は **`docs/JMeter_Usage_Guide.xlsx`**（Meiryo UI・モノトーン）または **`docs/JMeter_Usage_Guide.md`** を参照してください。
 
+## 追加: 試験の終了後の Excel レポートの自動作成（`AUTO_REPORT`）と、steady 用コンソールの色分け・自動更新・◎ の強調表示
+
+### 1. 試験の終了後に Excel レポートを作成し、そのフォルダを開く（perf / perf_manual・Windows の `run\run_JMX名.bat`）
+
+- `run\run_JMX名.bat` で実行すると（ヘルパー `run\run_JMX名_helper*.bat` から実行した場合も同じ）、試験の終了後（結果フォルダの zip を作った後）に `jmeter_report.bat -i results\<RUN_ID>` を続けて実行して Excel レポート（`results\<RUN_ID>\JMeter_Report_<RUN_ID>.xlsx` と `_Items.xlsx`）を作成し、レポートを出力したフォルダをエクスプローラーで開きます（レポートのファイルを選んだ状態）。フォルダを開くのは、対話型のコンソールで実行した場合だけです。
+- 有効 / 無効は、設定ファイル `props/JMX名_env.properties` の **`AUTO_REPORT`**（既定 `true`。`false` = 作成しない）で切り替えます。その回だけ作らない場合は `-JAUTO_REPORT=false`（ヘルパーは `EXTRA_ARGS`）を付けます。
+- `jmeter_report.bat` は、JMX のフォルダから上のフォルダへ順に、`jmeter_report.bat` と `jmeter_report.ps1` があるフォルダを探します（`output\stb4\` のように jmeter_api_tool のフォルダの中に生成した場合は見つかります）。別の場所に置く場合は **`AUTO_REPORT_TOOL`**（JMX のフォルダからの相対パス・絶対パス・フォルダ）に書きます。
+- 作成するか・使う `jmeter_report.bat` は、実行計画の「終了後のレポート」の行に表示します。見つからない場合と、設定に誤りがある場合（`AUTO_REPORT` が true / false 以外・`AUTO_REPORT_TOOL` の場所に無い。実行計画に `[警告]`）は作成しません（試験は開始できます）。
+- レポートの作成に失敗しても、実行スクリプトの終了コードは試験の結果のままです（`[警告]` と完了の表示で知らせます）。JMeter がエラーで終わっても、JTL があればレポートを作成します。zip にはレポートは入りません（zip はこれまでどおり結果フォルダの写しで、レポートより先に作ります）。
+- レポートの作成には、JTL の大きさに応じて数十秒～数分かかります（jmeter_report.bat の表示がそのまま出ます）。待てない場合に Ctrl+C で止めても、結果フォルダと zip はできています（後から `jmeter_report.bat -i results\<RUN_ID>` で作成できます）。
+- Linux・Git Bash の `run/run_JMX名.sh` はレポートを作成しません（`jmeter_report.bat` は Windows 用のため）。
+
+```properties
+# props/STb4_FullPerfCapa_env.properties（generate が書く既定値）
+AUTO_REPORT=true
+#AUTO_REPORT_TOOL=C:/tools/jmeter_api_tool/jmeter_report.bat
+```
+
+### 2. steady 用コンソール（perf_manual で自動起動する、定常稼働の指示用コンソール）の色分け・自動更新・◎ の強調表示
+
+- 元のコンソール（JMeter を実行しているウインドウ）と見分けられるように、背景を濃い青・文字を白にして画面全体を塗り直します（`y` を入力するウインドウを間違えないように）。
+- **`STEADY_CONSOLE_REFRESH_SEC`** 秒ごと（既定 10 秒。`props/JMX名_env.properties` で変更。`0` = 自動で書き換えない）に、`r` を入力したときと同じく状況を読み直して画面を書き換えます。入力の途中（`y` を入力して Enter を押す前など）は書き換えを待ち、入力した文字は残ります。`r` + Enter は、これまでどおりすぐに書き換えます。
+- 立ち上がりの判定が ◎（`READY_COUNT` 回続けて条件を満たした。既定 3 回）になると、確認の質問のすぐ上に緑の帯で「◎◎◎ 定常稼働へ移行できます」を表示し、状況の「立ち上がりの判定」の行も緑にします。ウインドウのタイトルも「◎ 定常稼働へ移行できます（y で開始）」に変わるため、タスクバーからも分かります。まだ ◎ でない間は `[注意]` を黄色で表示します。
+- 待っている間は、画面のクリックで表示（自動更新）が止まらないように、このコンソールの簡易編集モードを無効にします（終わると元に戻します）。
+- 自動更新で試験の終了・定常稼働への移行（別のウインドウからの指示など）を読み取った場合は、`r` と同じく知らせて終わります。
+- 自動起動でない `run\run_JMX名.bat steady`（手で実行する場合）の表示と動きは変わりません。Linux の GUI 端末に起動する `./run/run_JMX名.sh steady` も変わりません（Git Bash の `.sh` が起動する別コンソールは `.bat` を使うため、色分け・自動更新されます）。
+
+```properties
+# props/STb4_FullPerfCapa_env.properties（perf_manual 構成。generate が書く既定値）
+STEADY_CONSOLE_REFRESH_SEC=10
+```
+
+### 既に生成済みの資材への反映
+
+- `generate` は、既にある `props/`・`run/` のファイルを上書きしません。この版の実行スクリプトにするには、これまでのとおり `run/` を削除してから `generate` し、`props/JMX名_env.properties` には上の設定の行を書き足してください（`props/` を作り直す場合は、接続先などの編集を控えてから削除します）。`AUTO_REPORT` の行が無い場合は `true` と同じ（作成する）、`STEADY_CONSOLE_REFRESH_SEC` の行が無い場合は 10 秒です。前の版で生成した `run/` のスクリプトは、どちらの機能も持ちません。
+- 変更したファイル: `jmeter_api_tool.ps1`・`jmeter_api_tool.sh`（SPEC の実行スクリプト `run_ps1`・`run_bat` と env のひな形、利用方法）、生成済みのサンプル `output/stb4`・`output/stb4_manual`（`props/*_env.properties`・`run/run_*.ps1`・`run/run_*.bat`）、`docs/JMeter_Usage_Guide`（.md・.xlsx・_base64.txt）、`tests/test_run_scripts.py`（テスト 4 件の追加と、確認待ちの間に試験が止まった場合のテストの待ち方の修正: 起動後 0.8 秒の固定の待ちを、確認の質問が出るまでの待ちに変更。起動に約 2 秒かかる環境では、変更前のコードでも失敗していました）。`jmeter_report.ps1`・`jmeter_report.bat`・`run/*.sh`・ヘルパーは変更していません。版数は 1.5.0 のままです。
+
 ## 修正: Excel レポート（jmeter_report.ps1）の途中で締めた区間の秒数と、比率・符号・小数の基準の表示
 
 - **区間の秒数（perf 構成）**: 区間時刻表（`perf_windows_<RUN_ID>.csv`）の `DURATION_SEC` は、C01 が切り捨てた整数秒です。perf_manual で評価区間の途中に中止の指示を出した場合など、区間の長さに端数があると、集計 CSV が無いときに JTL から再計算する送信量の判定（送信量判定シート）と、ステージ別シートの API 別のスループット・区間別の件/秒を、実際より短い秒数で割っていました（20.9 秒の評価区間に 43 件 → 20 秒で割って 2.15 件/秒・差 +7.5%・NG。実際は 2.06 件/秒・+2.9%・OK）。区間の秒数は `START_MS` / `END_MS`（ミリ秒）から求めます（Z01 の集計 CSV と同じ秒数。ミリ秒の列が無い場合・`DURATION_SEC` が切り捨てた値と合わない場合は、これまでどおり `DURATION_SEC`）。複数 ZIP のマージで区間の秒数を平均するときも、整数に丸めません。

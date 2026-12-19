@@ -16,6 +16,7 @@
 #   流れ   : (1) 実行計画（所要時間・負荷・送信する API・API 別のスレッド数とその決め方・接続先・ウォームアップ）を表示 → (2) y を入力すると開始
 #            → (2b) ウォームアップ（設定した場合だけ。RESULT: OK の場合だけ次へ）→ (3) JMeter を実行
 #            → (4) 実行結果（実際の所要時間・かけた負荷）を表示 → (5) 結果フォルダを zip にまとめてパスを表示
+#            → (6) Excel レポートを作成して、レポートを出力したフォルダを開く（AUTO_REPORT=true の場合。下記「終了後の Excel レポート」）
 #   実行中の表示: JMeter の summary の行（30 秒ごとの全体の集計）に続けて、JMX の C02（実行中の状況表示）が [監視] の行に、
 #            API 別の Active スレッド数（動作中のスレッド数）・起動待ち・終了したスレッド数・動作中の API の数・送信量（目標との比）を MONITOR_SEC 秒ごと（既定 30 秒）に表示し、
 #            試験の開始・全スレッドの起動（●）・定常状態への移行（★）・評価区間の開始（◆）・段階間 Ramp-Up の開始（▲）を起きたときに表示する。
@@ -41,9 +42,15 @@
 #     条件のどれかに当てはまる API だけを送信し、ログ・JTL・監視・集計（perf_summary）の対象にする（送信量を 0 にしなくても、送信する API を選べる）。
 #     例: "-JSEND_ONLY=API01"（API01 のみ）  "-JSEND_ONLY=API02"（API02 のみ）  "-JSEND_ONLY=B"（背景 API のみ）  "-JSEND_ONLY=IN:M"（IN の計測 API）
 #     SEND_ONLY 指定時は、実行計画・ログ・JTL・監視・集計 CSV のすべてを対象 API のみで出力する
+#   終了後の Excel レポート（props\STb4_FullPerfCapa_env.properties の AUTO_REPORT・AUTO_REPORT_TOOL。-JAUTO_REPORT=false のように -J でも指定できる）:
+#     AUTO_REPORT=true（既定。未指定も同じ）の場合、結果フォルダの zip を作った後に jmeter_report.bat -i results\<RUN_ID> を続けて実行して
+#     Excel レポート（results\<RUN_ID>\JMeter_Report_<RUN_ID>.xlsx と _Items.xlsx）を作成し、レポートを出力したフォルダをエクスプローラーで開く
+#     （フォルダを開くのは対話型のコンソールで実行した場合だけ）。false = 作成しない。レポートの作成に失敗しても、終了コードは試験の結果のまま。
+#     jmeter_report.bat は AUTO_REPORT_TOOL（JMX のフォルダからの相対パス、または絶対パス。フォルダでもよい）。未指定の場合は、JMX のフォルダから
+#     上のフォルダへ順に、jmeter_report.bat と jmeter_report.ps1 があるフォルダを探す。作成するかは、実行計画の「終了後のレポート」の行に表示する
 #   JMeter : 環境変数 JMETER_HOME（既定 C:\apache-jmeter-5.6.3）の bin\jmeter.bat を使う
-#   結果   : results\<RUN_ID>\（JTL・jmeter.log・HTMLレポート・perf_summary_<RUN_ID>.csv など。--debug の場合は debug_requests_<RUN_ID>.txt も）
-#            と results\<RUN_ID>.zip
+#   結果   : results\<RUN_ID>\（JTL・jmeter.log・HTMLレポート・perf_summary_<RUN_ID>.csv など。--debug の場合は debug_requests_<RUN_ID>.txt も。
+#            AUTO_REPORT=true の場合は Excel レポートも）と results\<RUN_ID>.zip（zip には Excel レポートは入らない）
 #   終了コード: 0 = 正常 / 1 = エラー（引数・環境・入力値の誤り、ウォームアップの失敗、JMeter が実行できなかった）/ 2 = 確認で中止
 #               / それ以外 = JMeter の終了コード
 #   ※ このファイルは UTF-8（BOM 付き）。編集する場合も BOM 付き UTF-8 のまま保存する（Windows PowerShell 5.1 の文字化け防止）
@@ -1188,6 +1195,65 @@ if (-not $wuSet) {
     }
     foreach ($wuErr in $wuErrs) { Say ('[エラー] ' + $wuErr) }
 }
+# 終了後の Excel レポート（props\ の AUTO_REPORT・AUTO_REPORT_TOOL。-J でも指定できる）: 試験の終了後に jmeter_report.bat で作成するか・使う jmeter_report.bat
+#   $arState: run = 作成する（jmeter_report.bat が見つかった）/ off = AUTO_REPORT=false / error = 設定の誤り（[警告]）/ notfound = 見つからない / nowin = Windows 以外
+function Get-RunPropValue([string]$k) {
+    # $P の値（props\・-q のファイルの値は \\ などの書き方を戻す。-J の値はそのまま）。未指定・空は ''
+    if (-not $P.ContainsKey($k)) { return '' }
+    $v = [string]$P[$k]
+    if ([string]$PSrc[$k] -cne '-J') { $v = ConvertFrom-JavaPropText $v }
+    return (Trim-OuterQuotes $v)
+}
+$arState = 'notfound'
+$arTool = ''
+$arWarn = ''
+$arVal = (Get-RunPropValue 'AUTO_REPORT').ToLowerInvariant()
+if ([System.IO.Path]::DirectorySeparatorChar -ne [char]'\') {
+    $arState = 'nowin'
+} elseif (@('false', '0', 'no', 'off') -contains $arVal) {
+    $arState = 'off'
+} elseif ($arVal -ne '' -and @('true', '1', 'yes', 'on') -notcontains $arVal) {
+    $arState = 'error'
+    $arWarn = (Get-PropRef 'AUTO_REPORT') + ' は true / false で指定してください（終了後の Excel レポートは作成しません）'
+} else {
+    $arToolCfg = Get-RunPropValue 'AUTO_REPORT_TOOL'
+    if ($arToolCfg -ne '') {
+        # JMX のフォルダからの相対パス、または絶対パス（ウォームアップのファイルと同じ規則）。フォルダを指定した場合は、その中の jmeter_report.bat
+        $arCand = Resolve-WarmupPath $arToolCfg
+        if ([System.IO.Directory]::Exists($arCand)) { $arCand = [System.IO.Path]::Combine($arCand, 'jmeter_report.bat') }
+        if ([System.IO.File]::Exists($arCand)) {
+            $arState = 'run'
+            $arTool = [System.IO.Path]::GetFullPath($arCand)
+        } else {
+            $arState = 'error'
+            $arWarn = 'AUTO_REPORT_TOOL の jmeter_report.bat がありません: ' + $arCand + '（' + (Get-PropRef 'AUTO_REPORT_TOOL') + '。終了後の Excel レポートは作成しません）'
+        }
+    } else {
+        # 未指定: JMX のフォルダから上のフォルダへ順に、jmeter_report.bat と jmeter_report.ps1 があるフォルダを探す
+        $arDir = $baseDir
+        for ($arLv = 0; $arLv -lt 32 -and -not [string]::IsNullOrEmpty($arDir); $arLv++) {
+            $arCand = [System.IO.Path]::Combine($arDir, 'jmeter_report.bat')
+            if ([System.IO.File]::Exists($arCand) -and [System.IO.File]::Exists([System.IO.Path]::Combine($arDir, 'jmeter_report.ps1'))) {
+                $arState = 'run'
+                $arTool = $arCand
+                break
+            }
+            $arDir = [System.IO.Path]::GetDirectoryName($arDir)
+        }
+    }
+}
+if ($arWarn -ne '') { Say ('[警告] ' + $arWarn) }
+if ($arState -eq 'run') {
+    Say ('終了後のレポート  : 作成します（試験の終了後に jmeter_report.bat で Excel レポートを結果フォルダに作成し、そのフォルダを開きます: ' + $arTool + '。作成しない場合は AUTO_REPORT=false）')
+} elseif ($arState -eq 'off') {
+    Say ('終了後のレポート  : 作成しません（' + (Get-PropRef 'AUTO_REPORT') + '。作成する場合は AUTO_REPORT=true）')
+} elseif ($arState -eq 'error') {
+    Say '終了後のレポート  : 作成しません（上の [警告] を確認してください）'
+} elseif ($arState -eq 'nowin') {
+    Say '終了後のレポート  : 作成しません（jmeter_report.bat は Windows でだけ実行できます）'
+} else {
+    Say ('終了後のレポート  : 作成しません（jmeter_report.bat が見つかりません。JMX のフォルダとその上のフォルダを探しました。作成する場合は props\' + $Stem + '_env.properties の AUTO_REPORT_TOOL に jmeter_report.bat の場所を書いてください）')
+}
 # 送信対象の絞り込み（SEND_ONLY を指定した場合）: JMX に絞り込みの処理（プロパティ SEND_ONLY）があるかを確かめる
 #   （jmeter_api_tool の前の版で生成した JMX には無く、指定しても、すべての API を送信してしまうため）
 $sendOk = (-not $sendOn) -or $jmxText.Contains('SEND_ONLY')
@@ -1765,14 +1831,119 @@ if (-not [System.IO.File]::Exists($jtl)) {
     if ($zipOk) {
         $mb = (New-Object System.IO.FileInfo($zipPath)).Length / 1048576
         Write-Host ('結果のアーカイブ  : ' + $zipPath + '（' + (Format-Num '{0:F1}' $mb) + ' MB。中身は ' + $runId + '\ フォルダ）')
-        Write-Host ('  Excel レポート            : jmeter_report.bat -i "' + $out + '"')
+        if ($arState -eq 'off' -or $arState -eq 'nowin') { Write-Host ('  Excel レポート            : jmeter_report.bat -i "' + $out + '"') }
+    }
+}
+
+# ---- (6) Excel レポート（AUTO_REPORT=true の場合。jmeter_report.bat -i <結果フォルダ> で結果フォルダに作成）と、レポートを出力したフォルダの表示
+#   jmeter_report.bat は別のプロセスで動かし、表示はこのウインドウにそのまま出す（終了コード 0 = 作成した）。
+#   フォルダは、対話型のコンソールで実行している場合だけエクスプローラーで開く（レポートのファイルを選んだ状態）。
+#   環境変数 PERF_REPORT_OPEN_CMD を指定した場合は、エクスプローラーの代わりにそのコマンドを実行する（PERF_REPORT_DIR・PERF_REPORT_FILE を渡す）
+function Invoke-ReportTool([string]$tool, [string[]]$toolArgs) {
+    $rtParts = New-Object System.Collections.Generic.List[string]
+    $rtParts.Add((Quote-WinArg $tool))
+    foreach ($x in $toolArgs) { $rtParts.Add((Quote-WinArg $x)) }
+    $rtPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $rtPsi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+    $rtPsi.Arguments = '/d /s /c "' + ($rtParts -join ' ') + '"'
+    $rtPsi.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    $rtPsi.UseShellExecute = $false
+    $rtPsi.RedirectStandardInput = $true
+    try { [Console]::Out.Flush() } catch { }
+    $rtProc = [System.Diagnostics.Process]::Start($rtPsi)
+    # 入力を待つことがないよう標準入力を閉じる（-i を指定した jmeter_report.ps1 は入力を使わない）
+    try { $rtProc.StandardInput.Close() } catch { }
+    try {
+        $rtProc.WaitForExit()
+        return [int]$rtProc.ExitCode
+    } finally {
+        $rtProc.Dispose()
+    }
+}
+function Open-ReportFolder([string]$dir, [string]$file) {
+    $hook = [string]$env:PERF_REPORT_OPEN_CMD
+    if ($hook -ne '') {
+        $prevDir = $env:PERF_REPORT_DIR
+        $prevFile = $env:PERF_REPORT_FILE
+        try {
+            $env:PERF_REPORT_DIR = $dir
+            $env:PERF_REPORT_FILE = $file
+            $hpsi = New-Object System.Diagnostics.ProcessStartInfo
+            $hpsi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+            $hpsi.Arguments = '/d /s /c "' + $hook + '"'
+            $hpsi.WorkingDirectory = $baseDir
+            $hpsi.UseShellExecute = $false
+            $hp = [System.Diagnostics.Process]::Start($hpsi)
+            try { [void]$hp.WaitForExit(10000) } finally { $hp.Dispose() }
+            Write-Host ('レポートのフォルダ: ' + $dir + '（フォルダを開きました）')
+        } catch {
+            Write-Host ('[警告] レポートのフォルダを開けませんでした（' + $_.Exception.Message + '）: ' + $dir)
+        } finally {
+            $env:PERF_REPORT_DIR = $prevDir
+            $env:PERF_REPORT_FILE = $prevFile
+        }
+        return
+    }
+    $canOpen = $false
+    try { $canOpen = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected } catch { $canOpen = $false }
+    if (-not $canOpen) {
+        Write-Host ('レポートのフォルダ: ' + $dir + '（対話型のコンソールではないため、フォルダは開いていません）')
+        return
+    }
+    try {
+        $epsi = New-Object System.Diagnostics.ProcessStartInfo
+        $epsi.FileName = 'explorer.exe'
+        if ($env:SystemRoot -and [System.IO.File]::Exists([System.IO.Path]::Combine($env:SystemRoot, 'explorer.exe'))) { $epsi.FileName = [System.IO.Path]::Combine($env:SystemRoot, 'explorer.exe') }
+        $epsi.Arguments = '/select,"' + $file + '"'
+        $epsi.UseShellExecute = $true
+        $ep = [System.Diagnostics.Process]::Start($epsi)
+        if ($null -ne $ep) { $ep.Dispose() }
+        Write-Host ('レポートのフォルダ: ' + $dir + '（エクスプローラーで開きました）')
+    } catch {
+        Write-Host ('[警告] レポートのフォルダを開けませんでした（' + $_.Exception.Message + '）: ' + $dir)
+    }
+}
+$arFailed = $false
+if ($arState -eq 'run') {
+    if (-not [System.IO.File]::Exists($jtl)) {
+        Write-Host '（テストを実行していないため、Excel レポートは作成していません）'
+    } else {
+        $arFile = [System.IO.Path]::Combine($out, ('JMeter_Report_' + $runId + '.xlsx'))
+        Set-ConsolePhaseTitle ('[レポート作成中] ' + $runId)
+        Write-Host ''
+        Write-Host ('Excel レポートを作成しています（AUTO_REPORT）: ' + $arTool + ' -i "' + $out + '"')
+        $arRc = -1
+        $ErrorActionPreference = 'Continue'
+        try {
+            $arRc = Invoke-ReportTool $arTool @('-i', $out, '-o', $arFile)
+        } catch {
+            Write-Host ('[ERROR] jmeter_report.bat を起動できません: ' + $_.Exception.Message)
+        }
+        $ErrorActionPreference = 'Stop'
+        if ($arRc -eq 0 -and [System.IO.File]::Exists($arFile)) {
+            Write-Host ('Excel レポート    : ' + $arFile)
+            Open-ReportFolder $out $arFile
+        } else {
+            $arFailed = $true
+            Write-Host ('[警告] Excel レポートを作成できませんでした（jmeter_report.bat の終了コード ' + $arRc + '）。上の表示を確認し、後から jmeter_report.bat -i "' + $out + '" を実行してください')
+        }
+    }
+} elseif ([System.IO.File]::Exists($jtl)) {
+    if ($arState -eq 'notfound') {
+        Write-Host ('（jmeter_report.bat が見つからないため、Excel レポートは作成していません。作成する場合は jmeter_report.bat -i "' + $out + '" を実行してください）')
+    } elseif ($arState -eq 'error') {
+        Write-Host ('（AUTO_REPORT の設定に誤りがあるため、Excel レポートは作成していません（実行計画の [警告] を参照）。作成する場合は jmeter_report.bat -i "' + $out + '" を実行してください）')
     }
 }
 Write-Host ''
 Write-Host '=========================================================================='
 if ($status -eq 0) {
     Set-ConsolePhaseTitle ('[完了] ' + $runId)
-    Write-Host '[完了] すべての処理が正常に終了しました（終了コード 0）。'
+    if ($arFailed) {
+        Write-Host '[完了] 性能試験は正常に終了しました（終了コード 0）。ただし、Excel レポートは作成できませんでした（上の [警告] を確認してください）。'
+    } else {
+        Write-Host '[完了] すべての処理が正常に終了しました（終了コード 0）。'
+    }
     Write-Host '       このコンソールは閉じて大丈夫です。'
 } else {
     Set-ConsolePhaseTitle ('[エラー終了] ' + $runId)

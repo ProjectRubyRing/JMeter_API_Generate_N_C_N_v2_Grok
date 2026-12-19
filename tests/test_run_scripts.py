@@ -214,6 +214,95 @@ def make_jmeter(td):
     return home
 
 
+# 終了後の Excel レポート（AUTO_REPORT）の jmeter_report.bat の代役: 引数を FAKE_REPORT_RECORD のファイルに 1 行（タブ区切り）で記録し、
+# -o のファイル（レポートの代わり）を作る。FAKE_REPORT_RC: 終了コード（0 以外はレポートを作らない）。表示は ASCII だけ
+REPORT_STUB = r'''# -*- coding: utf-8 -*-
+import os, sys
+args = sys.argv[1:]
+rec = os.environ.get('FAKE_REPORT_RECORD', '')
+if rec:
+    with open(rec, 'a', encoding='utf-8') as f:
+        f.write('\t'.join(args) + '\n')
+rc = int(os.environ.get('FAKE_REPORT_RC', '0'))
+print('[INFO] fake jmeter_report (rc=%d)' % rc)
+if rc == 0 and '-o' in args:
+    with open(args[args.index('-o') + 1], 'wb') as f:
+        f.write(b'PK fake report')
+sys.exit(rc)
+'''
+
+
+def make_report_tool(folder):
+    """jmeter_report.bat の代役を folder に置く（実行スクリプトは jmeter_report.bat と jmeter_report.ps1 がそろったフォルダを探すため、.ps1 も置く）。"""
+    folder.mkdir(parents=True, exist_ok=True)
+    stub = folder / 'fake_report.py'
+    stub.write_text(REPORT_STUB, encoding='utf-8')
+    bat = folder / 'jmeter_report.bat'
+    bat.write_bytes(('@echo off\r\n"%s" -X utf8 "%s" %%*\r\nexit /b %%ERRORLEVEL%%\r\n' % (sys.executable, stub)).encode('ascii'))
+    (folder / 'jmeter_report.ps1').write_text('# fake\n', encoding='utf-8')
+    return bat
+
+
+def same_path(a, b):
+    """同じファイル・フォルダを指すか（短い名前・大文字小文字・区切りの違いを除く）。"""
+    return os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(os.path.realpath(str(b)))
+
+
+class OutputWatcher:
+    """起動したプロセスの表示を別のスレッドで読み続け、表示が条件を満たすまで待てるようにする（起動の速さに左右されないように）。"""
+
+    def __init__(self, proc):
+        self.proc = proc
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def _pump(self):
+        while True:
+            chunk = self.proc.stdout.read1(4096)
+            if not chunk:
+                return
+            with self._lock:
+                self._buf += chunk
+
+    def text(self):
+        with self._lock:
+            data = bytes(self._buf)
+        return _decode(data)
+
+    def wait_for(self, predicate, timeout=60):
+        """表示が predicate を満たすまで待つ（満たしたら True）。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate(self.text()):
+                return True
+            if self.proc.poll() is not None:
+                self._thread.join(10)
+                return predicate(self.text())
+            time.sleep(0.2)
+        return False
+
+    def finish(self, answer=None, timeout=60):
+        """answer を送って（None は送らずに）終わるのを待ち、(終了コード, 表示) を返す。"""
+        try:
+            if answer is not None:
+                self.proc.stdin.write(answer)
+                self.proc.stdin.flush()
+            self.proc.wait(timeout=timeout)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            self._thread.join(10)
+            for f in (self.proc.stdin, self.proc.stdout):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+        return self.proc.returncode, self.text()
+
+
 def generate_stb4(td, name='stb4'):
     """input/stb4 の記入例（計測 2・背景 8 API）から perf 構成の JMX・props/・run/ を生成する。"""
     out = td / name
@@ -312,15 +401,26 @@ def generate_warmup(td, port, structure='perf', target='', request=''):
 class RunScriptCase(unittest.TestCase):
     STEM = 'STb4_FullPerfCapa'
 
-    def run_script(self, out, home, *args, stdin=None, env=None, cwd=None, decode=_decode):
-        """実行スクリプトを実行し (終了コード, 表示) を返す（stdin = None は入力なし。確認には答えない）。"""
+    def script_env(self, home, env=None):
+        """実行スクリプトの環境変数（テストを実行する環境の PERF_・FAKE_ の値は引き継がない）。"""
         e = dict(os.environ, JMETER_HOME=str(home))
         for k in ('PERF_YES', 'PERF_NO_ZIP', 'PERF_DEBUG', 'PERF_NO_WARMUP', 'PERF_NO_STEADY_CONSOLE', 'PERF_STEADY_CONSOLE_CMD',
                   'PERF_FORCE_STEADY_CONSOLE', 'PERF_RECORD_ENV', 'PERF_TEST_MEM_MB', 'PERF_PROGRESS_SEC', 'HEAP', 'FAKE_NOJTL',
                   'FAKE_NOCSV', 'FAKE_NODEBUG', 'FAKE_RC', 'FAKE_LOG_ENC', 'FAKE_NOMON', 'FAKE_GATE', 'FAKE_SLOW_PROGRESS',
-                  'FAKE_OOM', 'PERF_ACK_SEC'):
+                  'FAKE_OOM', 'PERF_ACK_SEC', 'PERF_REPORT_OPEN_CMD', 'PERF_REPORT_DIR', 'PERF_REPORT_FILE', 'FAKE_REPORT_RECORD',
+                  'FAKE_REPORT_RC'):
             e.pop(k, None)
         e.update(env or {})
+        return e
+
+    def start_script(self, out, home, *args, env=None):
+        """実行スクリプトを起動して Popen を返す（標準入力はパイプ。答えは後から送る）。"""
+        return subprocess.Popen(self.command(out) + list(args), cwd=str(out), env=self.script_env(home, env), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def run_script(self, out, home, *args, stdin=None, env=None, cwd=None, decode=_decode):
+        """実行スクリプトを実行し (終了コード, 表示) を返す（stdin = None は入力なし。確認には答えない）。"""
+        e = self.script_env(home, env)
         result = subprocess.run(self.command(out) + list(args), cwd=str(cwd or out), env=e, timeout=300, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, input=(stdin.encode('ascii') if stdin is not None else None),
                                 stdin=(subprocess.DEVNULL if stdin is None else None))
@@ -1087,21 +1187,17 @@ class RunScriptCase(unittest.TestCase):
             e = dict(os.environ, JMETER_HOME=str(home))
             for k in ('PERF_YES', 'PERF_NO_STEADY_CONSOLE', 'PERF_STEADY_CONSOLE_CMD', 'PERF_FORCE_STEADY_CONSOLE'):
                 e.pop(k, None)
-            proc = subprocess.Popen(self.command(out) + ['steady', run_id], cwd=str(out), env=e,
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            try:
-                time.sleep(0.8)
-                gate_status(res, run_id, 'STARTUP', ready='3/3', age=120)
-                raw_out, _ = proc.communicate(b'y\n', timeout=60)
-                text = _decode(raw_out)
-                self.assertEqual(proc.returncode, 1, text)
-                self.assertIn('[警告] 定常稼働の指示を出す前に試験が終了または停止したため', text)
-                self.assertIn('最初から試験をやり直してください', text)
-                self.assertFalse(flag.exists())
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
+            w = OutputWatcher(subprocess.Popen(self.command(out) + ['steady', run_id], cwd=str(out), env=e,
+                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+            # 確認の質問が出てから（実行中の試験の状況を読み取った後に）試験を止める。起動にかかる時間は環境で違う（約 2 秒のこともある）ため、
+            # 決まった秒数は待たない（0.8 秒だけ待つと、状況を読み取る前に止まり「試験が見つかりません」の場合になる）
+            self.assertTrue(w.wait_for(lambda t: '[y/r/N]: ' in t), w.text())
+            gate_status(res, run_id, 'STARTUP', ready='3/3', age=120)
+            rc, text = w.finish(b'y\n')
+            self.assertEqual(rc, 1, text)
+            self.assertIn('[警告] 定常稼働の指示を出す前に試験が終了または停止したため', text)
+            self.assertIn('最初から試験をやり直してください', text)
+            self.assertFalse(flag.exists())
 
             # 6) steady の指示ファイルに RUN_ID= が 5 行目へ記録される
             gate_status(res, run_id, 'STARTUP', ready='3/3', age=0)
@@ -1942,6 +2038,278 @@ class WindowsRunScriptTests(RunScriptCase):
     def test_perf_manual_steady_console_auto_launch(self):
         self.check_manual_steady_console_auto_launch()
 
+    def _open_recorder(self, td):
+        """PERF_REPORT_OPEN_CMD（レポートのフォルダを開く代わりのコマンド）: 受け取った PERF_REPORT_DIR|PERF_REPORT_FILE を 1 行ずつ記録する。"""
+        opened = td / 'opened.txt'
+        recorder = td / 'record_open.py'
+        recorder.write_text('import os, sys\nwith open(sys.argv[1], "a", encoding="utf-8") as f:\n'
+                            '    f.write(os.environ.get("PERF_REPORT_DIR", "") + "|" + os.environ.get("PERF_REPORT_FILE", "") + "\\n")\n',
+                            encoding='utf-8')
+        return opened, '"%s" "%s" "%s"' % (sys.executable, recorder, opened)
+
+    def test_auto_report_after_the_test(self):
+        # 終了後の Excel レポート（props/*_env.properties の AUTO_REPORT。既定 true）: 結果フォルダの zip を作った後に
+        # jmeter_report.bat -i <結果フォルダ> -o <結果フォルダ>\JMeter_Report_<RUN_ID>.xlsx を実行し、レポートを出力したフォルダを開く。
+        # jmeter_report.bat は JMX のフォルダから上のフォルダへ探す。レポートの作成に失敗しても、終了コードは試験の結果のまま
+        with workdir() as td:
+            out, home = generate_stb4(td), make_jmeter(td)
+            base = (out / 'props' / ('%s_env.properties' % self.STEM)).read_text(encoding='utf-8')
+            self.assertIn('\nAUTO_REPORT=true\n#AUTO_REPORT_TOOL=C:/tools/jmeter_api_tool/jmeter_report.bat\n', base)
+            # 1) jmeter_report.bat が見つからない: 実行計画と終了後に知らせる（[警告] にはしない。試験の結果は変わらない）
+            rc, text = self.run_script(out, home, 'p0', '--plan')
+            self.assertEqual(rc, 0, text)
+            self.assertIn('終了後のレポート  : 作成しません（jmeter_report.bat が見つかりません。JMX のフォルダとその上のフォルダを探しました。', text)
+            self.assertNotIn('[警告]', text)
+            rc, text = self.run_script(out, home, 'p0', '-y')
+            self.assertEqual(rc, 0, text)
+            self.assertIn('（jmeter_report.bat が見つからないため、Excel レポートは作成していません。作成する場合は jmeter_report.bat -i "', text)
+            self.assertNotIn('  Excel レポート            : ', text)
+            self.assertNotIn('[警告]', text)
+            self.assertIn('[完了] すべての処理が正常に終了しました（終了コード 0）。', text)
+            # 2) JMX のフォルダの上のフォルダ（td）に jmeter_report.bat と jmeter_report.ps1 がある: zip の後に作り、フォルダを開く
+            tool = make_report_tool(td)
+            rec = td / 'report_args.txt'
+            opened, hook = self._open_recorder(td)
+            rc, text = self.run_script(out, home, 'p0', '--plan')
+            self.assertEqual(rc, 0, text)
+            line = [x.rstrip('\r') for x in text.split('\n') if x.startswith('終了後のレポート  : ')]
+            self.assertEqual(len(line), 1, text)
+            head = '終了後のレポート  : 作成します（試験の終了後に jmeter_report.bat で Excel レポートを結果フォルダに作成し、そのフォルダを開きます: '
+            self.assertTrue(line[0].startswith(head) and line[0].endswith('。作成しない場合は AUTO_REPORT=false）'), line)
+            self.assertTrue(same_path(line[0][len(head):-len('。作成しない場合は AUTO_REPORT=false）')], tool), line)
+            prev = set(self.results(out))
+            rc, text = self.run_script(out, home, 'p0', '-y', env={'FAKE_REPORT_RECORD': str(rec), 'PERF_REPORT_OPEN_CMD': hook}, decode=decode_lines)
+            self.assertEqual(rc, 0, text)
+            run_id = [n for n in set(self.results(out)) - prev if not n.endswith('.zip')][0]
+            folder = out / 'results' / run_id
+            report = folder / ('JMeter_Report_%s.xlsx' % run_id)
+            self.assertTrue(report.is_file(), text)
+            calls = [ln.split('\t') for ln in rec.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(len(calls), 1, calls)
+            self.assertEqual((calls[0][0], calls[0][2]), ('-i', '-o'), calls)
+            self.assertTrue(same_path(calls[0][1], folder) and same_path(calls[0][3], report), calls)
+            opens = [ln.split('|') for ln in opened.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(len(opens), 1, opens)
+            self.assertTrue(same_path(opens[0][0], folder) and same_path(opens[0][1], report), opens)
+            for marker in ('Excel レポートを作成しています（AUTO_REPORT）: ', '[INFO] fake jmeter_report (rc=0)', 'Excel レポート    : ',
+                           'レポートのフォルダ: ', '（フォルダを開きました）', '[完了] すべての処理が正常に終了しました（終了コード 0）。'):
+                self.assertIn(marker, text)
+            self.assertNotIn('  Excel レポート            : ', text)          # 手で作る場合の案内は出さない
+            # zip を作った後にレポートを作る（zip にはレポートは入らない）
+            self.assertLess(text.index('結果のアーカイブ  : '), text.index('Excel レポートを作成しています'))
+            with zipfile.ZipFile(str(out / 'results' / (run_id + '.zip'))) as z:
+                self.assertEqual([n for n in z.namelist() if 'JMeter_Report_' in n], [])
+            # 3) 対話型のコンソールでない（PERF_REPORT_OPEN_CMD も無い）場合は、フォルダを開かずに場所だけを表示する
+            rc, text = self.run_script(out, home, 'p0', '-y', '--no-zip', decode=decode_lines)
+            self.assertEqual(rc, 0, text)
+            self.assertIn('（対話型のコンソールではないため、フォルダは開いていません）', text)
+            # 4) jmeter_report.bat がエラーで終わった: [警告] と完了の表示で知らせ、終了コードは試験の結果（0）のまま。フォルダは開かない
+            opened.unlink()
+            rc, text = self.run_script(out, home, 'p0', '-y', '--no-zip', env={'FAKE_REPORT_RC': '1', 'PERF_REPORT_OPEN_CMD': hook},
+                                       decode=decode_lines)
+            self.assertEqual(rc, 0, text)
+            self.assertIn('[警告] Excel レポートを作成できませんでした（jmeter_report.bat の終了コード 1）。上の表示を確認し、後から jmeter_report.bat -i "', text)
+            self.assertIn('[完了] 性能試験は正常に終了しました（終了コード 0）。ただし、Excel レポートは作成できませんでした（上の [警告] を確認してください）。', text)
+            self.assertNotIn('すべての処理が正常に終了しました', text)
+            self.assertFalse(opened.exists())
+            # 5) JMeter がエラーで終わっても、JTL があればレポートを作る（終了コードは JMeter の終了コード）。JTL が無い場合は作らない
+            rec.unlink()
+            rc, text = self.run_script(out, home, 'p0', '-y', '--no-zip', env={'FAKE_RC': '3', 'FAKE_REPORT_RECORD': str(rec)}, decode=decode_lines)
+            self.assertEqual(rc, 3, text)
+            self.assertEqual(len(rec.read_text(encoding='utf-8').splitlines()), 1)
+            rc, text = self.run_script(out, home, 'p0', '-y', '--no-zip', env={'FAKE_NOJTL': '1', 'FAKE_REPORT_RECORD': str(rec)}, decode=decode_lines)
+            self.assertEqual(rc, 1, text)
+            self.assertIn('（テストを実行していないため、Excel レポートは作成していません）', text)
+            self.assertEqual(len(rec.read_text(encoding='utf-8').splitlines()), 1)
+
+    def test_auto_report_settings(self):
+        # AUTO_REPORT_TOOL = jmeter_report.bat の場所（JMX のフォルダからの相対パス・絶対パス・フォルダ。\\ の書き方も可）。無い場所は [警告]（試験は開始できる）。
+        # AUTO_REPORT=false（props の値・-J）は作らない（手で作る場合の案内を表示）／ true・false 以外は [警告] で作らない ／ 未指定は true と同じ
+        with workdir() as td:
+            out, home = generate_stb4(td), make_jmeter(td)
+            tool = make_report_tool(td / 'tools' / 'report')
+            rec = td / 'report_args.txt'
+            env_prop = out / 'props' / ('%s_env.properties' % self.STEM)
+            base = env_prop.read_text(encoding='utf-8')
+            sample = '\n#AUTO_REPORT_TOOL=C:/tools/jmeter_api_tool/jmeter_report.bat\n'
+            rc, text = self.run_script(out, home, 'p0', '--plan')
+            self.assertIn('終了後のレポート  : 作成しません（jmeter_report.bat が見つかりません。', text)      # td/tools/report は JMX のフォルダの上ではない
+            for value in (core.prop_esc(str(tool)), core.prop_esc(str(tool.parent)), '../tools/report/jmeter_report.bat',
+                          str(tool.parent).replace('\\', '/')):
+                with self.subTest(tool=value):
+                    env_prop.write_text(base.replace(sample, '\nAUTO_REPORT_TOOL=' + value + '\n'), encoding='utf-8')
+                    rc, text = self.run_script(out, home, 'p0', '--plan')
+                    self.assertEqual(rc, 0, text)
+                    self.assertIn('終了後のレポート  : 作成します（', text)
+                    self.assertNotIn('[警告]', text)
+            rc, text = self.run_script(out, home, 'p0', '-y', '--no-zip', env={'FAKE_REPORT_RECORD': str(rec)}, decode=decode_lines)
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(len(rec.read_text(encoding='utf-8').splitlines()), 1)
+            self.assertIn('Excel レポート    : ', text)
+            # 指定した場所に jmeter_report.bat が無い: [警告]（試験は開始し、レポートは作らない）
+            env_prop.write_text(base.replace(sample, '\nAUTO_REPORT_TOOL=../no_such/jmeter_report.bat\n'), encoding='utf-8')
+            rc, text = self.run_script(out, home, 'p0', '--plan')
+            self.assertEqual(rc, 0, text)
+            self.assertIn('[警告] AUTO_REPORT_TOOL の jmeter_report.bat がありません: ', text)
+            self.assertIn('（AUTO_REPORT_TOOL=../no_such/jmeter_report.bat [env]。終了後の Excel レポートは作成しません）', text)
+            self.assertLine('終了後のレポート  : 作成しません（上の [警告] を確認してください）', text)
+            rc, text = self.run_script(out, home, 'p0', '-y', '--no-zip')
+            self.assertEqual(rc, 0, text)
+            self.assertIn('（AUTO_REPORT の設定に誤りがあるため、Excel レポートは作成していません（実行計画の [警告] を参照）。', text)
+            # AUTO_REPORT=false / OFF（props の値）・-JAUTO_REPORT=false: 作らない（jmeter_report.bat が見つかる場合も）
+            with_tool = base.replace(sample, '\nAUTO_REPORT_TOOL=' + core.prop_esc(str(tool)) + '\n')
+            rec.unlink()
+            for prop_text, args, ref in ((with_tool.replace('\nAUTO_REPORT=true\n', '\nAUTO_REPORT=false\n'), [], 'AUTO_REPORT=false [env]'),
+                                         (with_tool.replace('\nAUTO_REPORT=true\n', '\nAUTO_REPORT=OFF\n'), [], 'AUTO_REPORT=OFF [env]'),
+                                         (with_tool, ['-JAUTO_REPORT=false'], 'AUTO_REPORT=false [-J]')):
+                with self.subTest(ref=ref):
+                    env_prop.write_text(prop_text, encoding='utf-8')
+                    rc, text = self.run_script(out, home, 'p0', '--plan', *args)
+                    self.assertEqual(rc, 0, text)
+                    self.assertLine('終了後のレポート  : 作成しません（%s。作成する場合は AUTO_REPORT=true）' % ref, text)
+                    rc, text = self.run_script(out, home, 'p0', '-y', *args, env={'FAKE_REPORT_RECORD': str(rec)})
+                    self.assertEqual(rc, 0, text)
+                    self.assertIn('  Excel レポート            : jmeter_report.bat -i "', text)
+                    self.assertNotIn('Excel レポートを作成しています', text)
+                    self.assertFalse(rec.exists())
+            # true / false 以外: [警告]（レポートは作らない）
+            env_prop.write_text(with_tool.replace('\nAUTO_REPORT=true\n', '\nAUTO_REPORT=maybe\n'), encoding='utf-8')
+            rc, text = self.run_script(out, home, 'p0', '--plan')
+            self.assertEqual(rc, 0, text)
+            self.assertIn('[警告] AUTO_REPORT=maybe [env] は true / false で指定してください（終了後の Excel レポートは作成しません）', text)
+            self.assertLine('終了後のレポート  : 作成しません（上の [警告] を確認してください）', text)
+            # 未指定（AUTO_REPORT の行が無い前の版の env のファイル）は true と同じ
+            env_prop.write_text(with_tool.replace('\nAUTO_REPORT=true\n', '\n'), encoding='utf-8')
+            rc, text = self.run_script(out, home, 'p0', '--plan')
+            self.assertEqual(rc, 0, text)
+            self.assertIn('終了後のレポート  : 作成します（', text)
+
+    def test_auto_report_perf_manual(self):
+        # perf_manual 構成も、終了後に Excel レポートを作ってフォルダを開く（env のファイルには STEADY_CONSOLE_REFRESH_SEC と AUTO_REPORT がある）
+        with workdir() as td:
+            out, home = generate_stb4_manual(td), make_jmeter(td)
+            env_text = (out / 'props' / ('%s_env.properties' % self.STEM)).read_text(encoding='utf-8')
+            self.assertIn('\nSTEADY_CONSOLE_REFRESH_SEC=10\n', env_text)
+            self.assertIn('\nAUTO_REPORT=true\n', env_text)
+            make_report_tool(td)
+            rec = td / 'report_args.txt'
+            opened, hook = self._open_recorder(td)
+            rc, text = self.run_script(out, home, 'p0', '--plan')
+            self.assertEqual(rc, 0, text)
+            self.assertIn('終了後のレポート  : 作成します（', text)
+            prev = set(self.results(out))
+            rc, text = self.run_script(out, home, 'p0', '-y', '--no-zip', '--no-steady-console',
+                                       env={'FAKE_GATE': 'steady', 'FAKE_REPORT_RECORD': str(rec), 'PERF_REPORT_OPEN_CMD': hook}, decode=decode_lines)
+            self.assertEqual(rc, 0, text)
+            run_id = (set(self.results(out)) - prev).pop()
+            report = out / 'results' / run_id / ('JMeter_Report_%s.xlsx' % run_id)
+            self.assertTrue(report.is_file(), text)
+            self.assertEqual(len(rec.read_text(encoding='utf-8').splitlines()), 1)
+            self.assertTrue(same_path(opened.read_text(encoding='utf-8').splitlines()[0].split('|')[1], report))
+            self.assertIn('[完了] すべての処理が正常に終了しました（終了コード 0）。', text)
+
+    def test_perf_manual_steady_console_refresh_and_highlight(self):
+        # 定常稼働の指示用コンソール（steady --auto-console）: STEADY_CONSOLE_REFRESH_SEC 秒ごとに r と同じく状況を読み直して書き換え、
+        # 立ち上がりの判定が ◎（READY が n/n）になると強調して表示する。0 = 自動で書き換えない ／ 誤り = [警告] と既定の 10 秒。
+        # （テストは標準入力をパイプにして動かす。コンソールのキー入力の場合も、自動更新と答えの扱いは同じ）
+        with workdir() as td:
+            out, home = generate_stb4_manual(td), make_jmeter(td)
+            env_prop = out / 'props' / ('%s_env.properties' % self.STEM)
+            base = env_prop.read_text(encoding='utf-8')
+            set_refresh = lambda v: env_prop.write_text(base.replace('\nSTEADY_CONSOLE_REFRESH_SEC=10\n', '\nSTEADY_CONSOLE_REFRESH_SEC=%s\n' % v),
+                                                        encoding='utf-8')
+            rid = 'P1_20260101_120000'
+            res = out / 'results' / rid
+            flag = res / ('steady_%s.flag' % rid)
+            status_head = '==================== 実行中の試験の状況（perf_manual） ===================='
+            band = '  ◎◎◎  定常稼働へ移行できます（立ち上がりの条件を 3 回続けて満たしました）  ◎◎◎'
+            note = '[注意] 立ち上がりの条件をまだ満たしていません（続けて満たした回数 1 / 3）'
+            count = lambda n: (lambda t: t.count(status_head) >= n)
+
+            # 実行計画: 別コンソールの色・自動更新の間隔・強調表示を表示する
+            rc, text = self.run_manual(out, home, 'p1', '--plan')
+            self.assertEqual(rc, 0, text)
+            self.assertIn('別コンソールは背景色を変えて表示し、状況を 10 秒ごとに自動で書き換え（STEADY_CONSOLE_REFRESH_SEC=10 [env]）、'
+                          '立ち上がりの判定が ◎ になると強調して表示します', text)
+            # 1) 1 秒ごと: 1 / 3 の間は [注意]、3 / 3 になると書き換えた画面に ◎ の帯を表示する。n で中止（指示のファイルは作らない）
+            set_refresh(1)
+            gate_status(res, rid, 'STARTUP', ready='1/3')
+            w = OutputWatcher(self.start_script(out, home, 'steady', rid, '--auto-console'))
+            self.assertTrue(w.wait_for(count(3)), w.text())                    # 最初の表示と、自動更新 2 回
+            gate_status(res, rid, 'STARTUP', ready='3/3')
+            self.assertTrue(w.wait_for(lambda t: t.count(band) >= 2), w.text())  # ◎ になった後の自動更新 2 回
+            rc, text = w.finish(b'n\n')
+            self.assertEqual(rc, 2, text)
+            self.assertIn('  自動更新     : 1 秒ごとに状況を読み直して、この画面を書き換えます（最終更新 ', text)
+            self.assertEqual(text.count('[定常稼働の指示用コンソール（自動起動）]'), text.count(status_head), text)  # 書き換えるたびに見出しから表示する
+            self.assertIn(note, text)
+            self.assertIn('        y を入力して Enter を押すと、定常稼働（評価区間）を開始します', text)
+            self.assertLess(text.index(note), text.index(band))
+            self.assertNotIn(note, text[text.index(band):])                     # ◎ になった後は [注意] を表示しない
+            self.assertIn('中止しました（指示は出していません）', text)
+            self.assertFalse(flag.exists())
+            # 2) 自動更新で試験の終了（END）を読み取った場合は、r と同じく知らせて終わる（終了コード 1）
+            gate_status(res, rid, 'STARTUP', ready='1/3')
+            w = OutputWatcher(self.start_script(out, home, 'steady', rid, '--auto-console'))
+            self.assertTrue(w.wait_for(count(1)), w.text())
+            gate_status(res, rid, 'END', reason='上限到達')
+            rc, text = w.finish()
+            self.assertEqual(rc, 1, text)
+            self.assertIn('試験は既に終了処理中です（指示は不要です）。', text)
+            self.assertIn('[警告] 定常稼働の指示を出す前に試験が終了処理に入っています', text)
+            # 3) 自動更新の後に y: 指示のファイルを作り、受け付けを表示する
+            gate_status(res, rid, 'STARTUP', ready='3/3')
+            w = OutputWatcher(self.start_script(out, home, 'steady', rid, '--auto-console', env={'PERF_ACK_SEC': '20'}))
+            self.assertTrue(w.wait_for(count(2)), w.text())
+
+            def ack():
+                for _ in range(400):
+                    if flag.exists():
+                        try:
+                            gate_status(res, rid, 'STEADY', ready='3/3', steady='2026/01/01 12:06:00', end='2026/01/01 13:06:00', steady_by='FLAG')
+                            return
+                        except OSError:
+                            pass
+                    time.sleep(0.05)
+            th = threading.Thread(target=ack)
+            th.start()
+            rc, text = w.finish(b'y\n')
+            th.join()
+            self.assertEqual(rc, 0, text)
+            self.assertIn(band, text)
+            self.assertTrue(flag.is_file())
+            self.assertIn('定常稼働の指示が受け付けられました: 評価区間の開始 2026/01/01 12:06:00', text)
+            flag.unlink()
+            # 4) 0 = 自動で書き換えない（r で書き換える）／ 誤った値 = [警告] と既定の 10 秒
+            for value, header in (('0', '  自動更新     : しません（STEADY_CONSOLE_REFRESH_SEC=0。最新の状況は r を入力して Enter で表示します）'),
+                                  ('abc', '  自動更新     : 10 秒ごとに状況を読み直して、この画面を書き換えます（最終更新 ')):
+                with self.subTest(refresh=value):
+                    set_refresh(value)
+                    gate_status(res, rid, 'STARTUP', ready='1/3')
+                    w = OutputWatcher(self.start_script(out, home, 'steady', rid, '--auto-console'))
+                    self.assertTrue(w.wait_for(lambda t: '[y/r/N]: ' in t), w.text())
+                    time.sleep(2)
+                    self.assertEqual(w.text().count(status_head), 1, w.text())      # 自動では書き換えない（10 秒より前）
+                    rc, text = w.finish(b'r\nn\n')
+                    self.assertEqual(rc, 2, text)
+                    self.assertIn(header, text)
+                    self.assertEqual(text.count(status_head), 2, text)               # 最初の表示と r の分だけ
+                    if value == 'abc':
+                        self.assertIn('[警告] STEADY_CONSOLE_REFRESH_SEC=abc は 0～3600 の整数（秒）で指定してください（既定の 10 秒ごとに書き換えます）', text)
+                        rc, text = self.run_manual(out, home, 'p1', '--plan')
+                        self.assertEqual(rc, 0, text)
+                        self.assertIn('[警告] STEADY_CONSOLE_REFRESH_SEC=abc は 0～3600 の整数（秒）で指定してください', text)
+            # 5) 自動起動でない steady（手で実行）は、これまでどおり自動では書き換えない
+            set_refresh(1)
+            gate_status(res, rid, 'STARTUP', ready='1/3')
+            w = OutputWatcher(self.start_script(out, home, 'steady', rid))
+            self.assertTrue(w.wait_for(lambda t: '[y/r/N]: ' in t), w.text())
+            time.sleep(2.5)
+            rc, text = w.finish(b'n\n')
+            self.assertEqual(rc, 2, text)
+            self.assertEqual(text.count(status_head), 1, text)
+            self.assertNotIn('[定常稼働の指示用コンソール（自動起動）]', text)
+
     @unittest.skipUnless(WARMUP_READY, 'curl.exe がありません')
     def test_warmup(self):
         self.check_warmup()
@@ -2335,7 +2703,8 @@ class RunHelperScriptTests(unittest.TestCase):
         e = dict(os.environ, JMETER_HOME=str(home))
         for k in ('PERF_YES', 'PERF_NO_ZIP', 'PERF_DEBUG', 'PERF_NO_WARMUP', 'PERF_NO_STEADY_CONSOLE',
                   'PERF_STEADY_CONSOLE_CMD', 'PERF_FORCE_STEADY_CONSOLE', 'PERF_STEADY_SUMMARY_ONLY',
-                  'PERF_HELPER_KEEP_CONSOLE', 'FAKE_GATE', 'FAKE_RC', 'PERF_ACK_SEC'):
+                  'PERF_HELPER_KEEP_CONSOLE', 'FAKE_GATE', 'FAKE_RC', 'PERF_ACK_SEC', 'PERF_REPORT_OPEN_CMD',
+                  'FAKE_REPORT_RECORD', 'FAKE_REPORT_RC'):
             e.pop(k, None)
         e.update(env or {})
         cmd = [BASH, str(helper_path)] if kind == 'sh' else ['cmd.exe', '/d', '/c', str(helper_path)]

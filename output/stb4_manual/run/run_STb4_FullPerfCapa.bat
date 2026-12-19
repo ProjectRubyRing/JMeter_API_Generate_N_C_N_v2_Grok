@@ -23,11 +23,18 @@ rem             separate console window for "steady" (showing the command) opens
 rem             automatically (disable with --no-steady-console or PERF_NO_STEADY_CONSOLE=1).
 rem             The console shows the active threads of every API, their history
 rem             and whether the start-up looks stable.
+rem             The steady console has its own colors (blue background), rewrites the
+rem             status every STEADY_CONSOLE_REFRESH_SEC seconds (props\STb4_FullPerfCapa_env.properties,
+rem             default 10, 0 = only when r is entered) and highlights when the test is
+rem             ready for the steady order.
 rem    steady : (from another window) shows the latest status and, after y/N, orders
 rem             the running test to start the steady state (the evaluation window).
 rem    status : shows the latest status of the running test only.
 rem    stop   : (from another window) orders the running test to stop.
 rem  After the test, the result is shown and results\RUN_ID.zip is made.
+rem  Then, with AUTO_REPORT=true in props\STb4_FullPerfCapa_env.properties (the default), it runs
+rem  jmeter_report.bat to create the Excel report in results\RUN_ID\ and opens that folder
+rem  (AUTO_REPORT=false = no report. AUTO_REPORT_TOOL = where jmeter_report.bat is).
 rem    -y, --yes : no y/N question (or set PERF_YES=1)
 rem    --plan    : show the plan only (JMeter is not started)
 rem    --no-zip  : do not make the zip (or set PERF_NO_ZIP=1)
