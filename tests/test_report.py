@@ -2975,7 +2975,8 @@ $A3 = Get-Analysis $D3 @{ Pct = 90; RtLimit = 1000.0; ErrLimit = 1.0; Interval =
         self.assertEqual(res['J3Gt'], '注意')
         self.assertEqual(res['FStabApi'], 1)
         self.assertEqual(res['FStabAll'], 1)
-        self.assertEqual(res['CStab'], '注意')
+        # 判定基準と結果の語は、同じ条件の問題点の重要度（R10 = 警告）と同じ
+        self.assertEqual(res['CStab'], '警告')
         self.assertEqual(res['FR18'], 1)
         self.assertTrue(res['FR15HasThread'])
         self.assertEqual(res['FR17'], 0)
@@ -3214,6 +3215,368 @@ $evalCont = @($mp | Where-Object { $_.Phase -eq 'EVAL' -and $_.ApiId -eq 'CONT_I
             self.assertEqual(len(det_rows), 2, bd.text('エラー分析'))
             for dr in det_rows:
                 self.assertNotIn('B', dr)
+
+
+def write_simple_jtl(folder, rows):
+    """timeStamp,elapsed,label,success だけの JTL。rows: (T0 からのミリ秒, 応答時間, ラベル, 成功) の並び。"""
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = ['timeStamp,elapsed,label,success'] + ['%d,%d,%s,%s' % (T0 + t, el, lb, 'true' if ok else 'false') for t, el, lb, ok in rows]
+    (folder / 'result.jtl').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='')
+
+
+def write_log(folder, *events):
+    """jmeter.log（起動の INFO の行と、events の行。events は「レベル ロガー: メッセージ」）。"""
+    lines = ['2026-11-08 10:00:00,001 INFO o.a.j.JMeter: Version 5.6.3']
+    lines += ['2026-11-08 10:00:05,%03d %s' % (k, e) for k, e in enumerate(events)]
+    (folder / 'jmeter.log').write_text('\r\n'.join(lines) + '\r\n', encoding='utf-8')
+
+
+def stage_windows(n, sec=60):
+    """perf 構成の区間（ステージ, 区間, 開始秒, 終了秒）: 立ち上がり 10 秒のあと、評価区間 sec 秒をステージの数だけ（間に段階間の増加 5 秒）。"""
+    wins, t = [(1, 'RAMP', 0, 10)], 10
+    for s in range(1, n + 1):
+        if s > 1:
+            wins.append((s, 'TRANS', t, t + 5))
+            t += 5
+        wins.append((s, 'EVAL', t, t + sec))
+        t += sec
+    return wins
+
+
+def thirds_el(table):
+    """評価区間の前・中・後の 1/3 ごとの応答時間（table[ステージ] = (前, 中, 後)。評価区間以外は前の値）。"""
+    def el_of(st, ph, a, b, t):
+        if ph != 'EVAL':
+            return table[st][0]
+        return table[st][min(2, int((t - a) * 3 / (b - a)))]
+    return el_of
+
+
+def write_perf_windows(folder, run_id, wins, el_of, windows_file=True):
+    """perf 構成の結果フォルダ（JTL と区間時刻表 perf_windows だけ。1 API・5 件/秒）。windows_file=False は区間時刻表なし。"""
+    folder.mkdir(parents=True)
+    if windows_file:
+        w = ['\ufeffSTAGE_NO,PHASE,FACTOR_M_START,FACTOR_M_END,FACTOR_B_START,FACTOR_B_END,START,END,DURATION_SEC,START_MS,END_MS,REPORT_START_DATE,REPORT_END_DATE']
+        for st, ph, a, b in wins:
+            w.append('%d,%s,1.0000,1.0000,1.0000,1.0000,2026/11/08 10:%02d:%02d,2026/11/08 10:%02d:%02d,%d,%d,%d,x,y' % (
+                st, ph, a // 60 % 60, a % 60, b // 60 % 60, b % 60, b - a, T0 + a * 1000, T0 + b * 1000))
+        (folder / ('perf_windows_%s.csv' % run_id)).write_text('\r\n'.join(w) + '\r\n', encoding='utf-8')
+    rows = [JTL_HEAD.replace(',URL', '') + ',"API_ID","CONTAINER","CATEGORY","STAGE_NO","PHASE","TARGET_FACTOR"']
+    for st, ph, a, b in wins:
+        for k in range((b - a) * 5):
+            t = a + k / 5.0
+            el = el_of(st, ph, a, b, t)
+            rows.append(','.join(str(x) for x in [T0 + int(t * 1000), el, 'API01_IN_計測_照会', 200, 'OK', 'TG_API01 1-1', 'text', 'true', '', 196, 300,
+                                                  3, 3, el, 0, 0, 'API01', 'IN', '計測', st, ph, '1.0000']))
+    (folder / ('result_%s.jtl' % run_id)).write_text('\n'.join(rows) + '\n', encoding='utf-8', newline='')
+
+
+@unittest.skipUnless(POWERSHELL, 'PowerShell がありません')
+# サマリーの判定基準と結果・問題点・ポイント・総合判定が、同じ条件について同じ重要度の語で、同じ区間・件数を示すこと
+# （判定表の語 = 問題点の重要度: 重大 → NG / 警告 → 警告 / 注意 → 注意。説明書の判定ロジック R01～R30）
+class SummaryJudgementTests(unittest.TestCase):
+    check_package = ReportTests.check_package
+    check_items = ReportTests.check_items
+
+    def report(self, td, name, src, *args):
+        out = td / (name + '.xlsx')
+        rc, log = run_report('-i', src, '-o', out, *args)
+        self.assertEqual(rc, 0, log)
+        return out, Book(out)
+
+    @staticmethod
+    def criteria(book):
+        """判定基準と結果: {判定項目: (基準, 実績, 判定, 補足)}。Apdex の行は 'Apdex' で引く。"""
+        rows = book.rows('サマリー')
+        head = [r for r, c in rows.items() if c.get('B') == '判定項目' and c.get('E') == '基準'][0]
+        out = {}
+        for r in sorted(rows):
+            if r <= head:
+                continue
+            c = rows[r]
+            if 'I' not in c:
+                break
+            key = 'Apdex' if str(c['B']).startswith('Apdex') else c['B']
+            out[key] = (c.get('E'), c.get('G'), c['I'], str(c.get('J', '')))
+        return out
+
+    @staticmethod
+    def verdict(book):
+        """(総合判定, 判定の理由)"""
+        c = [c for c in book.rows('サマリー').values() if c.get('B') in ('合格', '要確認', '不合格')][0]
+        return c['B'], str(c.get('E', ''))
+
+    @staticmethod
+    def finding_rows(book):
+        """問題点・リスクと推奨対応: [(重要度, 観点, 対象, 内容)]（表の順）"""
+        return [(c['B'], c.get('C'), str(c.get('D')), str(c.get('F', ''))) for r, c in sorted(book.rows('サマリー').items())
+                if c.get('B') in ('重大', '警告', '注意')]
+
+    @staticmethod
+    def points(book):
+        """ポイントの文（番号を除く）"""
+        rows = book.rows('サマリー')
+        head = [r for r, c in rows.items() if c.get('B') == 'ポイント（数値から読み取れること）'][0]
+        out = []
+        for r in sorted(rows):
+            if r <= head:
+                continue
+            m = re.match(r'\d+\. (.*)$', str(rows[r].get('B', '')), re.S)
+            if not m:
+                break
+            out.append(m.group(1))
+        return out
+
+    def test_api_error_rate_over_limit_is_a_criteria_row(self):
+        """全体のエラー率 0.1%（基準 1% 以内）で API01 だけ 100%: 判定表の「エラー率が基準を超えた API」が NG、不合格の理由にその行名。
+        エラーが無ければ、この行は 0 件で OK（合格）。"""
+        with workdir() as td:
+            src = td / 'api_err'
+            write_simple_jtl(src, [(0, 100, 'API01', False)] + [(100 + i * 100, 100, 'API02', True) for i in range(999)])
+            path, book = self.report(td, 'api_err', src)
+            crit = self.criteria(book)
+            self.assertEqual(crit['エラー率（全体）'][2], '警告')
+            self.assertEqual(crit['エラー率が基準を超えた API'][1:3], ('1 件 / 2 API', 'NG'))
+            level, reason = self.verdict(book)
+            self.assertEqual(level, '不合格')
+            self.assertIn('基準を満たしていない項目があります（エラー率が基準を超えた API）。', reason)
+            self.assertIn(('重大', 'エラー', 'API01'), [f[:3] for f in self.finding_rows(book)])
+            # API別統計の見出し: 警告色の意味がセルの色と同じ（基準超過だけではない）
+            head = str(book.rows('API別統計')[3]['B'])
+            for word in ('基準を超えた値', 'エラーが 1 件以上ある値', 'Apdex が 0.85 未満の値', '判定が OK 以外'):
+                self.assertIn(word, head)
+            # 出力項目一覧: 追加した行の説明が登録されている（未登録にならない）
+            items = self.check_items(path, td / 'api_err_Items.xlsx')
+            row = [x for x in items['サマリー'] if x[1] == 'エラー率が基準を超えた API'][0]
+            self.assertEqual(row[2], '判定項目')
+            self.assertIn('1 件以上で NG', row[4])
+            self.assertIn('全体のエラー率が基準以内でも、この行が NG なら不合格', row[4])
+
+            src = td / 'no_err'
+            write_simple_jtl(src, [(i * 100, 100, 'API%02d' % (i % 2 + 1), True) for i in range(1000)])
+            _, book = self.report(td, 'no_err', src)
+            crit = self.criteria(book)
+            self.assertEqual(crit['エラー率が基準を超えた API'][1:3], ('0 件 / 2 API', 'OK'))
+            self.assertEqual(crit['エラー率（全体）'][2], 'OK')
+            self.assertEqual(self.verdict(book)[0], '合格')
+
+    def test_stability_row_shows_the_warned_window(self):
+        """評価区間 A（10 → 25 ms: 比 2.5・差 15 ms）と B（200 → 280 ms: 比 1.4・差 80 ms）: 判定表は問題点と同じ区間 B を警告で示す。
+        A だけなら OK。差 30 ms 以上でも比 1.2 未満は警告にしない。劣化の区間が 2 つなら差が最大の区間と、もう 1 つの区間の名前。"""
+        wins = [(1, 'RAMP', 0, 20), (1, 'EVAL', 20, 80), (2, 'TRANS', 80, 90), (2, 'EVAL', 90, 150)]
+        cases = [('ab', {1: (10, 17, 25), 2: (200, 240, 280)}, '警告', 'ステージ2 評価区間', ['ステージ2 評価区間']),
+                 ('a_only', {1: (10, 17, 25), 2: (200, 200, 200)}, 'OK', 'ステージ1 評価区間', []),
+                 ('ratio_low', {1: (100, 100, 100), 2: (300, 325, 350)}, 'OK', 'ステージ2 評価区間', []),
+                 ('two', {1: (100, 150, 200), 2: (300, 400, 500)}, '警告', 'ステージ2 評価区間', ['ステージ1 評価区間', 'ステージ2 評価区間'])]
+        with workdir() as td:
+            for name, table, judge, shown, warned in cases:
+                with self.subTest(name):
+                    src = td / name / 'P3_TEST'
+                    write_perf_windows(src, 'P3_TEST', wins, thirds_el(table))
+                    _, book = self.report(td, name, src)
+                    item = self.criteria(book)['応答時間の安定性（前半→後半）']
+                    self.assertEqual(item[2], judge, item)
+                    self.assertTrue(item[3].startswith(shown + 'の前半 1/3 と後半 1/3'), item)
+                    stab = [f[2] for f in self.finding_rows(book) if f[:2] == ('警告', '安定性') and f[2].startswith('ステージ')]
+                    self.assertEqual(stab, warned)
+                    if warned:
+                        self.assertEqual(self.verdict(book)[0], '要確認')
+                    if name == 'two':
+                        self.assertIn('基準を超えた区間は 2 区間（表示していない区間: ステージ1 評価区間）', item[3])
+                    else:
+                        self.assertNotIn('基準を超えた区間', item[3])
+
+    def test_criteria_words_match_finding_severity(self):
+        """判定表の語を問題点の重要度に揃える: エラーあり（基準以内）R02 = 警告、Apdex 0.70 未満 R13 = 警告・0.70 以上 0.85 未満 = 注意、
+        jmeter.log の ERROR R22 = 警告、FATAL R21 = NG。エラー 0・Apdex 0.90・ERROR 0 は OK で合格。出力項目一覧の見方も同じ語。"""
+        with workdir() as td:
+            src = td / 'one_err'
+            write_simple_jtl(src, [(i * 100, 100, 'API01', i != 500) for i in range(1000)])
+            path, book = self.report(td, 'one_err', src)
+            self.assertEqual(self.criteria(book)['エラー率（全体）'][2], '警告')
+            self.assertIn(('警告', 'エラー', '全体'), [f[:3] for f in self.finding_rows(book)])
+            self.assertEqual(self.verdict(book)[0], '要確認')
+            items = self.check_items(path, td / 'one_err_Items.xlsx')
+            point = dict((x[1], x[4]) for x in items['サマリー'] if x[2] == '判定項目')
+            self.assertIn('エラーが 1 件以上あれば警告', point['エラー率（全体）'])
+            self.assertNotIn('注意', point['エラー率（全体）'])
+            judge = [x for x in items['サマリー'] if x[0] == '判定基準と結果' and x[1] == '判定'][0]
+            self.assertIn('警告 = 確認が必要（要確認の要因）', judge[3])
+            self.assertIn('注意 = 傾向として確認を推奨（総合判定は変わりません）', judge[3])
+
+            src = td / 'apdex50'
+            write_simple_jtl(src, [(i * 100, 1000, 'API01', True) for i in range(1000)])
+            write_log(src, 'ERROR o.a.j.t.JMeterThread: Test failed!')
+            path, book = self.report(td, 'apdex50', src)
+            crit = self.criteria(book)
+            self.assertEqual((crit['Apdex'][1][:5], crit['Apdex'][2]), ('0.500', '警告'))
+            self.assertEqual(crit['JMeter ログのエラー'][2], '警告')
+            found = [f[:3] for f in self.finding_rows(book)]
+            self.assertIn(('警告', 'Apdex', '全体'), found)
+            self.assertIn(('警告', '実行環境', 'JMeter'), found)
+            self.assertEqual(self.verdict(book)[0], '要確認')
+            items = self.check_items(path, td / 'apdex50_Items.xlsx')
+            point = dict((x[1], x[4]) for x in items['サマリー'] if x[2] == '判定項目')
+            self.assertIn('0.70 未満は警告', [v for k, v in point.items() if k.startswith('Apdex')][0])
+            self.assertIn('ERROR があれば警告', point['JMeter ログのエラー'])
+
+            src = td / 'apdex80'
+            write_simple_jtl(src, [(i * 100, 300 if i % 5 < 3 else 1000, 'API01', True) for i in range(1000)])
+            write_log(src, 'FATAL o.a.j.JMeter: engine failure')
+            _, book = self.report(td, 'apdex80', src)
+            crit = self.criteria(book)
+            self.assertEqual((crit['Apdex'][1][:5], crit['Apdex'][2]), ('0.800', '注意'))
+            self.assertEqual(crit['JMeter ログのエラー'][2], 'NG')
+            found = [f[:3] for f in self.finding_rows(book)]
+            self.assertIn(('注意', 'Apdex', '全体'), found)
+            self.assertIn(('重大', '実行環境', 'JMeter'), found)
+            level, reason = self.verdict(book)
+            self.assertEqual(level, '不合格')
+            self.assertIn('（JMeter ログのエラー）', reason)
+
+            src = td / 'clean'
+            write_simple_jtl(src, [(i * 100, 300 if i % 5 < 4 else 1000, 'API01', True) for i in range(1000)])
+            write_log(src)
+            _, book = self.report(td, 'clean', src)
+            crit = self.criteria(book)
+            self.assertEqual(crit['Apdex'][1][:5], '0.900')
+            for key in ('エラー率（全体）', 'エラー率が基準を超えた API', 'Apdex', 'JMeter ログのエラー', '応答時間の安定性（前半→後半）'):
+                self.assertEqual(crit[key][2], 'OK', key)
+            self.assertEqual(self.verdict(book)[0], '合格')
+
+    def test_stability_not_evaluated_says_why(self):
+        """前半・後半を評価しなかった理由を、実際の条件で書く（60 秒未満・時系列の区間が 8 未満・1/3 に区間が 2 つずつ入らない・評価区間が無い）。"""
+        stab = '応答時間の安定性（前半→後半）'
+        with workdir() as td:
+            src = td / 'iv30'
+            write_simple_jtl(src, [(i * 100, 100, 'API01', True) for i in range(900)])
+            _, book = self.report(td, 'iv30', src, '-Interval', '30')
+            item = self.criteria(book)[stab]
+            self.assertEqual(item[2], '－')
+            self.assertNotIn('60 秒未満', item[3])
+            self.assertRegex(item[3], r'^時系列の区間が 8 未満（\d 区間・集計の間隔 30 秒）のため評価していません（-Interval で')
+
+            src = td / 's30'
+            write_simple_jtl(src, [(i * 100, 100, 'API01', True) for i in range(300)])
+            _, book = self.report(td, 's30', src)
+            self.assertEqual(self.criteria(book)[stab][2:], ('－', '定常状態が 60 秒未満のため評価していません'))
+
+            flat = thirds_el({1: (100, 100, 100), 2: (100, 100, 100)})
+            src = td / 'short' / 'P3_SHORT'
+            write_perf_windows(src, 'P3_SHORT', stage_windows(2, sec=40), flat)
+            _, book = self.report(td, 'short', src)
+            self.assertEqual(self.criteria(book)[stab][2:], ('－', 'ステージ1 評価区間・ステージ2 評価区間が 60 秒未満のため評価していません'))
+
+            src = td / 'coarse' / 'P3_COARSE'
+            write_perf_windows(src, 'P3_COARSE', stage_windows(2), flat)
+            _, book = self.report(td, 'coarse', src, '-Interval', '30')
+            item = self.criteria(book)[stab]
+            self.assertEqual(item[2], '－')
+            self.assertTrue(item[3].startswith('ステージ1 評価区間・ステージ2 評価区間の前半 1/3・後半 1/3 に、時系列の区間（30 秒）が 2 つずつ入らない'
+                                               'ため評価していません（-Interval で'), item)
+
+            src = td / 'nowin' / 'P3_NOWIN'
+            write_perf_windows(src, 'P3_NOWIN', stage_windows(2), flat, windows_file=False)
+            _, book = self.report(td, 'nowin', src)
+            self.assertEqual(self.criteria(book)[stab][2:], ('－', '評価区間（perf_windows の EVAL）が無いため評価していません'))
+
+    def test_points_cover_every_evaluation_window(self):
+        """ポイントの前半・後半の文: 4 段は 4 段とも書く（4 段目だけの劣化が出る）。standard 構成の 1 区間は 1 文。
+        10 段は 1 文にまとめ、劣化した 10 段目を含む 8 区間と「ほか 2 区間」。"""
+        with workdir() as td:
+            src = td / 'four' / 'P3_FOUR'
+            write_perf_windows(src, 'P3_FOUR', stage_windows(4), thirds_el({1: (100,) * 3, 2: (120,) * 3, 3: (150,) * 3, 4: (200, 300, 400)}))
+            _, book = self.report(td, 'four', src)
+            pts = [p for p in self.points(book) if '前半と後半' in p]
+            self.assertEqual([p.split('の前半と後半')[0] for p in pts], ['ステージ%d 評価区間' % s for s in (1, 2, 3, 4)])
+            self.assertTrue(pts[3].startswith('ステージ4 評価区間の前半と後半で、平均応答時間は 200 ms → 400 ms（+100.0%）'), pts[3])
+
+            src = td / 'std'
+            write_simple_jtl(src, [(i * 100, 100, 'API01', True) for i in range(1200)])
+            _, book = self.report(td, 'std', src)
+            pts = [p for p in self.points(book) if '前半と後半' in p]
+            self.assertEqual(len(pts), 1)
+            self.assertTrue(pts[0].startswith('定常状態の前半と後半で'), pts)
+
+            table = dict((s, (100,) * 3) for s in range(1, 10))
+            table[10] = (200, 300, 400)
+            src = td / 'ten' / 'P3_TEN'
+            write_perf_windows(src, 'P3_TEN', stage_windows(10), thirds_el(table))
+            _, book = self.report(td, 'ten', src)
+            pts = [p for p in self.points(book) if '前半と後半' in p]
+            self.assertEqual(len(pts), 1, pts)
+            for s in range(1, 8):
+                self.assertIn('ステージ%d 評価区間 100 ms → 100 ms（0.0%%）' % s, pts[0])
+            self.assertIn('ステージ10 評価区間 200 ms → 400 ms（+100.0%）でした（ほか 2 区間）。', pts[0])
+            self.assertNotIn('ステージ8 評価区間', pts[0])
+            self.assertNotIn('ステージ9 評価区間', pts[0])
+            self.assertIn('差が最も大きいのはステージ10 評価区間（+200 ms）です。', pts[0])
+
+    def test_truncated_findings_say_how_many_are_omitted(self):
+        """問題点の表示の上限: API ごとのエラー率の超過は 15 API（16 件目は「ほか 1 件」。判定表・総合判定は全件）、
+        API ごとの安定性は区間ごとに 5 件（7 件なら「ほか 2 件」）。上限以内なら「ほか」を書かない。"""
+        def err_rows(n_over):
+            rows, k = [], 0
+            for i in range(20):
+                for j in range(40):
+                    rows.append((k * 50, 100, 'API%02d' % (i + 1), not (i < n_over and j % 2 == 0)))
+                    k += 1
+            return rows
+
+        def deg_rows(n_deg):
+            rows = []
+            for k in range(3000):
+                t, lb = k * 40, k % 10
+                rows.append((t, 100 if lb >= n_deg or t < 40000 else (150 if t < 80000 else 200), 'API%02d' % (lb + 1), True))
+            return rows
+
+        with workdir() as td:
+            for n_over in (16, 15):
+                with self.subTest(errors=n_over):
+                    src = td / ('err%d' % n_over)
+                    write_simple_jtl(src, err_rows(n_over))
+                    path, book = self.report(td, 'err%d' % n_over, src)
+                    api = [f for f in self.finding_rows(book) if f[:2] == ('重大', 'エラー') and f[2] != '全体']
+                    self.assertEqual([f[2] for f in api], ['API%02d' % (i + 1) for i in range(15)])
+                    more = [f for f in api if 'ほか' in f[3]]
+                    if n_over == 16:
+                        self.assertEqual(more, [api[-1]])
+                        self.assertIn('このほか 1 件の API（API16）もエラー率が基準を超えています。全件は API別統計シート', api[-1][3])
+                        items = self.check_items(path, td / 'err16_Items.xlsx')
+                        caution = [x[5] for x in items['サマリー'] if x[1] == '内容（根拠の数値）'][0]
+                        self.assertIn('15 API まで', caution)
+                        self.assertIn('表示しなかった分も含めた全件', caution)
+                    else:
+                        self.assertEqual(more, [])
+                    self.assertEqual(self.criteria(book)['エラー率が基準を超えた API'][1:3], ('%d 件 / 20 API' % n_over, 'NG'))
+                    self.assertEqual(self.verdict(book)[0], '不合格')
+            for n_deg, extra in ((7, 2), (5, 0)):
+                with self.subTest(degraded=n_deg):
+                    src = td / ('deg%d' % n_deg)
+                    write_simple_jtl(src, deg_rows(n_deg))
+                    _, book = self.report(td, 'deg%d' % n_deg, src)
+                    deg = [f for f in self.finding_rows(book) if f[:2] == ('警告', '安定性') and f[2].startswith('API')]
+                    self.assertEqual(len(deg), 5)
+                    more = [f for f in deg if 'ほか' in f[3]]
+                    if extra:
+                        self.assertEqual(more, [deg[-1]])
+                        self.assertIn('このほか %d 件の API（' % extra, deg[-1][3])
+                        self.assertIn('も、前半と後半で平均応答時間が 20% 以上（30 ms 以上）増えています。', deg[-1][3])
+                    else:
+                        self.assertEqual(more, [])
+
+    def test_guide_describes_the_actual_rules(self):
+        """説明書: 基本指標 No.21 は実装の条件（「6 つ未満」ではない）、R03・R10 は表示の上限と全件の扱い、判定表の取り得る値に警告。"""
+        book = Book(GUIDE)
+        no21 = ' '.join(str(v) for v in [c for c in book.rows('基本指標').values() if c.get('B') == 21][0].values())
+        self.assertNotIn('6 つ未満', no21)
+        for word in ('60 秒未満', '2 つずつ完全には入らない', '時系列の区間が 8 未満', '評価区間（EVAL）が無い'):
+            self.assertIn(word, no21)
+        logic = dict((c.get('B'), str(c.get('D', ''))) for c in book.rows('判定ロジック').values())
+        self.assertIn('表示は 15 API まで', logic['R03'])
+        self.assertIn('全件を含める', logic['R03'])
+        self.assertIn('区間ごとに 5 件・合計 8 件まで', logic['R10'])
+        self.assertIn('判定は OK / 警告 / 注意 / NG / －', book.text('シート別の項目'))
 
 
 if __name__ == '__main__':

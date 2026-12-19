@@ -2646,24 +2646,57 @@ function Get-Analysis($D, $opt) {
     $A.PerLabelSeries = $perLabel
     # ---- 定常状態の前半と後半の比較（standard: スレッド数が最大の 90% 以上の区間 / perf: 評価区間）
     $A.Thirds = New-Object System.Collections.Generic.List[object]
+    # 比較しなかった区間と、その理由（判定基準と結果の補足に書く）。Name = 区間の名前（無い場合は ''）、Why = 名前に続ける理由
+    # （名前が無い場合は理由の文そのもの）、Hint = 時系列の集計の間隔（-Interval）を短くすると比較できる場合がある
+    $A.ThirdsSkip = New-Object System.Collections.Generic.List[object]
+    # Compare-Thirds が比較しなかった理由（コード）→ 区間の名前に続ける文
+    $skipWhy = @{ 'short' = 'が 60 秒未満'; 'buckets' = 'の前半 1/3・後半 1/3 に、時系列の区間（' + $bs + ' 秒）が 2 つずつ入らない'; 'empty' = 'の前半 1/3 または後半 1/3 にリクエストが無い' }
+    $addThird = {
+        param($r, [string]$thName, $why)
+        if ($r) {
+            $r.Name = $thName
+            $A.Thirds.Add($r)
+            # 前半の平均が 0 ms の区間は変化率を求められない（問題点・判定基準と結果では比べない）
+            if ($null -eq $r.RtRatio) { $A.ThirdsSkip.Add(@{ Name = $thName; Why = 'の前半 1/3 の平均応答時間が 0 ms'; Hint = $false }) }
+        } else {
+            $A.ThirdsSkip.Add(@{ Name = $thName; Why = $skipWhy[[string]$why.Code]; Hint = ($why.Code -eq 'buckets' -and $bs -gt 1) })
+        }
+    }
     if ($opt.EvalWindows -and $opt.EvalWindows.Count -gt 0) {
         foreach ($w in $opt.EvalWindows) {
-            if ($null -eq $w.StartMs -or $null -eq $w.EndMs) { continue }
-            $r = Compare-Thirds $bucketList $w.StartMs $w.EndMs $bms
-            if ($r) { $r.Name = 'ステージ' + $w.Stage + ' 評価区間'; $A.Thirds.Add($r) }
+            $thName = 'ステージ' + $w.Stage + ' 評価区間'
+            if ($null -eq $w.StartMs -or $null -eq $w.EndMs) { $A.ThirdsSkip.Add(@{ Name = $thName; Why = 'の開始・終了の時刻（START_MS・END_MS）が無い'; Hint = $false }); continue }
+            $why = @{ Code = '' }
+            $r = Compare-Thirds $bucketList $w.StartMs $w.EndMs $bms $why
+            & $addThird $r $thName $why
         }
-    } elseif (-not $opt.IsPerf -and $bucketList.Count -ge 8) {
+    } elseif ($opt.IsPerf) {
+        $A.ThirdsSkip.Add(@{ Name = ''; Why = '評価区間（perf_windows の EVAL）が無い'; Hint = $false })
+    } elseif ($bucketList.Count -lt 8) {
+        # 最初と最後の区間を除いた定常状態を 3 等分するため、時系列の区間が 8 未満の場合は比べない
+        if ($T.DurSec -lt 60) {
+            $A.ThirdsSkip.Add(@{ Name = ''; Why = '実行時間が 60 秒未満'; Hint = $false })
+        } else {
+            $A.ThirdsSkip.Add(@{ Name = ''; Why = ('時系列の区間が 8 未満（' + $bucketList.Count + ' 区間・集計の間隔 ' + $bs + ' 秒）'); Hint = ($bs -gt 1 -and $spanSec -ge 60) })
+        }
+    } else {
         $peak = 0
         foreach ($o in $bucketList) { if ($o.Thr -gt $peak) { $peak = $o.Thr } }
+        $byThr = ($D.Has.Threads -and $peak -gt 2)
         $from = -1; $to = -1
         for ($bi = 1; $bi -lt $bucketList.Count - 1; $bi++) {
             $okb = ($bucketList[$bi].N -gt 0)
-            if ($D.Has.Threads -and $peak -gt 2) { $okb = $okb -and ($bucketList[$bi].Thr -ge [Math]::Ceiling($peak * 0.9)) }
+            if ($byThr) { $okb = $okb -and ($bucketList[$bi].Thr -ge [Math]::Ceiling($peak * 0.9)) }
             if ($okb) { if ($from -lt 0) { $from = $bi }; $to = $bi }
         }
         if ($from -ge 0) {
-            $r = Compare-Thirds $bucketList ($bucketList[$from].Start) ($bucketList[$to].Start + $bms) $bms
-            if ($r) { $r.Name = '定常状態'; $A.Thirds.Add($r) }
+            $why = @{ Code = '' }
+            $r = Compare-Thirds $bucketList ($bucketList[$from].Start) ($bucketList[$to].Start + $bms) $bms $why
+            & $addThird $r '定常状態' $why
+        } elseif ($byThr) {
+            $A.ThirdsSkip.Add(@{ Name = ''; Why = '定常状態の区間（最初と最後を除く、リクエストがありスレッド数が最大の 90% 以上の区間）が無い'; Hint = $false })
+        } else {
+            $A.ThirdsSkip.Add(@{ Name = ''; Why = '定常状態の区間（最初と最後を除く、リクエストのある区間）が無い'; Hint = $false })
         }
     }
     # ---- エラーの集中（全体の 10% の時間に 50% 以上のエラー）
@@ -2692,9 +2725,11 @@ function Get-Analysis($D, $opt) {
     return $A
 }
 # 区間（定常状態・評価区間）の最初の 1/3 と最後の 1/3 で、平均応答時間とスループットを比べる（劣化の検出）
-function Compare-Thirds($bucketList, [long]$fromMs, [long]$toMs, [long]$bms) {
+# 比べない場合は $null を返し、$why（ハッシュテーブル。省略可）の Code に理由を入れる:
+#   short = 60 秒未満 / buckets = 前半・後半の 1/3 に時系列の区間が 2 つずつ入らない / empty = 前半または後半の 1/3 にリクエストが無い
+function Compare-Thirds($bucketList, [long]$fromMs, [long]$toMs, [long]$bms, $why = $null) {
     $duration = $toMs - $fromMs
-    if ($duration -lt 60000) { return $null }
+    if ($duration -lt 60000) { if ($why) { $why.Code = 'short' }; return $null }
     $firstEnd = $fromMs + $duration / 3.0
     $lastStart = $toMs - $duration / 3.0
     $firstIdx = New-Object System.Collections.Generic.List[int]
@@ -2705,7 +2740,7 @@ function Compare-Thirds($bucketList, [long]$fromMs, [long]$toMs, [long]$bms) {
         if ($start -ge $fromMs -and $end -le $firstEnd) { $firstIdx.Add($bi) }
         if ($start -ge $lastStart -and $end -le $toMs) { $lastIdx.Add($bi) }
     }
-    if ($firstIdx.Count -lt 2 -or $lastIdx.Count -lt 2) { return $null }
+    if ($firstIdx.Count -lt 2 -or $lastIdx.Count -lt 2) { if ($why) { $why.Code = 'buckets' }; return $null }
     $calc = {
         param($list)
         $cnt = 0L; $sum = 0.0; $sec = 0.0
@@ -2719,7 +2754,7 @@ function Compare-Thirds($bucketList, [long]$fromMs, [long]$toMs, [long]$bms) {
     }
     $f = & $calc $firstIdx
     $l = & $calc $lastIdx
-    if ($null -eq $f[0] -or $null -eq $l[0]) { return $null }
+    if ($null -eq $f[0] -or $null -eq $l[0]) { if ($why) { $why.Code = 'empty' }; return $null }
     $r = @{ AvgFirst = $f[0]; AvgLast = $l[0]; TpsFirst = $f[1]; TpsLast = $l[1]; From = $fromMs; To = $toMs; RtRatio = $null; TpsRatio = $null
         Labels = New-Object System.Collections.Generic.List[object] }
     if ($f[0] -gt 0) { $r.RtRatio = $l[0] / $f[0] }
@@ -3454,6 +3489,34 @@ function Get-ErrorTitle($g) {
     if ($g.Msg -and $g.Msg -ne $g.Code) { $t += ' ' + $g.Msg }
     return (OneLine $t 120)
 }
+# 前半・後半の比較（Compare-Thirds の結果）が劣化（R10: 後半 ≧ 前半 × 1.2 かつ差 30 ms 以上）か。
+# 問題点（警告）・判定基準と結果・ポイントで同じ条件を使う
+function Test-RtDegraded($r) {
+    if ($null -eq $r -or $null -eq $r.RtRatio) { return $false }
+    return ([Math]::Round($r.RtRatio, 12) -ge 1.2 -and [Math]::Round(($r.AvgLast - $r.AvgFirst), 12) -ge 30)
+}
+# 前半・後半を比較しなかった区間と理由（Get-Analysis の ThirdsSkip）→「…のため評価していません」。無ければ ''
+function Get-ThirdsSkipText($A) {
+    $groups = New-Object System.Collections.Specialized.OrderedDictionary
+    $hint = $false
+    # ※ List[object] を @( ) で配列にすると「引数の型が一致しません」になる PowerShell があるため、そのまま列挙する（$null は 0 回）
+    foreach ($s in $A.ThirdsSkip) {
+        if ($null -eq $s -or -not $s.Why) { continue }
+        $k = [string]$s.Why
+        if (-not $groups.Contains($k)) { $groups.Add($k, (New-Object System.Collections.Generic.List[string])) }
+        if ($s.Name) { $groups[$k].Add([string]$s.Name) }
+        if ($s.Hint) { $hint = $true }
+    }
+    if ($groups.Count -eq 0) { return '' }
+    # 同じ理由の区間はまとめる（例: ステージ1 評価区間・ステージ2 評価区間が 60 秒未満）
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $groups.Keys) { $parts.Add((($groups[$k] -join '・') + $k)) }
+    $txt = $parts -join '、'
+    # 「無い」「入らない」で終わる理由は「ため」、「60 秒未満」「0 ms」「）」などで終わる理由は「のため」で続ける
+    if ($txt.EndsWith('い')) { $txt += 'ため評価していません' } else { $txt += 'のため評価していません' }
+    if ($hint) { $txt += '（-Interval で時系列の集計の間隔を短くすると、評価できる場合があります）' }
+    return $txt
+}
 # 統計値から問題点・リスク（重大 / 警告 / 注意）と推奨される対応を洗い出す
 function Get-Findings($A, $D, $ctx) {
     $opt = $ctx.Opt
@@ -3482,16 +3545,28 @@ function Get-Findings($A, $D, $ctx) {
         } else {
             Add-Finding $A '情報' 'エラー' '全体' ('エラーは 0 件でした（全 ' + (N0 $T.N) + ' 件が成功）。') '-'
         }
+        # API ごとのエラー率の超過（R03）: 表示は 15 API まで。表示しなかった API は、最後に表示した行に件数と名前を書く
+        # （判定基準と結果の「エラー率が基準を超えた API」の件数と総合判定は全件で決める）
         $cntApi = 0
+        $errLast = $null
+        $errOmit = New-Object System.Collections.Generic.List[string]
         foreach ($s in $A.Labels) {
-            if ($s.N -gt 0 -and $s.ErrPct -gt $elim -and $cntApi -lt 15) {
+            if ($s.N -gt 0 -and $s.ErrPct -gt $elim) {
+                if ($cntApi -ge 15) { $errOmit.Add([string]$s.Label); continue }
                 $g = Get-TopErrorOfLabel $D $s.Ix
                 $txt = 'エラー率 ' + (Pc $s.ErrRate) + '（' + (N0 $s.Err) + ' / ' + (N0 $s.N) + ' 件）。'
                 $act = '-'
                 if ($g) { $txt += '主なエラー: ' + (Get-ErrorTitle $g); $act = $script:ClassAdvice[$g.Cls] }
                 Add-Finding $A '重大' 'エラー' $s.Label $txt $act
+                $errLast = $A.Findings[$A.Findings.Count - 1]
                 $cntApi++
             }
+        }
+        if ($errOmit.Count -gt 0 -and $errLast) {
+            $names = @($errOmit | Select-Object -First 10) -join '、'
+            if ($errOmit.Count -gt 10) { $names += ' ほか ' + ($errOmit.Count - 10) + ' 件' }
+            if (-not $errLast.Text.EndsWith('。')) { $errLast.Text += '。' }
+            $errLast.Text += 'このほか ' + (N0 $errOmit.Count) + ' 件の API（' + $names + '）もエラー率が基準を超えています。全件は API別統計シートの判定・コメントで確認できます。'
         }
         # エラーの種類ごとの説明
         $byCls = [ordered]@{}
@@ -3532,18 +3607,30 @@ function Get-Findings($A, $D, $ctx) {
             }
         }
         # ---- 安定性（前半と後半）
+        # API ごとの劣化（R10）の表示は、区間ごとに 5 件・合計 8 件まで。表示しなかった API は、最後に表示した行に件数と名前を書く
         $degCount = 0
+        $degLast = $null
+        $degOmit = New-Object System.Collections.Generic.List[string]
+        $multiTh = (@($A.Thirds | Where-Object { $null -ne $_.RtRatio }).Count -gt 1)
         foreach ($r in $A.Thirds) {
             if ($null -eq $r.RtRatio) { continue }
             $periodL = '（' + $r.Name + ' ' + (FromEpoch $r.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $r.To).ToString('HH:mm:ss', $script:Inv) + '）'
-            foreach ($x in @($r.Labels | Where-Object { $null -ne $_.Ratio -and [Math]::Round($_.Ratio, 12) -ge 1.2 -and [Math]::Round(($_.Last - $_.First), 12) -ge 30 } | Sort-Object { - $_.Ratio } | Select-Object -First 5)) {
-                if ($degCount -ge 8) { break }
+            $degK = 0
+            foreach ($x in @($r.Labels | Where-Object { $null -ne $_.Ratio -and [Math]::Round($_.Ratio, 12) -ge 1.2 -and [Math]::Round(($_.Last - $_.First), 12) -ge 30 } | Sort-Object { - $_.Ratio })) {
+                if ($degK -ge 5 -or $degCount -ge 8) {
+                    $nm = [string]$D.Labels[$x.Ix]
+                    if ($multiTh) { $nm += '（' + $r.Name + '）' }
+                    $degOmit.Add($nm)
+                    continue
+                }
                 Add-Finding $A '警告' '安定性' $D.Labels[$x.Ix] ('前半と後半で平均応答時間が ' + (Ms $x.First) + ' → ' + (Ms $x.Last) + '（' + (SgnPc (($x.Ratio - 1) * 100)) + '）に増えています' + $periodL + '。') 'この API が時間とともに遅くなっています。処理の内容（DB の検索・データ量の増加・接続プール・キャッシュ）を確認し、長時間の試験（ロングラン）で再確認してください。'
+                $degLast = $A.Findings[$A.Findings.Count - 1]
                 $degCount++
+                $degK++
             }
             $chg = ($r.RtRatio - 1) * 100
             $period = '（' + $r.Name + ' ' + (FromEpoch $r.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $r.To).ToString('HH:mm:ss', $script:Inv) + '）'
-            if ([Math]::Round($r.RtRatio, 12) -ge 1.2 -and [Math]::Round(($r.AvgLast - $r.AvgFirst), 12) -ge 30) {
+            if (Test-RtDegraded $r) {
                 Add-Finding $A '警告' '安定性' $r.Name ('前半と後半で平均応答時間が ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc $chg) + '）に増えています' + $period + '。') 'メモリリーク・接続プールの枯渇・キャッシュや DB の肥大化など、時間とともに悪化する要因を確認してください。長時間の試験（ロングラン）での再確認をお勧めします。'
             } elseif ([Math]::Round($r.RtRatio, 12) -le 0.8 -and [Math]::Round(($r.AvgFirst - $r.AvgLast), 12) -ge 30) {
                 Add-Finding $A '情報' '安定性' $r.Name ('後半の平均応答時間が前半より ' + (SgnPc $chg) + '（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '）で、ウォームアップやキャッシュの効果と考えられます' + $period + '。') '-'
@@ -3553,6 +3640,11 @@ function Get-Findings($A, $D, $ctx) {
             if (-not $ctx.IsPerf -and $null -ne $r.TpsRatio -and [Math]::Round($r.TpsRatio, 12) -lt 0.8) {
                 Add-Finding $A '注意' '安定性' $r.Name ('スループットが前半 ' + (Tps $r.TpsFirst) + ' → 後半 ' + (Tps $r.TpsLast) + '（' + (SgnPc (($r.TpsRatio - 1) * 100)) + '）に低下しています。') '同じスレッド数でスループットが下がる場合は、応答時間の増加（サーバの処理能力の低下）が原因です。時系列シートで変化した時刻を確認してください。'
             }
+        }
+        if ($degOmit.Count -gt 0 -and $degLast) {
+            $names = @($degOmit | Select-Object -First 10) -join '、'
+            if ($degOmit.Count -gt 10) { $names += ' ほか ' + ($degOmit.Count - 10) + ' 件' }
+            $degLast.Text += 'このほか ' + (N0 $degOmit.Count) + ' 件の API（' + $names + '）も、前半と後半で平均応答時間が 20% 以上（30 ms 以上）増えています。'
         }
         # ---- 周期・スパイク（1 秒単位の遅延の集中。R28: スパイク・周期 / R29: 新規接続の遅延 / R30: JMeter 側の一時停止の兆候）
         $spk = $A.Spike
@@ -4022,13 +4114,39 @@ function Get-Points($Rep) {
             $pts.Add('応答時間の内訳（平均）は、最初の 1 バイトまで（Latency、Connect 列なしのため接続を含む）' + (Ms $latM) + '・受信 ' + (Ms $recv) + ' で、' + $dom + 'が大半を占めます。')
         }
     }
-    foreach ($r in $A.Thirds) {
-        if ($null -eq $r.RtRatio) { continue }
+    # 前半・後半の変化（評価区間ごと）: 4 区間までは区間ごとに 1 文。5 区間以上は 1 文にまとめ、8 区間を超える場合は、増加が最も大きい区間
+    # （劣化（R10）の区間のうち差（後半 − 前半）が最大の区間、無ければ変化率が最大の区間）を必ず含めて 8 区間を書き、残りは区間の数を書く
+    $evalTh = @($A.Thirds | Where-Object { $null -ne $_.RtRatio })
+    $slowApi = {
+        param($r, [string]$pre)
         $topL = @($r.Labels | Where-Object { $null -ne $_.Ratio } | Sort-Object { - $_.Ratio } | Select-Object -First 1)
-        $extra = ''
-        if ($topL.Count -gt 0 -and $topL[0].Ratio -ge 1.1) { $extra = '最も遅くなった API は「' + $D.Labels[$topL[0].Ix] + '」（' + (Ms $topL[0].First) + ' → ' + (Ms $topL[0].Last) + '、' + (SgnPc (($topL[0].Ratio - 1) * 100)) + '）です。' }
-        $pts.Add($r.Name + 'の前半と後半で、平均応答時間は ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc (($r.RtRatio - 1) * 100)) + '）、スループットは ' + (Tps $r.TpsFirst) + ' → ' + (Tps $r.TpsLast) + ' でした。' + $extra)
-        if ($A.Thirds.Count -gt 3) { break }
+        if ($topL.Count -gt 0 -and $topL[0].Ratio -ge 1.1) { return ($pre + '最も遅くなった API は「' + $D.Labels[$topL[0].Ix] + '」（' + (Ms $topL[0].First) + ' → ' + (Ms $topL[0].Last) + '、' + (SgnPc (($topL[0].Ratio - 1) * 100)) + '）です。') }
+        return ''
+    }
+    if ($evalTh.Count -le 4) {
+        foreach ($r in $evalTh) {
+            $pts.Add($r.Name + 'の前半と後半で、平均応答時間は ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc (($r.RtRatio - 1) * 100)) + '）、スループットは ' + (Tps $r.TpsFirst) + ' → ' + (Tps $r.TpsLast) + ' でした。' + (& $slowApi $r ''))
+        }
+    } else {
+        $degTh = @($evalTh | Where-Object { Test-RtDegraded $_ })
+        $focus = $null
+        if ($degTh.Count -gt 0) { foreach ($x in $degTh) { if ($null -eq $focus -or ($x.AvgLast - $x.AvgFirst) -gt ($focus.AvgLast - $focus.AvgFirst)) { $focus = $x } } }
+        else { foreach ($x in $evalTh) { if ($null -eq $focus -or $x.RtRatio -gt $focus.RtRatio) { $focus = $x } } }
+        $fi = [Array]::IndexOf($evalTh, $focus)
+        $idx = New-Object System.Collections.Generic.List[int]
+        $keep = [Math]::Min(8, $evalTh.Count)
+        if ($fi -ge $keep) { $keep-- }
+        for ($k = 0; $k -lt $keep; $k++) { $idx.Add($k) }
+        if ($fi -ge $keep) { $idx.Add($fi) }
+        $parts = @($idx | ForEach-Object { $x = $evalTh[$_]; $x.Name + ' ' + (Ms $x.AvgFirst) + ' → ' + (Ms $x.AvgLast) + '（' + (SgnPc (($x.RtRatio - 1) * 100)) + '）' })
+        $txt = '評価区間ごとの前半と後半の平均応答時間は、' + ($parts -join '、') + 'でした'
+        if ($evalTh.Count -gt $idx.Count) { $txt += '（ほか ' + ($evalTh.Count - $idx.Count) + ' 区間）' }
+        $txt += '。'
+        if ($degTh.Count -gt 0) {
+            $txt += '平均応答時間が 20% 以上（30 ms 以上）増えた区間は ' + $degTh.Count + ' 区間で、差が最も大きいのは' + $focus.Name + '（+' + (Ms ($focus.AvgLast - $focus.AvgFirst)) + '）です。'
+        }
+        $txt += (& $slowApi $focus ($focus.Name + 'で'))
+        $pts.Add($txt)
     }
     # 周期・スパイク（1 秒単位の遅延の集中）: 3 回以上ある場合だけ
     $spk = $A.Spike
@@ -4071,16 +4189,23 @@ function Get-Points($Rep) {
     return , $pts
 }
 # 判定基準と結果（エラー率・応答時間・perf 構成の送信量）の一覧を作る
+# 判定の語は、同じ条件の問題点の重要度（説明書の判定ロジック R01～R30）に揃える: 重大 → NG / 警告 → 警告 / 注意 → 注意
 function Get-Criteria($Rep) {
     $A = $Rep.A; $T = $A.Total; $P = [int]$Rep.Opt.Pct; $lim = [double]$Rep.Opt.RtLimit; $elim = [double]$Rep.Opt.ErrLimit
     $list = New-Object System.Collections.Generic.List[object]
     if ($A.Empty) {
         $list.Add(@{ Item = 'リクエストの記録'; Std = '1 件以上'; Act = '0 件'; Judge = 'NG'; Note = 'テストが実行されていません。' })
     } else {
-        $j = 'OK'
-        if ($T.ErrPct -gt $elim) { $j = 'NG' } elseif ($T.Err -gt 0) { $j = '注意' }
-        $list.Add(@{ Item = 'エラー率（全体）'; Std = '≦ ' + $elim + '%'; Act = (Pc $T.ErrRate) + '（' + (N0 $T.Err) + ' 件）'; Judge = $j; Note = 'エラー = 失敗したリクエスト（HTTP エラー・検証の失敗・タイムアウトなど）' })
         $act = @($A.Labels | Where-Object { $_.N -gt 0 })
+        # R01（基準超過 = 重大）/ R02（エラーあり = 警告）
+        $j = 'OK'
+        if ($T.ErrPct -gt $elim) { $j = 'NG' } elseif ($T.Err -gt 0) { $j = '警告' }
+        $list.Add(@{ Item = 'エラー率（全体）'; Std = '≦ ' + $elim + '%'; Act = (Pc $T.ErrRate) + '（' + (N0 $T.Err) + ' 件）'; Judge = $j; Note = 'エラー = 失敗したリクエスト（HTTP エラー・検証の失敗・タイムアウトなど）' })
+        # R03（API ごとの基準超過 = 重大）: 全体のエラー率が基準以内でも不合格になるため、件数を行にする。問題点の表示は 15 API までだが、件数は全件
+        $overErr = @($act | Where-Object { $_.ErrPct -gt $elim }).Count
+        $j = 'OK'
+        if ($overErr -gt 0) { $j = 'NG' }
+        $list.Add(@{ Item = 'エラー率が基準を超えた API'; Std = '0 件'; Act = [string]$overErr + ' 件 / ' + $act.Count + ' API'; Judge = $j; Note = 'エラー率が ' + $elim + '% を超えた API の数' })
         $worst = $null
         foreach ($s in $act) { if ($null -eq $worst -or $s.Pct -gt $worst.Pct) { $worst = $s } }
         $over = @($act | Where-Object { $_.Pct -gt $lim }).Count
@@ -4105,26 +4230,45 @@ function Get-Criteria($Rep) {
     if ($Rep.Log) {
         $e = [int]$Rep.Log.Levels['ERROR']
         $fat = if ($Rep.Log.Levels.Contains('FATAL')) { [int]$Rep.Log.Levels['FATAL'] } else { 0 }
+        # R21（FATAL・結果に影響する重大なエラー = 重大）/ R22（ERROR = 警告）
         $j = 'OK'
-        if ($Rep.Log.Fatal.Count -gt 0 -or $fat -gt 0) { $j = 'NG' } elseif ($e -gt 0) { $j = '注意' }
+        if ($Rep.Log.Fatal.Count -gt 0 -or $fat -gt 0) { $j = 'NG' } elseif ($e -gt 0) { $j = '警告' }
         $actLog = 'ERROR ' + (N0 $e) + ' 件 / WARN ' + (N0 ([int]$Rep.Log.Levels['WARN'])) + ' 件'
         if ($fat -gt 0) { $actLog = 'FATAL ' + (N0 $fat) + ' 件 / ' + $actLog }
-        $list.Add(@{ Item = 'JMeter ログのエラー'; Std = 'ERROR 0 件'; Act = $actLog; Judge = $j; Note = 'NG = メモリ不足・入力エラー・FATAL など結果に影響する重大なエラー' })
+        $list.Add(@{ Item = 'JMeter ログのエラー'; Std = 'ERROR 0 件'; Act = $actLog; Judge = $j; Note = 'NG = メモリ不足・入力エラー・FATAL など結果に影響する重大なエラー、警告 = ERROR がある' })
     }
     if (-not $A.Empty) {
+        # R10（劣化 = 警告）: 劣化の条件を満たす区間があれば、そのうち差（後半 − 前半）が最大の区間を表示する（問題点の警告と同じ区間）。
+        # 無ければ変化率が最大の区間を OK として表示する
+        $stItem = '応答時間の安定性（前半→後半）'; $stStd = '増加 20% 未満 または 30 ms 未満'
+        $evalTh = @($A.Thirds | Where-Object { $null -ne $_.RtRatio })
+        $degTh = @($evalTh | Where-Object { Test-RtDegraded $_ })
+        $skipText = Get-ThirdsSkipText $A
         $r = $null
-        foreach ($x in $A.Thirds) { if ($null -ne $x.RtRatio -and ($null -eq $r -or $x.RtRatio -gt $r.RtRatio)) { $r = $x } }
-        if ($r) {
-            $j = 'OK'
-            if ([Math]::Round($r.RtRatio, 12) -ge 1.2 -and [Math]::Round(($r.AvgLast - $r.AvgFirst), 12) -ge 30) { $j = '注意' }
-            $act2 = (SgnPc (($r.RtRatio - 1) * 100)) + '（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '）'
-            $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加 20% 未満 または 30 ms 未満'; Act = $act2; Judge = $j; Note = $r.Name + 'の前半 1/3 と後半 1/3 の平均応答時間の比較（全 API）' })
-        } else {
-            $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加 20% 未満 または 30 ms 未満'; Act = '－'; Judge = '－'; Note = '定常状態が 60 秒未満のため評価していません' })
-        }
         $j = 'OK'
-        if ($A.Total.Apdex -lt 0.85) { $j = '注意' }
-        $list.Add(@{ Item = 'Apdex（T=' + $Rep.D.ApdexT + ' ms）'; Key = 'Apdex（全体）'; Std = '≧ 0.85（良い）'; Act = $A.Total.Apdex.ToString('0.000', $script:Inv) + '（' + (Get-ApdexRating $A.Total.Apdex) + '）'; Judge = $j; Note = '利用者の満足度の指標（1.00 が最高）' })
+        if ($degTh.Count -gt 0) {
+            foreach ($x in $degTh) { if ($null -eq $r -or ($x.AvgLast - $x.AvgFirst) -gt ($r.AvgLast - $r.AvgFirst)) { $r = $x } }
+            $j = '警告'
+        } else {
+            foreach ($x in $evalTh) { if ($null -eq $r -or $x.RtRatio -gt $r.RtRatio) { $r = $x } }
+        }
+        if ($r) {
+            $act2 = (SgnPc (($r.RtRatio - 1) * 100)) + '（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '）'
+            $stNote = $r.Name + 'の前半 1/3 と後半 1/3 の平均応答時間の比較（全 API）'
+            if ($degTh.Count -gt 1) {
+                $others = @($degTh | Where-Object { -not [object]::ReferenceEquals($_, $r) } | ForEach-Object { [string]$_.Name })
+                $stNote += '。基準を超えた区間は ' + $degTh.Count + ' 区間（表示していない区間: ' + ($others -join '・') + '）'
+            }
+            if ($skipText) { $stNote += '。' + $skipText }
+            $list.Add(@{ Item = $stItem; Std = $stStd; Act = $act2; Judge = $j; Note = $stNote })
+        } else {
+            if (-not $skipText) { $skipText = '定常状態の前半と後半を比べられないため評価していません' }
+            $list.Add(@{ Item = $stItem; Std = $stStd; Act = '－'; Judge = '－'; Note = $skipText })
+        }
+        # R13: 0.70 未満 = 警告 / 0.70 以上 0.85 未満 = 注意
+        $j = 'OK'
+        if ($A.Total.Apdex -lt 0.7) { $j = '警告' } elseif ($A.Total.Apdex -lt 0.85) { $j = '注意' }
+        $list.Add(@{ Item = 'Apdex（T=' + $Rep.D.ApdexT + ' ms）'; Key = 'Apdex（全体）'; Std = '≧ 0.85（良い）'; Act = $A.Total.Apdex.ToString('0.000', $script:Inv) + '（' + (Get-ApdexRating $A.Total.Apdex) + '）'; Judge = $j; Note = '利用者の満足度の指標（1.00 が最高）。0.70 未満は警告、0.85 未満は注意' })
     }
     return , $list
 }
@@ -4234,7 +4378,7 @@ function Build-Summary($book, $Rep) {
         $rr++
     }
     $r = $tb.NextRow
-    $r = Note $sh ($r - 1) ('判定の基準はパラメータで変更できます（-ErrorRateLimit / -Percentile / -ResponseTimeLimit。試験情報シートの「このレポートの判定基準」）。') 13
+    $r = Note $sh ($r - 1) ('判定: NG = 基準を満たさない（不合格の要因）／ 警告 = 確認が必要（要確認の要因）／ 注意 = 確認を推奨（総合判定は変わりません）／ － = 評価なし（補足に理由）。判定の基準はパラメータで変更できます（-ErrorRateLimit / -Percentile / -ResponseTimeLimit。試験情報シートの「このレポートの判定基準」）。') 13
     $r++
     # ---- ポイント
     $r = H2 $sh $r 'ポイント（数値から読み取れること）' 13
@@ -4256,7 +4400,7 @@ function Build-Summary($book, $Rep) {
     if ($rows.Count -eq 0) { $rows.Add(@((Cv '－' 'nv'), '－', '－', '問題点は検出されませんでした。', '－')) }
     $tb = Write-Table $sh $r 2 @((Col '重要度' '' 'c'), (Col '観点' '' 'c' 1 $true), (Col '対象' '' '' 2 $true), (Col '内容（根拠の数値）' '' '' 4 $true), (Col '推奨される対応' '' '' 4 $true)) $rows
     $r = $tb.NextRow
-    $r = Note $sh ($r - 1) '重要度: 重大 = 基準を満たしていない（不合格の要因）／ 警告 = 結果の妥当性や品質に影響する可能性がある（要確認の要因）／ 注意 = 傾向として確認を推奨。' 13
+    $r = Note $sh ($r - 1) '重要度: 重大 = 基準を満たしていない（不合格の要因）／ 警告 = 結果の妥当性や品質に影響する可能性がある（要確認の要因）／ 注意 = 傾向として確認を推奨（総合判定は変わりません）。' 13
     $r++
     # ---- API 別の結果（概要）
     $r = H2 $sh $r 'API 別の結果（概要）' 13
@@ -4294,7 +4438,7 @@ function Build-ApiSheet($book, $Rep) {
     $sh = New-Sheet $book 'API別統計'
     $A = $Rep.A; $D = $Rep.D; $P = [int]$Rep.Opt.Pct; $lim = [double]$Rep.Opt.RtLimit; $elim = [double]$Rep.Opt.ErrLimit
     $last = 25
-    $r = Sheet-Header $sh 'API 別の統計' $Rep.TitleLine ('API（JMeter のラベル = HTTP リクエストの名前）ごとの件数・エラー・応答時間・スループットです。応答時間の単位は ms、パーセンタイルは全件から算出しています（HTML レポートとの違いは説明書を参照）。判定は エラー率 ≦ ' + $elim + '%・' + $P + '%tile ≦ ' + (Format-Limit $lim) + ' ms の基準によります（文字色が警告色の値は基準を超えた値）。') $last
+    $r = Sheet-Header $sh 'API 別の統計' $Rep.TitleLine ('API（JMeter のラベル = HTTP リクエストの名前）ごとの件数・エラー・応答時間・スループットです。応答時間の単位は ms、パーセンタイルは全件から算出しています（HTML レポートとの違いは説明書を参照）。判定は エラー率 ≦ ' + $elim + '%・' + $P + '%tile ≦ ' + (Format-Limit $lim) + ' ms の基準によります。文字色が警告色の値は、基準を超えた値（エラー率・判定のパーセンタイル。太字）、エラーが 1 件以上ある値、Apdex が 0.85 未満の値、判定が OK 以外の判定・コメントです。') $last
     $grpName = 'スレッドグループ'
     if ($Rep.IsPerf) { $grpName = '集計グループ' }
     $cols = @((Col 'No' 'int' 'c'), (Col 'API（ラベル）' '' '' 1 $true), (Col '区分' '' 'c' 1 $true), (Col $grpName '' '' 1 $true), (Col '件数' 'int'), (Col 'エラー' 'int'), (Col 'エラー率' 'pct'),
@@ -5771,10 +5915,10 @@ function Build-InfoSheet($book, $Rep) {
     $o = $Rep.Opt
     $apSrc = $Rep.ApdexSource
     $rows = New-Object System.Collections.Generic.List[object]
-    $rows.Add(@('エラー率の基準', ('≦ ' + $o.ErrLimit + '%（超えると不合格。0 件でなければ要確認）'), '-ErrorRateLimit 1.0'))
+    $rows.Add(@('エラー率の基準', ('≦ ' + $o.ErrLimit + '%（全体または API ごとに超えると不合格。0 件でなければ要確認）'), '-ErrorRateLimit 1.0'))
     $rows.Add(@('判定に使う応答時間のパーセンタイル', ([string]$o.Pct + '%tile'), '-Percentile 90（50 / 90 / 95 / 99）'))
     $rows.Add(@('応答時間の基準', ('≦ ' + (Format-Limit $o.RtLimit) + ' ms（API ごと。超えると不合格、基準の 80% を超えると注意）'), '-ResponseTimeLimit 3000'))
-    $rows.Add(@('Apdex のしきい値', ('満足 ' + $Rep.D.ApdexT + ' ms 以下・許容 ' + $Rep.D.ApdexF + ' ms 以下（' + $apSrc + '）'), '-ApdexSatisfied / -ApdexTolerated'))
+    $rows.Add(@('Apdex のしきい値', ('満足 ' + $Rep.D.ApdexT + ' ms 以下・許容 ' + $Rep.D.ApdexF + ' ms 以下（' + $apSrc + '）。全体の Apdex が 0.70 未満で警告、0.85 未満で注意'), '-ApdexSatisfied / -ApdexTolerated'))
     $isAuto = '（自動）'
     if ($o.Interval -gt 0) { $isAuto = '（指定）' }
     $rows.Add(@('時系列の集計の間隔', ([string]$Rep.A.BucketSec + ' 秒' + $isAuto), '-Interval 秒'))
@@ -7713,21 +7857,22 @@ $script:ItemDescs = @(
     @('サマリー', '判定基準と結果', '判定項目', '－', '判定の対象です（判定項目の各行を参照）。', '', ''),
     @('サマリー', '判定基準と結果', '基準', '－', 'その判定項目の基準の値です（このレポートの作成時のパラメータ）。', '', ''),
     @('サマリー', '判定基準と結果', '実績', '－', 'この結果の値です。', '', ''),
-    @('サマリー', '判定基準と結果', '判定', 'OK / 注意 / NG / －', 'OK = 基準を満たす、注意 = 確認を推奨、NG = 基準を満たさない、－ = 評価なし（データ不足など）。', 'NG・注意の項目は、補足と「問題点・リスクと推奨対応」で内容を確認します。', ''),
+    @('サマリー', '判定基準と結果', '判定', 'OK / 警告 / 注意 / NG / －', 'OK = 基準を満たす、NG = 基準を満たさない（不合格の要因）、警告 = 確認が必要（要確認の要因）、注意 = 傾向として確認を推奨（総合判定は変わりません）、－ = 評価なし（データ不足など。補足に理由を表示）。同じ条件の問題点の重要度（重大 = NG・警告・注意）と同じ語です。', 'NG・警告・注意の項目は、補足と「問題点・リスクと推奨対応」で内容を確認します。', ''),
     @('サマリー', '判定基準と結果', '補足', '－', '判定の根拠・算出の範囲（最も遅い API など）です。', '', ''),
     @('サマリー', '判定基準と結果', 'リクエストの記録', '件', 'JTL にリクエストの記録があるかです（1 件も無い場合だけ表示）。', '', 'テストが実行されていない、または JTL が出力されていません。'),
-    @('サマリー', '判定基準と結果', 'エラー率（全体）', '%', '全リクエストのエラー率です。基準 ≦ {ERR}%。', '超えると NG、エラーが 1 件以上あれば注意です。', ''),
+    @('サマリー', '判定基準と結果', 'エラー率（全体）', '%', '全リクエストのエラー率です。基準 ≦ {ERR}%。', '超えると NG（不合格の要因）、基準以内でもエラーが 1 件以上あれば警告（要確認の要因）です。', ''),
+    @('サマリー', '判定基準と結果', 'エラー率が基準を超えた API', '件', 'エラー率が {ERR}% を超えた API の数です（実績は「超えた API の数 / API の数」）。', '1 件以上で NG です。全体のエラー率が基準以内でも、この行が NG なら不合格です。', '問題点・リスクと推奨対応に表示する API は 15 件までですが、この件数と総合判定には表示していない API も含めます。'),
     @('サマリー', '判定基準と結果', '応答時間のパーセンタイル（API 別の最大）', 'ms', 'API ごとの {P}%tile のうち最も大きい値です。基準 ≦ {RT} ms。', '超えると NG、基準の 80%（{RT80} ms）を超えると注意です。補足に最も遅い API を表示します。', ''),
     @('サマリー', '判定基準と結果', '応答時間の基準を超えた API', '件', '{P}%tile が {RT} ms を超えた API の数です。', '1 件以上で NG です。', ''),
     @('サマリー', '判定基準と結果', '送信量（評価区間・API 別）', '件', '評価区間ごと・API ごとの送信量の判定（目標 ±{TOL}%）の件数（NG / OK / 参考）です。', 'NG が 1 件以上で NG です。', 'perf_summary が無い場合は JTL から再計算した参考値です。目標件数が 20 件未満の区間は「参考」です。'),
-    @('サマリー', '判定基準と結果', 'JMeter ログのエラー', '件', 'jmeter.log の FATAL・ERROR・WARN の行数です。', 'FATAL やメモリ不足・入力エラーなど結果に影響する重大なエラーがあると NG、ERROR があれば注意です。', ''),
-    @('サマリー', '判定基準と結果', '応答時間の安定性（前半→後半）', '%', '定常状態（standard 構成: スレッド数が最大の 90% 以上の区間、perf 構成: 評価区間ごと）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間を比べた変化率です。', '20% 以上（かつ 30 ms 以上）増えると注意です。', '定常状態が 60 秒未満の場合は評価しません（－）。'),
-    @('サマリー', '判定基準と結果', 'Apdex（全体）', '0～1', '全リクエストの Apdex（満足 {T} ms 以下・許容 {F} ms 以下）です。', '0.85（良い）未満で注意です。', ''),
-    @('サマリー', '*', 'ポイント（番号付きの文）', '－', '数値から読み取れることを文章にしたものです。実行の概要、エラーの有無と主な種類、応答時間の要約、最も遅い・速い API、基準を超えた API、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、（perf 構成）送信量の判定・段階増加の結果、データの照合の結果のうち、この結果に当てはまるものを表示します。', '試験結果の要約として、報告書にそのまま使えます。', ''),
-    @('サマリー', '*', '重要度', '重大 / 警告 / 注意', '重大 = 基準を満たしていない（不合格の要因）、警告 = 結果の妥当性や品質に影響する可能性がある（要確認の要因）、注意 = 傾向として確認を推奨。', '重大・警告から順に対応します。', ''),
+    @('サマリー', '判定基準と結果', 'JMeter ログのエラー', '件', 'jmeter.log の FATAL・ERROR・WARN の行数です。', 'FATAL やメモリ不足・入力エラーなど結果に影響する重大なエラーがあると NG（不合格の要因）、ERROR があれば警告（要確認の要因）です。', ''),
+    @('サマリー', '判定基準と結果', '応答時間の安定性（前半→後半）', '%', '定常状態（standard 構成: スレッド数が最大の 90% 以上の区間、perf 構成: 評価区間ごと）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間を比べた変化率です。', '20% 以上（かつ 30 ms 以上）増えると警告（要確認の要因）です。perf 構成で基準を超えた評価区間が複数ある場合は、差（後半 − 前半）が最大の区間を表示し、補足に区間の数と表示していない区間の名前を書きます。基準を超えた区間が無い場合は、変化率が最大の区間を表示します。', '次の場合は評価しません（判定は －。補足に理由を表示）: 定常状態（perf 構成は評価区間）が 60 秒未満、前半 1/3・後半 1/3 のそれぞれに時系列の区間が 2 つずつ完全には入らない（集計の間隔が長い場合。-Interval で短くできます）、前半 1/3 または後半 1/3 にリクエストが無い、standard 構成で時系列の区間が 8 未満（最初と最後の区間は定常状態に含めないため。例: 90 秒の試験を -Interval 30 で集計）、perf 構成で評価区間（perf_windows の EVAL）が無い。'),
+    @('サマリー', '判定基準と結果', 'Apdex（全体）', '0～1', '全リクエストの Apdex（満足 {T} ms 以下・許容 {F} ms 以下）です。', '0.70 未満は警告（要確認の要因）、0.70 以上 0.85（良い）未満は注意です。', ''),
+    @('サマリー', '*', 'ポイント（番号付きの文）', '－', '数値から読み取れることを文章にしたものです。実行の概要、エラーの有無と主な種類、応答時間の要約、最も遅い・速い API、基準を超えた API、応答時間の内訳、前半・後半の変化（評価区間ごと。5 区間以上は 1 文にまとめ、8 区間を超える場合は増加が最も大きい区間を含む 8 区間と、残りの区間の数）、スパイク・周期（3 回以上）、Apdex、（perf 構成）送信量の判定・段階増加の結果、データの照合の結果のうち、この結果に当てはまるものを表示します。', '試験結果の要約として、報告書にそのまま使えます。', ''),
+    @('サマリー', '*', '重要度', '重大 / 警告 / 注意', '重大 = 基準を満たしていない（不合格の要因）、警告 = 結果の妥当性や品質に影響する可能性がある（要確認の要因）、注意 = 傾向として確認を推奨（総合判定は変わりません）。', '重大・警告から順に対応します。', ''),
     @('サマリー', '*', '観点', '－', '問題点の分野（エラー・応答時間・ばらつき・突出・安定性・接続・Apdex・送信量・送信量の安定性・スレッド数・キャパシティ・スパイク・周期・実行・実行環境・データなど）です。', '', ''),
     @('サマリー', '*', '対象', '－', '問題点の対象（API のラベル・全体・ファイル名など）です。', '', ''),
-    @('サマリー', '*', '内容（根拠の数値）', '－', '検出した問題点と、その根拠の数値です。', '', ''),
+    @('サマリー', '*', '内容（根拠の数値）', '－', '検出した問題点と、その根拠の数値です。', '', 'API ごとのエラー率の超過は 15 API まで、API ごとの安定性（前半→後半の増加）は区間ごとに 5 件・合計 8 件まで表示し、表示しなかった件数と API 名を、最後に表示した行に書きます。判定基準と結果の件数と総合判定は、表示しなかった分も含めた全件で決まります。'),
     @('サマリー', '*', '推奨される対応', '－', '原因を調べる手順・確認すること・対策です。', '', ''),
     @('サマリー', 'API 別の結果', 'API（ラベル）', '－', 'JMeter のラベル（サンプラーの名前）です。', 'ラベルの文字コード順に並べています。', 'API が 40 件を超える場合は、先頭の 40 件だけを表示します（全件は API別統計シート）。'),
     @('サマリー', 'API 別の結果', '判定のパーセンタイル(ms)', 'ms', 'API ごとの {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えた値は太字の警告色で表示します。', ''),
@@ -8269,7 +8414,7 @@ function Build-Guide {
     $tb = Guide-Table $sh $r @((Col '表記' '' '' 2 $true), (Col '意味' '' '' 4 $true)) @(
         @('濃いグレーの文字', '通常の値・説明。'),
         @((Cv 'ミッドナイトネイビーの文字・見出し' 'nv'), '見出し・アクセント。判定の「OK」「合格」もこの色です。'),
-        @((Cv 'バーガンディの文字' 'wb'), '警告・注意。基準を超えた値、判定の「NG」「注意」「要確認」「不合格」、重要度の「重大」「警告」「注意」。'),
+        @((Cv 'バーガンディの文字' 'wb'), '警告・注意。基準を超えた値（太字）、エラーのある値・Apdex が 0.85 未満の値など確認を促す値、判定の「NG」「警告」「注意」「要確認」「不合格」、重要度の「重大」「警告」「注意」。'),
         @('ms / 件/秒 / KB/秒', '応答時間はミリ秒（1,000 ms = 1 秒）、スループットは 1 秒あたりの件数、通信量は 1 秒あたりのキロバイト（1 KB = 1,024 バイト）。'),
         @('X%tile（パーセンタイル）', '全体の X% のリクエストがこの値以下だったことを示す応答時間（例: 90%tile = 3,000 ms なら、90% のリクエストが 3 秒以内）。'))
     $r = $tb.NextRow
@@ -8301,7 +8446,7 @@ function Build-Guide {
     $r = Sheet-Header $sh 'レポートの構成（シートごとの内容）' $sub 'レポートのシートは次の順に並びます。perf 構成の 3 シート（送信量判定・ステージ別・1分値推移）は perf 構成の結果だけに出力します（1分値推移は perf_minutely がある場合のみ）。各シートの表・グラフは、その結果にある内容だけを出力します（例: 応答時間の内訳は JTL に Latency 列がある場合、エラーの種類別・エラーの例はエラーがある場合、summariser・PERF ログは jmeter.log にある場合、実行計画・区間時刻表は perf 構成のファイルがある場合）。サマリーの「シートの構成」と各シートの説明文には、実際に出力した内容だけを表示します。' $last
     SetWs $sh 2 @(14, 12, 40, 30, 44, 8)
     $tb = Guide-Table $sh $r @((Col 'シート' '' '' 1 $true), (Col '対象の構成' '' 'c' 1 $true), (Col '内容' '' '' 1 $true), (Col '主な入力ファイル' '' '' 1 $true), (Col '見るポイント' '' '' 2 $true)) @(
-        @('サマリー', '両方', '総合判定（合格 / 要確認 / 不合格）と判定の理由、試験の概要、主要指標（8 つのタイル）、判定基準と結果、ポイント（数値から読み取れること）、問題点・リスクと推奨対応、API 別の結果（概要）、シートの構成（リンク）。', 'すべて', '総合判定 → 判定基準と結果の NG → 問題点の「重大」「警告」の順に確認します。ポイントは試験の要約として報告書にそのまま使えます。'),
+        @('サマリー', '両方', '総合判定（合格 / 要確認 / 不合格）と判定の理由、試験の概要、主要指標（8 つのタイル）、判定基準と結果、ポイント（数値から読み取れること）、問題点・リスクと推奨対応、API 別の結果（概要）、シートの構成（リンク）。', 'すべて', '総合判定 → 判定基準と結果の NG・警告 → 問題点の「重大」「警告」の順に確認します。ポイントは試験の要約として報告書にそのまま使えます。'),
         @('API別統計', '両方', 'API（ラベル）ごとの件数・エラー・応答時間（平均・最小・中央値・90/95/99%tile・最大・標準偏差）・スループット・通信量・Latency・Connect・Apdex・判定・コメント。応答時間の内訳（接続・処理待ち・受信）のグラフ、スレッドグループ別の最大スレッド数。', 'JTL・jmeter.log', '判定が NG / 注意の API と、そのコメント（理由）を確認します。応答時間の内訳で、遅い原因がサーバ・接続・受信のどれかを切り分けます。'),
         @('時系列', '両方', '一定間隔（自動: 300 区間以内になる 1 秒～1 時間）ごとの件数・スループット・エラー・応答時間（平均・90/95%tile・最大）・スレッド数・通信量・Connect の表と、4 つのグラフ。API 別の平均応答時間の推移。', 'JTL・perf_windows', '立ち上がり・定常・終了の形、応答時間の増加・エラーの集中・スループットの低下が起きた時刻を確認します。'),
         @('周期・スパイク分析', '両方', '1 秒単位の遅延の集中（スパイク）の検出と、その周期・時刻（毎分の何秒目か）、遅延の内訳（接続・処理待ち・受信）、新規接続とスレッドごとの再接続の間隔（httpclient4.time_to_live との比較）、JMeter 側の一時停止の兆候（リクエストの開始の空白）、スパイクで遅延した API・集計グループ、スパイクの一覧、毎分の秒ごとの遅延の割合（グラフ）、スパイクの多い 10 分間の 1 秒ごとの推移（グラフ）。', 'JTL（timeStamp・elapsed・Latency・Connect・threadName）・jmeter.log（-q / -J のプロパティ）', '一定の間隔で悪化して見える場合に、集計の見え方なのか、JMeter（負荷をかける側）の接続・一時停止なのか、サーバ側の処理なのかを切り分けます。スパイクの時刻を、同じ時刻のサーバ側のログ・メトリクスと突き合わせます。'),
@@ -8322,7 +8467,7 @@ function Build-Guide {
         (Col '意味・見方' '' '' 1 $true), (Col '目安・判断のポイント' '' '' 1 $true), (Col '注意点' '' '' 1 $true)) @(
         @(1, '件数（総リクエスト数）', 'Samples / sampleCount / # Samples', '件', 'JTL の行数（1 行 = 1 リクエスト）。XML 形式の JTL は最上位の sample / httpSample 要素の数。', '試験で送ったリクエストの数。スループット・統計値の信頼性の基礎です。', 'API ごとに 30 件以上（できれば数百件以上）あると、パーセンタイルが安定します。30 件未満は参考値として扱います。', 'setUp / tearDown の処理で記録しないもの（SampleResult.setIgnore()）やリダイレクト先のサブ結果は含みません（run コマンド・perf 構成は subresults=false）。'),
         @(2, '成功 / エラー（件数）', 'success 列（true / false）・errorCount', '件', 'success 列が true の件数 / false の件数。', 'エラー = 失敗したリクエスト。HTTP エラー（4xx・5xx。perf 構成は 2xx 以外すべて）、検証（アサーション）の失敗、タイムアウト・接続エラーを含みます。', 'エラーの分類（エラー分析シート）で、サーバ側の問題か、試験データ・検証条件の問題かを切り分けます。', 'エラーのリクエストも応答時間の統計に含まれます（JMeter の HTML レポートと同じ）。タイムアウトのエラーは応答時間を大きくします。'),
-        @(3, 'エラー率', 'Error % / errorPct', '%', 'エラー件数 ÷ 件数。', 'リクエストが失敗した割合。', '既定の基準は 1% 以下（-ErrorRateLimit）。超えると不合格、0 件でなければ要確認です。', '件数が少ないと 1 件のエラーでも率が大きくなります。'),
+        @(3, 'エラー率', 'Error % / errorPct', '%', 'エラー件数 ÷ 件数。', 'リクエストが失敗した割合。', '既定の基準は 1% 以下（-ErrorRateLimit）。全体または API ごとのエラー率が超えると不合格、0 件でなければ要確認です。', '件数が少ないと 1 件のエラーでも率が大きくなります。'),
         @(4, '平均（平均応答時間）', 'Average / meanResTime / elapsed の平均', 'ms', 'elapsed（応答時間）の合計 ÷ 件数。elapsed = リクエストを送り始めてから応答を最後まで受け取るまで（接続の確立を含む）。', '全体の傾向をつかむ値。', '平均は一部の遅いリクエストに引っ張られるため、基準の判定はパーセンタイルで行います。', 'JMeter の待機（タイマー）・前処理 / 後処理（JSR223）の時間は含みません。'),
         @(5, '最小 / 最大', 'Min / Max', 'ms', 'elapsed の最小値・最大値。', '最も速い・最も遅いリクエストの応答時間。', '最大が 90%tile の 10 倍以上（かつ 3,000 ms 以上）なら「突出」として注意。', '最大は 1 件だけの突出（GC・初回接続など）でも大きくなるため、単独では判定に使いません。'),
         @(6, '中央値', 'Median / medianResTime（50%tile）', 'ms', '応答時間を小さい順に並べたときの真ん中の値（50%tile。算出は No.7 と同じ）。', '典型的な（半数のリクエストが経験する）応答時間。', '平均が中央値より大きく離れている場合は、遅いリクエストが一部にある（分布の偏り）。', ''),
@@ -8340,7 +8485,7 @@ function Build-Guide {
         @(18, '新規接続の割合', '-', '%', 'Connect > 0 のリクエストの件数 ÷ 件数。', '接続を新しく作ったリクエストの割合。', 'KeepAlive で接続を再利用する場合は小さいのが普通です。大きい場合は接続が再利用されていません。', 'Connect 列が無い JTL では「-」です。'),
         @(19, 'スレッド数（同時に動いているスレッド数）', 'allThreads / grpThreads 列', 'スレッド', 'そのリクエストの時点で動いていた全スレッドの数（allThreads）。時系列は区間内の最大値、スレッドグループ別は grpThreads の最大値。マージ出力では送信元ごとの最大値を合算します。', '同時に負荷をかけていた仮想ユーザーの数。', '計画どおりのスレッド数に達しているか（API別統計の「スレッドグループ」）を確認します。', '該当列が無い JTL では「-」です。マージ出力では送信元ごとに最大値の発生時刻が異なる場合があります。'),
         @(20, 'Apdex', 'Apdex', '0～1', '（満足の件数 + 許容の件数 ÷ 2）÷ 件数。満足 = 成功かつ T 以下、許容 = 成功かつ T を超え F 以下、不満 = F を超える、またはエラー。T・F の既定は 500 / 1,500 ms（JMeter の既定値。perf 構成の props と同じ。jmeter.log のプロパティ・-q のファイルに値があればその値）。', '利用者の満足度を 1 つの数値にしたもの（1.00 が最高）。', '0.94 以上 = 非常に良い / 0.85 以上 = 良い / 0.70 以上 = 普通 / 0.50 以上 = 悪い / 0.50 未満 = 許容できない。0.85 未満で注意、0.70 未満で警告。', 'T・F は -ApdexSatisfied / -ApdexTolerated で変更できます。'),
-        @(21, '前半・後半の変化率', '-', '%', '定常状態（standard: スレッド数が最大の 90% 以上の区間、perf: 評価区間ごと）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間（件数で重み付け）・スループットを比べた変化率。', '時間とともに悪化していないか（劣化の兆候）。全体に加えて API ごとにも比べ、遅くなった API を特定します（サマリーのポイント・問題点）。', '平均応答時間が 20% 以上（かつ 30 ms 以上）増えたら警告。スループットが 20% 以上下がったら注意（standard）。', '定常状態が 60 秒未満、または区間が 6 つ未満の場合は評価しません。'),
+        @(21, '前半・後半の変化率', '-', '%', '定常状態（standard: スレッド数が最大の 90% 以上の区間、perf: 評価区間ごと）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間（件数で重み付け）・スループットを比べた変化率。', '時間とともに悪化していないか（劣化の兆候）。全体に加えて API ごとにも比べ、遅くなった API を特定します（サマリーのポイント・問題点）。', '平均応答時間が 20% 以上（かつ 30 ms 以上）増えたら警告。スループットが 20% 以上下がったら注意（standard）。perf 構成で複数の評価区間が警告になった場合、判定基準と結果には差（後半 − 前半）が最大の区間を表示します。', '次の場合は評価しません（判定基準と結果の判定は －、補足に理由を表示）: 定常状態・評価区間が 60 秒未満、前半 1/3 と後半 1/3 のそれぞれに時系列の区間が 2 つずつ完全には入らない（集計の間隔が長い場合。-Interval で短くできます）、前半または後半の 1/3 にリクエストが無い、standard 構成で時系列の区間が 8 未満（最初と最後の区間は定常状態に含めないため。例: 90 秒の試験を -Interval 30 で集計）、perf 構成で評価区間（EVAL）が無い。'),
         @(22, 'エラーの集中', '-', '件', '時系列の区間で、全体の 10% の時間（連続する区間）に入るエラーの件数の最大値。', '特定の時刻だけに起きた障害の検出。', 'エラーが 10 件以上あり、その 50% 以上が 10% の時間に集まっている場合に注意（時刻を表示）。', ''),
         @(23, '総合判定', '-', '-', '問題点の重要度から決定: 重大が 1 件以上 → 不合格、警告が 1 件以上 → 要確認、それ以外 → 合格。', '試験結果の結論。', '判定ロジックシートの各条件を参照。', '注意・情報は総合判定に影響しません。'),
         @(24, '判定（API 別）', '-', 'OK / 注意 / NG', 'NG: エラー率が基準超過、またはパーセンタイルが基準超過（perf 構成は送信量の NG を含む）。注意: エラーあり・基準の 80% 超・ばらつき大・Apdex 0.85 未満。OK: それ以外。', 'API ごとの結論。コメント列に理由を表示します。', '', '件数 30 件未満の API はコメントに「参考値」と表示します。'),
@@ -8366,14 +8511,14 @@ function Build-Guide {
     $tb = Guide-Table $sh $r @((Col 'ID' '' 'c'), (Col '観点' '' 'c' 1 $true), (Col '判定の内容（条件・既定値）' '' '' 1 $true), (Col '重要度' '' 'c' 1 $true), (Col '変更方法' '' '' 1 $true), (Col '推奨される対応' '' '' 2 $true)) @(
         @('R01', 'エラー', '全体のエラー率が基準を超える（既定 1%）', (Cv '重大' 'wb'), '-ErrorRateLimit', 'エラー分析シートで、エラーの種類・発生した API・時間帯を確認し、原因を取り除いてから再試験します。'),
         @('R02', 'エラー', 'エラーが 1 件以上あるが、エラー率は基準以内', (Cv '警告' 'w'), '-ErrorRateLimit', 'エラーの原因が試験データ・試験環境によるものか、システムの問題かを切り分けます。'),
-        @('R03', 'エラー', 'API ごとのエラー率が基準を超える（最大 15 API まで表示）', (Cv '重大' 'wb'), '-ErrorRateLimit', '主なエラーの種類に応じた対応（R04）を行います。'),
+        @('R03', 'エラー', 'API ごとのエラー率が基準を超える（表示は 15 API まで。表示しなかった API は件数と名前を最後の行に書き、判定基準と結果の「エラー率が基準を超えた API」の件数と総合判定には全件を含める）', (Cv '重大' 'wb'), '-ErrorRateLimit', '主なエラーの種類に応じた対応（R04）を行います。'),
         @('R04', 'エラー', 'エラーの種類（分類）ごとの件数。HTTP 5xx・タイムアウト・接続エラーは警告、それ以外の分類は注意', (Cv '警告 / 注意' 'w'), '-', '分類ごとの対応: 5xx = サーバのログ・リソース、4xx = 認証・URL・送信データ、検証エラー = 期待値・テストデータ、応答時間超過 = 遅い原因、タイムアウト = サーバの処理・タイムアウト値、接続エラー = サーバ・LB の状態・接続数の上限。'),
         @('R05', 'エラー', 'エラー 10 件以上のうち 50% 以上が、全体の 10% の時間に集中', (Cv '注意' 'w'), '-', '同じ時刻のサーバ側の事象（再起動・GC・バッチ・スケールイン・ネットワークの切断）を確認します。'),
         @('R06', '応答時間', 'API の X%tile が基準を超える（既定 90%tile ≦ 3,000 ms）', (Cv '重大' 'wb'), '-Percentile / -ResponseTimeLimit', 'サーバ側の処理時間を確認します。内訳で Latency が大半ならサーバの処理待ち、Connect が大きければ接続の確立が要因です。'),
         @('R07', '応答時間', 'API の X%tile が基準の 80% を超える（基準以内）', (Cv '注意' 'w'), '-Percentile / -ResponseTimeLimit', '負荷を増やすと基準を超える可能性があります。段階増加（perf 構成の P3）で余裕を確認します。'),
         @('R08', 'ばらつき', '99%tile ÷ 中央値 ≧ 5 倍（99%tile ≧ 500 ms・件数 30 件以上）', (Cv '注意' 'w'), '（固定）', '一部だけ遅くなる要因（GC・ロック・遅いクエリ・接続プールの待ち・外部 API）を確認します。'),
         @('R09', '突出', '最大 ≧ 90%tile × 10（最大 ≧ 3,000 ms・件数 30 件以上。R08 に該当しない場合）', (Cv '注意' 'w'), '（固定）', '突出した時刻（時系列シート）のサーバのログ・リソースを確認します。'),
-        @('R10', '安定性', '全体と API ごとに、定常状態の後半 1/3 の平均応答時間 ≧ 前半 1/3 × 1.2（差 30 ms 以上。API ごとは前半・後半とも 10 件以上・最大 8 件まで表示）', (Cv '警告' 'w'), '（固定）', 'メモリリーク・接続プールの枯渇・データの肥大化など、時間とともに悪化する要因を確認し、ロングラン試験で再確認します。'),
+        @('R10', '安定性', '全体と API ごとに、定常状態の後半 1/3 の平均応答時間 ≧ 前半 1/3 × 1.2（差 30 ms 以上。API ごとは前半・後半とも 10 件以上。API ごとの表示は区間ごとに 5 件・合計 8 件までで、表示しなかった API は件数と名前を最後の行に書く）', (Cv '警告' 'w'), '（固定）', 'メモリリーク・接続プールの枯渇・データの肥大化など、時間とともに悪化する要因を確認し、ロングラン試験で再確認します。'),
         @('R11', '安定性', 'スループットが後半 < 前半 × 0.8（standard 構成）', (Cv '注意' 'w'), '（固定）', '同じスレッド数でスループットが下がる場合は応答時間の増加が原因です。変化した時刻を確認します。'),
         @('R12', '接続', '平均 Connect ≧ 50 ms かつ平均応答時間の 20% 以上', (Cv '注意' 'w'), '（固定）', 'KeepAlive の設定、TLS のハンドシェイク、ロードバランサ・プロキシを確認します。'),
         @('R13', 'Apdex', '全体の Apdex < 0.70 は警告、< 0.85 は注意', (Cv '警告 / 注意' 'w'), '-ApdexSatisfied / -ApdexTolerated', 'Apdex の低い API から改善します。'),
@@ -8436,9 +8581,9 @@ function Build-Guide {
         @('サマリー', '試験の概要', '同時に動いた最大スレッド数・総リクエスト数・API 数', '基本指標 No.19・No.1（allThreads 列が無い場合は「-」、マージ出力では送信元別の区間最大を合算）。API 数は JTL のラベルの種類の数。'),
         @('サマリー', '試験の概要', 'JMeter / Java・実行したホスト・接続先・集計データ・結果フォルダ・マージ元 ZIP', 'jmeter.log の Version・java.version・IP/Name・os.name、-J の *HOST プロパティ、集計に使用したファイルと形式（集計データ）、結果フォルダ、マージ出力時の元 ZIP 一覧。'),
         @('サマリー', '主要指標', '8 つのタイル', '総リクエスト数・エラー率・スループット（平均）・Apdex・平均応答時間・判定のパーセンタイル・99%tile（判定が 99%tile の場合は 95%tile）・最大応答時間。基準を超えた値はバーガンディで表示します。'),
-        @('サマリー', '判定基準と結果', '判定項目・基準・実績・判定・補足', 'エラー率（全体）、応答時間のパーセンタイル（API 別の最大）、基準を超えた API の数、送信量（perf）、JMeter ログのエラー、応答時間の安定性、Apdex。判定は OK / 注意 / NG / －（評価なし）。'),
-        @('サマリー', 'ポイント', '番号付きの文', '実行の概要、エラーの有無と主な種類、応答時間の要約、最も遅い・速い API、基準を超えた API、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、送信量の判定（perf）、段階増加の結果（perf）、データの照合の結果を、数値とともに文章にしたもの。'),
-        @('サマリー', '問題点・リスクと推奨対応', '重要度・観点・対象・内容・推奨される対応', '判定ロジックの条件に該当した問題点（重大・警告・注意）。内容に根拠の数値を、推奨される対応に確認すべきこと・対策を示します。'),
+        @('サマリー', '判定基準と結果', '判定項目・基準・実績・判定・補足', 'エラー率（全体）、エラー率が基準を超えた API の数、応答時間のパーセンタイル（API 別の最大）、応答時間の基準を超えた API の数、送信量（perf）、JMeter ログのエラー、応答時間の安定性、Apdex。判定は OK / 警告 / 注意 / NG / －（評価なし。補足に理由）で、同じ条件の問題点の重要度と同じ語です（重大 = NG）。NG は不合格、警告は要確認の要因で、注意は総合判定を変えません。'),
+        @('サマリー', 'ポイント', '番号付きの文', '実行の概要、エラーの有無と主な種類、応答時間の要約、最も遅い・速い API、基準を超えた API、応答時間の内訳、前半・後半の変化（評価区間ごと。5 区間以上は 1 文にまとめ、8 区間を超える場合は増加が最も大きい区間を含む 8 区間と、残りの区間の数）、スパイク・周期（3 回以上）、Apdex、送信量の判定（perf）、段階増加の結果（perf）、データの照合の結果を、数値とともに文章にしたもの。'),
+        @('サマリー', '問題点・リスクと推奨対応', '重要度・観点・対象・内容・推奨される対応', '判定ロジックの条件に該当した問題点（重大・警告・注意）。内容に根拠の数値を、推奨される対応に確認すべきこと・対策を示します。表示の件数に上限がある問題点（R03・R10）は、表示しなかった件数と API 名を最後に表示した行に書きます。'),
         @('サマリー', 'API 別の結果（概要）', 'API・件数・エラー率・平均・パーセンタイル・最大・件/秒・Apdex・判定', 'API別統計シートの要約（先頭の 40 API）。'),
         @('サマリー', 'シートの構成', 'シート・内容', 'このレポートに実際に出力したシートへのリンクと内容。'),
         @('API別統計', 'API 別の統計', 'No・API（ラベル）', 'JTL の label（HTTP リクエストの名前）。ラベルの名前順に並べています。'),
